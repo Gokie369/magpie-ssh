@@ -12,7 +12,9 @@ const I18N = require('./i18n.js');
 
 const HOME = os.homedir();
 const APP_DIR = __dirname;
-const DATA_FILE = path.join(APP_DIR, 'hosts.json');
+const LOCAL_DIR = path.join(process.platform === 'win32' ? process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local') : process.env.XDG_STATE_HOME || path.join(HOME, '.local', 'state'), 'magpie-ssh-panel');
+const DATA_FILE = path.join(LOCAL_DIR, 'hosts.json');
+const LEGACY_DATA_FILE = path.join(APP_DIR, 'hosts.json');
 const SSH_DIR = path.join(HOME, '.ssh');
 const SSH_CONFIG = path.join(SSH_DIR, 'config');
 const OPENCODE_CFG = path.join(HOME, '.config', 'opencode', 'opencode.json');
@@ -45,9 +47,10 @@ function appendCapped(file, text, max = MAX_LOG_BYTES) {
 }
 const LOG_FILE = (() => {
   const i = process.argv.indexOf('--log');
-  return i > 0 && process.argv[i + 1] ? path.resolve(APP_DIR, process.argv[i + 1]) : '';
+  return i > 0 && process.argv[i + 1] ? path.resolve(LOCAL_DIR, process.argv[i + 1]) : '';
 })();
 if (LOG_FILE) {
+  fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true, mode: 0o700 });
   const write = (level, args) => {
     try {
       const text = args.map(a => (a instanceof Error ? (a.stack || a.message) : typeof a === 'string' ? a : JSON.stringify(a))).join(' ');
@@ -96,24 +99,52 @@ function defaults() {
   };
 }
 function loadData() {
-  if (!fs.existsSync(DATA_FILE)) return defaults();
+  const file = fs.existsSync(DATA_FILE) ? DATA_FILE : LEGACY_DATA_FILE;
+  if (!fs.existsSync(file)) return defaults();
   try {
-    const d = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8').replace(/^\uFEFF/, ''));
+    const d = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
     const settings = { ...defaults().settings, ...(d.settings || {}) };
-    if (!validPort(settings.localPort)) throw new Error(I18N.format(CONSOLE_LANG, 'hostsBadPort'));
+    const localPort = validPort(settings.localPort);
+    if (!localPort) throw new Error(I18N.format(CONSOLE_LANG, 'hostsBadPort'));
+    if (localPort === PANEL_PORT) throw new Error(I18N.format(CONSOLE_LANG, 'localPortConflict', { port: PANEL_PORT }));
+    settings.localPort = localPort;
     if (!Array.isArray(d.hosts)) throw new Error(I18N.format(CONSOLE_LANG, 'hostsNotArray'));
     const aliases = new Set();
     for (const h of d.hosts) {
-      if (!ALIAS_RE.test(h.alias) || !validPort(h.remotePort) || aliases.has(h.alias)) throw new Error(I18N.format(CONSOLE_LANG, 'hostsBadHost'));
-      aliases.add(h.alias);
+      const remotePort = validPort(h.remotePort);
+      if (!ALIAS_RE.test(h.alias) || !remotePort || aliases.has(h.alias.toLowerCase()) ||
+          (h.authMode !== undefined && !['key', 'password'].includes(h.authMode))) throw new Error(I18N.format(CONSOLE_LANG, 'hostsBadHost'));
+      h.remotePort = remotePort;
+      h.codexHome = validCodexHome(h.codexHome);
+      aliases.add(h.alias.toLowerCase());
     }
     return { settings, hosts: d.hosts };
   } catch (e) { throw new Error(say('hostsInvalid', { error: e.message })); }
 }
 let data = loadData();
+function atomicWrite(file, text, mode = 0o600) {
+  let existingMode = mode;
+  try { existingMode = fs.statSync(file).mode & 0o777; } catch { /* new file */ }
+  const temporary = file + '.tmp-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
+  try {
+    fs.writeFileSync(temporary, text, { mode: existingMode });
+    fs.renameSync(temporary, file);
+  } catch (error) {
+    try { fs.unlinkSync(temporary); } catch { /* nothing to clean up */ }
+    throw error;
+  }
+}
 function saveData() {
-  fs.writeFileSync(DATA_FILE + '.tmp', JSON.stringify(data, null, 2), { mode: 0o600 });
-  fs.renameSync(DATA_FILE + '.tmp', DATA_FILE);
+  fs.mkdirSync(LOCAL_DIR, { recursive: true, mode: 0o700 });
+  atomicWrite(DATA_FILE, JSON.stringify(data, (key, value) => ['password', 'passphrase', 'privateKey'].includes(key) ? undefined : value, 2));
+}
+if (!fs.existsSync(DATA_FILE) && fs.existsSync(LEGACY_DATA_FILE)) {
+  saveData();
+  fs.unlinkSync(LEGACY_DATA_FILE);
+}
+if (data.hosts.some(h => h.historyBackupPolicy?.keepPerSession !== 1 || h.historyBackupPolicy?.autoClean !== true)) {
+  for (const h of data.hosts) h.historyBackupPolicy = historyBackupPolicy(h);
+  saveData();
 }
 function getHost(alias) {
   const h = data.hosts.find(x => x.alias === alias);
@@ -123,31 +154,64 @@ function getHost(alias) {
 
 // ---------- log ----------
 const logs = [];
+const EVENT_FILE = path.join(LOCAL_DIR, 'events.jsonl');
+function eventRecord(entry) {
+  if (!entry || !Number.isFinite(entry.t) || !ALIAS_RE.test(entry.alias) && !['', '@local'].includes(entry.alias) ||
+      !entry.msg || !Object.hasOwn(I18N.MESSAGES.en, entry.msg.key) || entry.msg.key === 'raw') return null;
+  const params = Object.fromEntries([...I18N.MESSAGES.en[entry.msg.key].matchAll(/\{(\w+)\}/g)].map(match => [match[1], '—']));
+  // Errors, model replies, session names and command output stay in memory only.
+  for (const [key, value] of Object.entries(entry.msg.params || {})) {
+    if (['port', 'n', 'count', 'ok', 'total', 'delay', 'added', 'removed'].includes(key) && Number.isFinite(value)) params[key] = value;
+    if (key === 'tool' && ['Codex', 'Claude Code'].includes(value)) params[key] = value;
+  }
+  return { t: entry.t, alias: entry.alias, msg: M(entry.msg.key, params) };
+}
+try {
+  const size = fs.statSync(EVENT_FILE).size;
+  if (size <= MAX_LOG_BYTES) for (const line of fs.readFileSync(EVENT_FILE, 'utf8').split('\n')) {
+    try { const entry = eventRecord(JSON.parse(line)); if (entry) logs.push(entry); } catch { /* truncated or old record */ }
+  }
+  logs.splice(0, Math.max(0, logs.length - 400));
+} catch { /* no event history yet */ }
 function log(alias, key, params) {
   const msg = typeof key === 'object' ? key : M(key, params);
   logs.push({ t: Date.now(), alias: alias || '', msg });
   if (logs.length > 400) logs.shift();
+  try {
+    const entry = eventRecord(logs.at(-1));
+    if (entry) {
+      fs.mkdirSync(LOCAL_DIR, { recursive: true, mode: 0o700 });
+      appendCapped(EVENT_FILE, JSON.stringify(entry) + '\n');
+    }
+  } catch { /* diagnostics must never break an operation */ }
 }
 
 // ---------- processes ----------
 function tail(s, n = 300) { s = String(s || '').trim(); return s.length > n ? '…' + s.slice(-n) : s; }
+const sshPasswords = new Map();
+function redactPasswords(text, extra) {
+  for (const password of [extra, ...[...sshPasswords.values()].map(auth => auth.password)]) {
+    if (password) text = String(text).split(password).join('[redacted]');
+  }
+  return text;
+}
 
 function run(cmd, args, { input, timeout = 60000, env } = {}) {
   return new Promise(resolve => {
-    let out = '', err = '', done = false;
+    let out = '', err = '', done = false, timedOut = false;
     let timer;
-    const finish = code => { if (!done) { done = true; clearTimeout(timer); resolve({ code, out, err }); } };
+    const finish = code => { if (!done) { done = true; clearTimeout(timer); resolve({ code, out: redactPasswords(out, env?.MAGPIE_PANEL_PW), err: redactPasswords(err, env?.MAGPIE_PANEL_PW) }); } };
     let child;
     try {
       child = spawn(cmd, args, { env: env ? { ...process.env, ...env } : process.env, windowsHide: true });
     } catch (e) { return resolve({ code: -1, out: '', err: e.message }); }
-    timer = setTimeout(() => { err += '\n[timeout]'; child.kill(); finish(-1); }, timeout);
+    timer = setTimeout(() => { timedOut = true; err += '\n[timeout]'; terminateChild(child).then(() => finish(-1)); }, timeout);
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', d => { out = (out + d).slice(-1024 * 1024); });
     child.stderr.on('data', d => { err = (err + d).slice(-65536); });
     child.on('error', e => { err += e.code === 'ENOENT' ? 'ENOENT ' + cmd : e.message; finish(-1); });
-    child.on('close', code => finish(code));
+    child.on('close', code => finish(timedOut ? -1 : code));
     child.stdin.on('error', () => {});
     child.stdin.end(input == null ? '' : input);
   });
@@ -155,39 +219,148 @@ function run(cmd, args, { input, timeout = 60000, env } = {}) {
 
 // Remote scripts are fed to `sh -s` on stdin, which avoids login-shell quoting differences.
 const SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-o', 'StrictHostKeyChecking=accept-new'];
+function sshConnection(alias, auth) {
+  const mode = auth?.mode || data.hosts.find(h => h.alias === alias)?.authMode || 'key';
+  if (mode === 'key') return { args: SSH_OPTS, env: undefined };
+  const secret = auth || sshPasswords.get(alias);
+  if (!secret?.password || !secret.askpass) throw httpError(409, 'sshPasswordMissing');
+  return { args: ['-o', 'BatchMode=no', '-o', 'ConnectTimeout=8', '-o', 'StrictHostKeyChecking=accept-new',
+    '-o', 'PubkeyAuthentication=no', '-o', 'PasswordAuthentication=yes', '-o', 'KbdInteractiveAuthentication=yes',
+    '-o', 'PreferredAuthentications=password,keyboard-interactive', '-o', 'NumberOfPasswordPrompts=1'],
+    env: { SSH_ASKPASS: secret.askpass, SSH_ASKPASS_REQUIRE: 'force', DISPLAY: process.env.DISPLAY || 'magpie-panel:0', MAGPIE_PANEL_PW: secret.password } };
+}
 function remoteScript(alias, script, timeout = 60000) {
-  return run('ssh', [...SSH_OPTS, alias, 'sh -s'], { input: script.replace(/\r/g, ''), timeout });
+  const connection = sshConnection(alias);
+  return run('ssh', [...connection.args, alias, 'sh -s'], { input: script.replace(/\r/g, ''), timeout, env: connection.env });
 }
 function b64(s) { return Buffer.from(s, 'utf8').toString('base64'); }
+function pythonCheck() {
+  return `command -v python3 >/dev/null 2>&1 || { echo NEED_PYTHON3; exit 3; }
+python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 7) else 1)' || { echo NEED_PYTHON3; exit 3; }`;
+}
+function validCodexHome(value) {
+  const text = String(value || '').trim();
+  if (text && (text.length > 1024 || /[\x00-\x1f\x7f]/.test(text) || !/^(?:\/|~(?:\/|$))/.test(text))) throw httpError(400, 'codexHomeInvalid');
+  return text;
+}
+function remoteCodexEnv(alias) {
+  const configured = getHost(alias).codexHome || '';
+  return `${pythonCheck()}
+codex_home=$(printf '%s' '${b64(configured)}' | base64 -d)
+if [ -z "$codex_home" ]; then
+  codex_home="\${CODEX_HOME:-}"
+  if [ -z "$codex_home" ] && command -v bash >/dev/null 2>&1; then
+    codex_home=$(bash -lic 'printf "\\nMAGPIE_CODEX_HOME=%s\\n" "\${CODEX_HOME:-}"' 2>/dev/null | sed -n 's/^MAGPIE_CODEX_HOME=//p' | tail -n 1)
+  fi
+fi
+case "$codex_home" in
+  "") codex_home="$HOME/.codex" ;;
+  "~") codex_home="$HOME" ;;
+  "~/"*) codex_home="$HOME/\${codex_home#\~/}" ;;
+esac
+case "$codex_home" in /*) ;; *) echo INVALID_CODEX_HOME >&2; exit 3;; esac
+export CODEX_HOME="$codex_home"
+`;
+}
 
 // ---------- SSH config ----------
 function readSshConfig() { try { return fs.readFileSync(SSH_CONFIG, 'utf8'); } catch { return ''; } }
-function parseSshConfig(text) {
-  const entries = [];
-  let cur = null;
-  for (const line0 of text.split(/\r?\n/)) {
-    const line = line0.trim();
-    if (!line || line.startsWith('#')) continue;
-    const m = line.match(/^(\S+?)\s*(?:=|\s)\s*(.*)$/);
-    if (!m) continue;
-    const key = m[1].toLowerCase(), val = m[2].trim();
-    if (key === 'host') {
-      cur = {};
-      for (const a of val.split(/\s+/)) if (!/[*?!]/.test(a)) entries.push({ alias: a, props: cur });
-      continue;
-    }
-    if (key === 'match') { cur = null; continue; }
-    if (cur && !(key in cur)) cur[key] = val;
+function sshTokens(value) {
+  const tokens = [];
+  let token = '', quote = '';
+  for (const char of value.trim()) {
+    if (quote) { if (char === quote) quote = ''; else token += char; }
+    else if (char === '"' || char === "'") quote = char;
+    else if (char === '#') break;
+    else if (/\s/.test(char)) { if (token) { tokens.push(token); token = ''; } }
+    else token += char;
   }
-  return entries.map(e => ({
-    alias: e.alias,
-    hostname: e.props.hostname || e.alias,
-    user: e.props.user || '',
-    port: e.props.port || '22',
-    identityFile: e.props.identityfile || '',
-  }));
+  if (token) tokens.push(token);
+  return tokens;
 }
-function sshEntry(alias) { return parseSshConfig(readSshConfig()).find(e => e.alias === alias) || null; }
+function sshDirectives(text) {
+  return text.replace(/^\uFEFF/, '').split(/\r?\n/).flatMap(line => {
+    const match = line.trim().match(/^([A-Za-z][A-Za-z0-9]*)\s*(?:=|\s)\s*(.*)$/);
+    return match ? [{ key: match[1].toLowerCase(), values: sshTokens(match[2]) }] : [];
+  });
+}
+function sshPattern(pattern, value) {
+  const source = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+  return new RegExp('^' + source + '$', 'i').test(value);
+}
+function sshEntries(directives) {
+  const aliases = new Map();
+  for (const { key, values } of directives) if (key === 'host') {
+    for (const alias of values) if (ALIAS_RE.test(alias) && !aliases.has(alias.toLowerCase())) aliases.set(alias.toLowerCase(), alias);
+  }
+  return [...aliases.values()].map(alias => {
+    const props = {}, identityFiles = [];
+    let active = true;
+    for (const { key, values } of directives) {
+      if (key === 'host') {
+        active = values.some(p => !p.startsWith('!') && sshPattern(p, alias)) && !values.some(p => p.startsWith('!') && sshPattern(p.slice(1), alias));
+      } else if (key === 'match') active = false;
+      else if (active && values.length) {
+        if (key === 'identityfile') identityFiles.push(values.join(' '));
+        else if (!(key in props)) props[key] = values.join(' ');
+      }
+    }
+    return { alias, hostname: props.hostname?.replace(/%h/g, alias) || alias, user: props.user || '', port: props.port || '22',
+      identityFile: identityFiles[0] || '', identityFiles, proxyJump: props.proxyjump || '' };
+  });
+}
+function parseSshConfig(text) { return sshEntries(sshDirectives(text)); }
+function includeFiles(pattern) {
+  if (/^~[/\\]/.test(pattern)) pattern = path.join(HOME, pattern.slice(2));
+  else if (!path.isAbsolute(pattern)) pattern = path.join(SSH_DIR, pattern);
+  const absolute = path.resolve(pattern), root = path.parse(absolute).root;
+  let paths = [root];
+  for (const part of absolute.slice(root.length).split(path.sep)) {
+    if (!part) continue;
+    paths = paths.flatMap(parent => {
+      if (!/[*?]/.test(part)) return [path.join(parent, part)];
+      try { return fs.readdirSync(parent).filter(name => sshPattern(part, name)).sort().map(name => path.join(parent, name)); }
+      catch { return []; }
+    });
+    if (paths.length > 500) throw new Error('SSH Include file limit exceeded');
+  }
+  return paths.filter(file => { try { return fs.statSync(file).isFile(); } catch { return false; } });
+}
+let sshStateCache = null;
+function stateSshConfig(fresh = false) {
+  // /api/state is polled every few seconds; a full Include scan is only needed
+  // after an explicit rescan or after the panel itself edits SSH config.
+  if (!fresh && sshStateCache && Date.now() - sshStateCache.at < 30000) return sshStateCache.value;
+  const value = scanSshConfig();
+  sshStateCache = { at: Date.now(), value };
+  return value;
+}
+function scanSshConfig() {
+  const directives = [], files = new Set();
+  let warnings = 0, visits = 0;
+  function visit(file, ancestors = new Set()) {
+    if (ancestors.size >= 16 || visits++ >= 500) { warnings++; return; }
+    let real, text;
+    try {
+      real = fs.realpathSync(file);
+      if (ancestors.has(real)) { warnings++; return; }
+      if (fs.statSync(real).size > 2 * 1024 * 1024) { warnings++; return; }
+      text = fs.readFileSync(real, 'utf8');
+    } catch (error) { if (error.code !== 'ENOENT') warnings++; return; }
+    files.add(real);
+    const chain = new Set([...ancestors, real]);
+    for (const directive of sshDirectives(text)) {
+      if (directive.key !== 'include') directives.push(directive);
+      else for (const pattern of directive.values) {
+        try { for (const included of includeFiles(pattern)) visit(included, chain); }
+        catch { warnings++; }
+      }
+    }
+  }
+  visit(SSH_CONFIG);
+  return { entries: sshEntries(directives), fileCount: files.size, warnings };
+}
+function sshEntry(alias) { return scanSshConfig().entries.find(e => e.alias.toLowerCase() === alias.toLowerCase()) || null; }
 function eolOf(text) { return text.includes('\r\n') ? '\r\n' : '\n'; }
 function backupSshConfig() {
   if (fs.existsSync(SSH_CONFIG)) fs.copyFileSync(SSH_CONFIG, SSH_CONFIG + '.magpie-panel.bak');
@@ -199,9 +372,10 @@ function appendSshHost({ alias, hostname, user, port, identityFile }) {
   const eol = eolOf(text);
   const lines = [`Host ${alias}`, `  HostName ${hostname}`, `  User ${user}`];
   if (port && Number(port) !== 22) lines.push(`  Port ${port}`);
-  if (identityFile) lines.push(`  IdentityFile ${identityFile}`);
+  if (identityFile) lines.push(`  IdentityFile "${identityFile.replace(/\\/g, '/')}"`);
   const sep = text && !text.endsWith('\n') ? eol : '';
-  fs.writeFileSync(SSH_CONFIG, text + sep + eol + lines.join(eol) + eol);
+  atomicWrite(SSH_CONFIG, text + sep + eol + lines.join(eol) + eol);
+  sshStateCache = null;
 }
 function addIdentityToHost(alias, identityFile) {
   const text = readSshConfig();
@@ -211,22 +385,35 @@ function addIdentityToHost(alias, identityFile) {
     const m = l.trim().match(/^host\s+(.+)$/i);
     return m && m[1].split(/\s+/).includes(alias);
   });
-  if (idx < 0) return false;
+  // Included aliases can be extended by an IdentityFile-only block in the main file.
+  if (idx < 0) {
+    backupSshConfig();
+    atomicWrite(SSH_CONFIG, `${text && !text.endsWith('\n') ? eol : ''}${eol}Host ${alias}${eol}  IdentityFile ${identityFile}${eol}`);
+    sshStateCache = null;
+    return true;
+  }
   for (let i = idx + 1; i < lines.length && !/^\s*(host|match)\s/i.test(lines[i]); i++) {
     if (lines[i].trim().toLowerCase() === ('identityfile ' + identityFile).toLowerCase()) return true;
   }
   backupSshConfig();
   lines.splice(idx + 1, 0, `  IdentityFile ${identityFile}`);
-  fs.writeFileSync(SSH_CONFIG, lines.join(eol));
+  atomicWrite(SSH_CONFIG, lines.join(eol));
+  sshStateCache = null;
   return true;
 }
 
 // ---------- key login ----------
+let askpassBuild = null;
 async function ensureAskpass() {
+  if (!askpassBuild) askpassBuild = buildAskpass().finally(() => { askpassBuild = null; });
+  return askpassBuild;
+}
+async function buildAskpass() {
   // Windows OpenSSH starts askpass with CreateProcess, so it needs a real executable rather than a .cmd file.
-  const exe = path.join(APP_DIR, 'askpass.exe');
+  fs.mkdirSync(LOCAL_DIR, { recursive: true, mode: 0o700 });
+  const exe = path.join(LOCAL_DIR, 'askpass.exe');
   if (!fs.existsSync(exe)) {
-    const source = path.join(APP_DIR, 'askpass.cs');
+    const source = path.join(LOCAL_DIR, 'askpass.cs');
     fs.writeFileSync(source, 'using System; public class Askpass { public static void Main() { Console.WriteLine(Environment.GetEnvironmentVariable("MAGPIE_PANEL_PW") ?? ""); } }\n');
     const quote = s => "'" + s.replace(/'/g, "''") + "'";
     const result = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
@@ -235,9 +422,28 @@ async function ensureAskpass() {
   }
   return exe;
 }
-async function testLogin(alias) {
-  const r = await run('ssh', [...SSH_OPTS, alias, 'echo MAGPIE_LOGIN_OK'], { timeout: 20000 });
-  return { ok: r.out.includes('MAGPIE_LOGIN_OK'), err: tail(r.err) };
+async function prepareSshAuth(mode = 'key', password) {
+  if (!['key', 'password'].includes(mode)) throw httpError(400, 'sshAuthInvalid');
+  if (mode === 'key') return { mode };
+  if (typeof password !== 'string' || !password || password.length > 4096 || password.includes('\0')) throw httpError(400, 'passwordRequired');
+  return { mode, password, askpass: await ensureAskpass() };
+}
+async function testLogin(alias, auth) {
+  const connection = sshConnection(alias, auth);
+  const r = await run('ssh', [...connection.args, alias, 'echo MAGPIE_LOGIN_OK'], { timeout: 20000, env: connection.env });
+  return { ok: r.code === 0 && r.out.includes('MAGPIE_LOGIN_OK'), err: tail(r.err) };
+}
+function keyInstallScript(pub) {
+  const pub64 = b64(pub);
+  return `set -e
+umask 077
+mkdir -p "$HOME/.ssh"
+f="$HOME/.ssh/authorized_keys"
+touch "$f"
+k=$(printf '%s' '${pub64}' | base64 -d)
+grep -qxF "$k" "$f" || printf '%s\\n' "$k" >> "$f"
+echo KEY_INSTALLED
+`;
 }
 async function setupKeyLogin(alias, password) {
   const keyPath = path.join(SSH_DIR, `magpie_${alias}_ed25519`);
@@ -248,16 +454,11 @@ async function setupKeyLogin(alias, password) {
     log(alias, 'logKeyGenerated', { path: keyPath });
   }
   const pub = fs.readFileSync(keyPath + '.pub', 'utf8').trim();
-  if (!/^ssh-ed25519 [A-Za-z0-9+\/=]+( \S+)?$/.test(pub)) throw httpError(500, 'pubkeyInvalid');
-  const script = `set -e
-umask 077
-mkdir -p "$HOME/.ssh"
-f="$HOME/.ssh/authorized_keys"
-touch "$f"
-k='${pub}'
-grep -qxF "$k" "$f" || printf '%s\\n' "$k" >> "$f"
-echo KEY_INSTALLED
-`;
+  if (!/^ssh-ed25519 [A-Za-z0-9+\/=]+(?: [^\r\n]*)?$/.test(pub) || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(pub)) {
+    throw httpError(500, 'pubkeyInvalid');
+  }
+  // Never interpolate attacker-controlled public-key comments into shell source.
+  const script = keyInstallScript(pub);
   const r = await run('ssh', [
     '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10',
     '-o', 'PubkeyAuthentication=no', '-o', 'PreferredAuthentications=password,keyboard-interactive',
@@ -339,15 +540,18 @@ function startTunnel(alias) {
   st.status = 'starting';
   st.lastError = null;
   st.restartRequested = false;
-  const args = ['-v', '-N', '-T', '-R', forwardSpec(h), ...SSH_OPTS,
+  let connection;
+  try { connection = sshConnection(alias); }
+  catch (error) { st.status = 'error'; st.lastError = errMsg(error); return; }
+  const args = ['-v', '-N', '-T', '-R', forwardSpec(h), ...connection.args,
     '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3', '-o', 'ExitOnForwardFailure=yes', alias];
-  const proc = spawn('ssh', args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+  const proc = spawn('ssh', args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'], env: connection.env ? { ...process.env, ...connection.env } : process.env });
   st.proc = proc;
   let stderr = '';
   let notFound = false;
   proc.stderr.setEncoding('utf8');
   proc.stderr.on('data', d => {
-    stderr = (stderr + d).slice(-8192);
+    stderr = redactPasswords((stderr + d).slice(-8192), connection.env?.MAGPIE_PANEL_PW);
     // Only show "running" after the server confirms the forward, not just because ssh is alive.
     if (st.proc === proc && st.status === 'starting' && /remote forward success for:/.test(stderr)) {
       st.status = 'running'; st.since = Date.now();
@@ -356,7 +560,7 @@ function startTunnel(alias) {
     }
   });
   const upTimer = setTimeout(() => {
-    if (st.proc === proc && st.status === 'starting') { stderr += '\nMAGPIE_SETUP_TIMEOUT'; proc.kill(); }
+    if (st.proc === proc && st.status === 'starting') { stderr += '\nMAGPIE_SETUP_TIMEOUT'; terminateChild(proc); }
   }, 25000);
   proc.on('error', e => { if (e.code === 'ENOENT') notFound = true; stderr += e.message; });
   proc.on('close', async code => {
@@ -374,6 +578,13 @@ function startTunnel(alias) {
     st.lastError = notFound ? M('sshNotFound')
       : /MAGPIE_SETUP_TIMEOUT/.test(stderr) ? M('sshSetupTimeout')
       : explainSshError(tail(errors.join('\n'), 400)) || M('sshExit', { code });
+    if (h.authMode === 'password' && st.lastError.key === 'sshDenied') {
+      sshPasswords.delete(alias);
+      st.status = 'error';
+      st.lastError = M('sshPasswordRejected');
+      log(alias, 'logSshPasswordRejected');
+      return;
+    }
     const portInUse = st.lastError && st.lastError.key === 'sshPortInUse';
     if (portInUse && (!st.lastPortCleanupAt || Date.now() - st.lastPortCleanupAt >= 60000)) {
       st.lastPortCleanupAt = Date.now();
@@ -400,6 +611,17 @@ function startTunnel(alias) {
   });
   log(alias, 'logTunnelConnecting');
 }
+function terminateChild(proc, grace = 1500) {
+  if (proc.exitCode != null || proc.signalCode != null) return Promise.resolve();
+  return new Promise(resolve => {
+    let forceTimer, deadline;
+    const finish = () => { clearTimeout(forceTimer); clearTimeout(deadline); proc.removeListener('close', finish); resolve(); };
+    proc.once('close', finish);
+    forceTimer = setTimeout(() => { try { proc.kill('SIGKILL'); } catch { /* already gone */ } }, grace);
+    deadline = setTimeout(finish, grace + 1500);
+    try { proc.kill(); } catch { /* force timer still applies */ }
+  });
+}
 function stopTunnel(alias) {
   const st = tstate(alias);
   st.wanted = false;
@@ -407,7 +629,9 @@ function stopTunnel(alias) {
   st.restarts = 0;
   st.restartRequested = false;
   st.lastError = null;
-  if (st.proc) { st.status = 'stopping'; st.proc.kill(); } else st.status = 'stopped';
+  if (st.proc) { st.status = 'stopping'; return terminateChild(st.proc); }
+  st.status = 'stopped';
+  return Promise.resolve();
 }
 function restartTunnel(alias) {
   const st = tstate(alias);
@@ -415,7 +639,8 @@ function restartTunnel(alias) {
   st.restartRequested = true;
   st.restarts = 0;
   clearTimeout(st.timer);
-  if (st.proc) { st.status = 'starting'; st.proc.kill(); } else startTunnel(alias);
+  if (st.proc) { st.status = 'stopping'; return terminateChild(st.proc); }
+  startTunnel(alias);
 }
 function explainSshError(s) {
   if (!s) return null;
@@ -446,7 +671,10 @@ async function scanExternalTunnels() {
   const port = data.settings.localPort;
   const pattern = new RegExp('(?:^|\\s)-R\\s+"?(?:127\\.0\\.0\\.1:)?\\d+:127\\.0\\.0\\.1:' + port + '(?:"|\\s|$)');
   const value = r.out.split(/\r?\n/).map(l => l.split('\t')).filter(p => p.length === 2 && pattern.test(p[1]) && !own.has(Number(p[0])))
-    .map(([pid, cmd]) => ({ pid: Number(pid), cmd: cmd.trim() }));
+    .map(([pid, cmd]) => {
+      const match = pattern.exec(cmd);
+      return { pid: Number(pid), forward: match ? match[0].trim() : '' };
+    });
   externalCache = { at: Date.now(), value };
   return value;
 }
@@ -463,7 +691,8 @@ async function magpieStatus() {
     const res = await fetch(`http://127.0.0.1:${data.settings.localPort}/v1/models`, { signal: AbortSignal.timeout(4000) });
     if (!res.ok) return { up: false, error: 'HTTP ' + res.status };
     const j = await res.json();
-    return { up: true, models: (j.data || []).map(m => m.id).filter(id => typeof id === 'string') };
+    if (!Array.isArray(j.data)) return { up: false, error: 'Invalid model inventory' };
+    return { up: true, models: j.data.map(m => m?.id).filter(id => typeof id === 'string' && MODEL_RE.test(id)) };
   } catch (e) { return { up: false, error: e.name === 'TimeoutError' ? 'timeout' : e.message }; }
 }
 
@@ -494,13 +723,103 @@ function readOpencodeConfig() {
 }
 function opencodeMagpie(cfg) {
   if (!cfg) return null;
-  const section = cfg.providers && cfg.providers.magpie ? 'providers' : 'provider';
-  return cfg[section] && cfg[section].magpie ? { section, magpie: cfg[section].magpie } : null;
+  for (const section of ['providers', 'provider']) {
+    if (cfg[section] && cfg[section].magpie) return { section, magpie: cfg[section].magpie };
+  }
+  return null;
+}
+const object = value => !!value && typeof value === 'object' && !Array.isArray(value);
+function metadataFields(value, fields) {
+  const result = {};
+  if (!object(value)) return result;
+  for (const [key, validate] of Object.entries(fields)) if (validate(value[key])) result[key] = value[key];
+  return result;
+}
+const safeText = value => typeof value === 'string' && value.length <= 256 && !/[\x00-\x1f]|\{(?:env|file):/i.test(value);
+const positive = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+const boolean = value => typeof value === 'boolean';
+const oneOf = values => value => values.includes(value);
+const RUNTIME_PACKAGES = ['@ai-sdk/openai', '@ai-sdk/openai-compatible', '@ai-sdk/anthropic',
+  '@opencode/ai/providers/openai', '@opencode/ai/providers/openai/chat', '@opencode/ai/providers/openai/responses',
+  '@opencode/ai/providers/openai-compatible', '@opencode/ai/providers/openai-compatible/responses',
+  '@opencode/ai/providers/anthropic', '@opencode/ai/providers/anthropic-compatible'];
+function safeOptions(value) {
+  return metadataFields(value, {
+    reasoningEffort: oneOf(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']),
+    reasoningSummary: oneOf(['auto', 'concise', 'detailed']), textVerbosity: oneOf(['low', 'medium', 'high']),
+    temperature: positive, topP: positive, maxOutputTokens: positive, maxTokens: positive,
+    timeout: value => positive(value) || value === false,
+    headerTimeout: value => positive(value) || value === false, chunkTimeout: value => positive(value) || value === false,
+    setCacheKey: boolean, store: boolean, parallelToolCalls: boolean,
+    transport: oneOf(['http', 'websocket']), encoding: oneOf(['none', 'gzip', 'zstd']),
+  });
+}
+function safeCompatibility(value) {
+  return metadataFields(value, {
+    reasoningField: value => ['reasoning', 'reasoning_content', 'reasoning_text'].includes(value),
+    maxTokensField: oneOf(['max_tokens', 'max_completion_tokens']), cacheFormat: oneOf(['anthropic', 'alibaba']),
+    requireReasoning: boolean, requireFinishReason: boolean, requireAssistantAfterTool: boolean,
+    supportsPromptCacheKey: boolean, streamUsage: boolean, supportsThinkingBlockBinding: boolean, supportsEffortUpdates: boolean,
+  });
+}
+function safeModel(value) {
+  const result = metadataFields(value, { name: safeText, modelID: value => typeof value === 'string' && MODEL_RE.test(value),
+    family: safeText, type: oneOf(['chat', 'image', 'decision']), releaseDate: value => /^\d{4}-\d\d(?:-\d\d)?$/.test(value),
+    reasoning: boolean, temperature: boolean, tool_call: boolean, attachment: boolean, disabled: boolean });
+  if (!object(value)) return result;
+  for (const key of ['settings', 'options']) if (object(value[key])) result[key] = safeOptions(value[key]);
+  if (object(value.compatibility)) result.compatibility = safeCompatibility(value.compatibility);
+  if (object(value.limit)) result.limit = metadataFields(value.limit, { context: positive, input: positive, output: positive });
+  if (object(value.cost)) result.cost = metadataFields(value.cost, { input: positive, output: positive, cache_read: positive, cache_write: positive });
+  const media = value => Array.isArray(value) && value.every(item => ['text', 'image', 'audio', 'video', 'pdf'].includes(item));
+  if (object(value.modalities)) result.modalities = metadataFields(value.modalities, { input: media, output: media });
+  if (object(value.capabilities)) {
+    result.capabilities = metadataFields(value.capabilities, { tools: boolean, temperature: boolean, input: media, output: media });
+    const reasoning = value.capabilities.reasoning;
+    if (object(reasoning)) result.capabilities.reasoning = metadataFields(reasoning, {
+      supported: boolean, toggle: boolean, effort: value => Array.isArray(value) && value.every(item => typeof item === 'string' && Object.keys(safeOptions({ reasoningEffort: item })).length),
+    });
+  }
+  if (object(value.interleaved)) result.interleaved = metadataFields(value.interleaved, { field: oneOf(['reasoning_content', 'reasoning_details']) });
+  if (Array.isArray(value.variants)) result.variants = value.variants.filter(item => object(item) && safeText(item.id)).map(item => ({ id: item.id, settings: safeOptions(item.settings) }));
+  else if (object(value.variants)) {
+    result.variants = Object.fromEntries(Object.entries(value.variants).filter(([id, options]) => safeText(id) && object(options)).map(([id, options]) => [id, safeOptions(options)]));
+  }
+  return result;
+}
+function sanitizeOpencodeProvider(provider) {
+  const copy = metadataFields(provider, { name: safeText, package: oneOf(RUNTIME_PACKAGES), npm: oneOf(RUNTIME_PACKAGES) });
+  const optionsKey = provider?.package || provider?.settings ? 'settings' : 'options';
+  copy[optionsKey] = { ...safeOptions(provider?.[optionsKey]), apiKey: 'magpie' };
+  if (object(provider?.compatibility)) copy.compatibility = safeCompatibility(provider.compatibility);
+  copy.models = Object.fromEntries(Object.entries(object(provider?.models) ? provider.models : {}).filter(([id]) => MODEL_RE.test(id)).map(([id, value]) => [id, safeModel(value)]));
+  return copy;
 }
 // Per-model metadata (reasoning variants, context limit) from the local OpenCode magpie provider, if any.
+function sanitizeModelMetadata(models) {
+  if (!models || typeof models !== 'object' || Array.isArray(models)) return {};
+  const result = {};
+  for (const [id, value] of Object.entries(models)) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const entry = {};
+    if (value.variants && typeof value.variants === 'object') {
+      entry.variants = {};
+      const variants = Array.isArray(value.variants) ? value.variants.map(item => [item.id, item.settings]) : Object.entries(value.variants);
+      for (const [variant, options] of variants) {
+        if (!options || typeof options !== 'object' || Array.isArray(options)) continue;
+        const effort = typeof options.reasoningEffort === 'string' ? options.reasoningEffort : undefined;
+        entry.variants[variant] = effort ? { reasoningEffort: effort } : {};
+      }
+    }
+    const context = Number(value.limit && value.limit.context);
+    if (Number.isFinite(context) && context >= 1024 && context <= 10000000) entry.limit = { context };
+    result[id] = entry;
+  }
+  return result;
+}
 function modelMetadata() {
   const found = opencodeMagpie(readOpencodeConfig());
-  return (found && found.magpie.models) || {};
+  return sanitizeModelMetadata(found && found.magpie.models);
 }
 
 // Fingerprint of the local magpie setup: provider/settings files, OpenCode config and the live model list.
@@ -540,13 +859,17 @@ async function syncAllMagpie(reason = 'manual') {
     const results = [];
     for (const h of data.hosts) {
       const result = { alias: h.alias };
+      let locked = false;
       try {
+        if (operationLocks.has(h.alias)) throw httpError(409, 'opBusy');
+        operationLocks.add(h.alias);
+        locked = true;
         if (hasOpencode) {
           await syncOpencode(h.alias);
           result.opencode = true;
         }
         if (h.native?.codex?.active) {
-          await nativeCall(h.alias, { action: 'catalog', model: pickModel('codex', fp.models), extra: fp.models, metadata });
+          await nativeCall(h.alias, { action: 'catalog', model: h.native.codex.model || pickModel('codex', fp.models), extra: fp.models, metadata, authoritative: true });
           result.codexCatalog = true;
           log(h.alias, 'logCatalogUpdated', { count: fp.modelCount });
         }
@@ -554,6 +877,8 @@ async function syncAllMagpie(reason = 'manual') {
       } catch (e) {
         result.error = I18N.render(CONSOLE_LANG, errMsg(e));
         log(h.alias, 'logSyncHostFailed', { error: errMsg(e) });
+      } finally {
+        if (locked) operationLocks.delete(h.alias);
       }
       results.push(result);
     }
@@ -584,7 +909,8 @@ async function pollMagpieConfig() {
       clearTimeout(magpieSyncTimer);
       lastSyncAttempt = { hash: fp.hash, at: Date.now() };
       magpieSyncTimer = setTimeout(() => {
-        syncAllMagpie('auto').catch(e => log('', 'logAutoSyncFailed', { error: errMsg(e) }));
+        magpieSyncTimer = null;
+        if (data.settings.autoSyncMagpie) syncAllMagpie('auto').catch(e => log('', 'logAutoSyncFailed', { error: errMsg(e) }));
       }, 3000);
     } else {
       lastSyncAttempt = { hash: fp.hash, at: Date.now() };
@@ -592,15 +918,24 @@ async function pollMagpieConfig() {
     }
   } catch (e) { log('', 'logPollFailed', { error: errMsg(e) }); }
 }
-async function startMagpie() {
+let magpieStarting = null;
+function startMagpie() {
+  if (!magpieStarting) magpieStarting = launchMagpie().finally(() => { magpieStarting = null; });
+  return magpieStarting;
+}
+async function launchMagpie() {
+  if ((await magpieStatus()).up) return;
   const exe = findMagpieExe();
   if (!exe) throw httpError(400, data.settings.magpieExe ? 'magpieNotFound' : 'magpieExeUnset', { path: data.settings.magpieExe });
   const child = spawn(exe, ['tray'], { detached: true, stdio: 'ignore', windowsHide: true });
-  child.on('error', e => log('', 'logMagpieStartFailed', { error: e.message }));
+  await new Promise((resolve, reject) => {
+    child.once('spawn', resolve);
+    child.once('error', error => { log('', 'logMagpieStartFailed', { error: error.message }); reject(httpError(500, 'logMagpieStartFailed', { error: error.message })); });
+  });
   child.unref();
   for (let i = 0; i < 10; i++) {
-    await new Promise(r => setTimeout(r, 1500));
     if ((await magpieStatus()).up) { log('', 'logMagpieStarted'); return; }
+    await new Promise(r => setTimeout(r, 1500));
   }
   throw httpError(500, 'magpieStillDown');
 }
@@ -649,52 +984,32 @@ async function syncOpencode(alias) {
   const found = opencodeMagpie(readOpencodeConfig());
   if (!found) throw httpError(400, 'raw', { text: `${OPENCODE_CFG}: no "magpie" provider` });
   const { section, magpie } = found;
-  const remote = JSON.parse(JSON.stringify(magpie));
+  const remote = sanitizeOpencodeProvider(magpie);
   const optionsKey = remote.package || remote.settings ? 'settings' : 'options';
   remote[optionsKey] = { ...(remote[optionsKey] || {}), baseURL: `http://127.0.0.1:${h.remotePort}/v1` };
   const live = await magpieStatus();
-  let added = 0, removed = 0;
-  if (live.up && live.models.length) {
-    const served = new Set(live.models);
-    remote.models = remote.models || {};
-    for (const id of live.models) {
-      if (!remote.models[id]) { remote.models[id] = { name: id }; added++; }
-    }
-    for (const id of Object.keys(remote.models)) {
-      if (!served.has(id)) { delete remote.models[id]; removed++; }
-    }
+  if (live.up) {
+    remote.models = Object.fromEntries(live.models.map(id => [id,
+      Object.hasOwn(remote.models, id) ? remote.models[id] : { name: id }]));
   }
   // Replace only provider.magpie in the remote config and keep everything else.
+  const helper = fs.readFileSync(path.join(APP_DIR, 'tools/sync-opencode.py'));
   const script = `set -e
 umask 077
-d="$HOME/.config/opencode"; f="$d/opencode.json"
-mkdir -p "$d"
-command -v python3 >/dev/null 2>&1 || { echo "NEED_PYTHON3"; exit 3; }
-python3 - "$f" <<'PY'
-import base64, json, os, shutil, sys, tempfile
-f = sys.argv[1]
-cfg = {}
-if os.path.exists(f) and os.path.getsize(f) > 0:
-    with open(f, encoding="utf-8-sig") as fh: cfg = json.load(fh)
-elif os.path.exists(f + "c"):
-    raise RuntimeError("opencode.jsonc exists; refusing to shadow it. Merge manually first.")
-cfg.setdefault("$schema", "https://opencode.ai/config.json")
-cfg.setdefault("${section}", {})["magpie"] = json.loads(base64.b64decode("${b64(JSON.stringify(remote))}"))
-if os.path.exists(f):
-    shutil.copy2(f, f + ".magpie-panel.bak")
-fd, tmp = tempfile.mkstemp(prefix=".magpie-", dir=os.path.dirname(f))
-try:
-    with os.fdopen(fd, "w", encoding="utf-8") as fh: json.dump(cfg, fh, indent=2, ensure_ascii=False)
-    os.replace(tmp, f)
-finally:
-    if os.path.exists(tmp): os.unlink(tmp)
-PY
-echo SYNC_OK
+${pythonCheck()}
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT HUP INT TERM
+printf '%s' '${b64(helper)}' | base64 -d > "$d/sync.py"
+printf '%s' '${b64(JSON.stringify({ section, provider: remote, authoritative: live.up }))}' | base64 -d > "$d/request"
+python3 "$d/sync.py" < "$d/request"
 `;
   const r = await remoteScript(alias, script, 40000);
   if (r.out.includes('NEED_PYTHON3')) throw httpError(500, 'remoteNoPython');
-  if (!r.out.includes('SYNC_OK')) throw httpError(500, 'syncFailed', { error: tail(r.err) || tail(r.out) });
-  log(alias, 'logOpencodeSynced', { count: Object.keys(remote.models || {}).length, added, removed });
+  if (r.code !== 0) throw httpError(500, 'syncFailed', { error: tail(r.err) || tail(r.out) });
+  let result;
+  try { result = JSON.parse(r.out.trim().split(/\r?\n/).at(-1)); } catch { throw httpError(502, 'helperBad'); }
+  log(alias, result.changed ? 'logOpencodeSynced' : 'logOpencodeUnchanged', { count: result.count, added: result.added, removed: result.removed });
+  return result;
 }
 
 async function testInference(alias, model) {
@@ -736,14 +1051,20 @@ echo "ELAPSED=$(( (end - start) / 1000000 ))"
 async function nativeCall(alias, request) {
   getHost(alias);
   const helper = fs.readFileSync(path.join(APP_DIR, 'native-cli.py'));
+  const tomlHelper = fs.readFileSync(path.join(APP_DIR, 'tools/toml-config.py'));
+  const tomliFiles = ['__init__.py', '_parser.py', '_re.py', '_types.py', 'LICENSE'];
+  const tomliStage = tomliFiles.map(name => `printf '%s' '${b64(fs.readFileSync(path.join(APP_DIR, 'tools/vendor/tomli', name)))}' | base64 -d > "$d/tools/vendor/tomli/${name}"`).join('\n');
   const script = `set -e
 umask 077
-f=$(mktemp)
-r=$(mktemp)
-trap 'rm -f "$f" "$r"' EXIT HUP INT TERM
-echo '${b64(helper)}' | base64 -d > "$f"
-echo '${b64(JSON.stringify(request))}' | base64 -d > "$r"
-python3 "$f" < "$r"
+${remoteCodexEnv(alias)}
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT HUP INT TERM
+mkdir -p "$d/tools/vendor/tomli"
+echo '${b64(helper)}' | base64 -d > "$d/native.py"
+echo '${b64(tomlHelper)}' | base64 -d > "$d/tools/toml-config.py"
+${tomliStage}
+echo '${b64(JSON.stringify(request))}' | base64 -d > "$d/request"
+python3 "$d/native.py" < "$d/request"
 `;
   const r = await remoteScript(alias, script, 60000);
   const line = r.out.split(/\r?\n/).find(l => l.startsWith('{'));
@@ -804,10 +1125,16 @@ async function nativeRestore(alias, tool, force) {
   log(alias, 'logNativeRestored', { tool: tool === 'codex' ? 'Codex' : 'Claude Code' });
   if (tool === 'codex') {
     // The daemon keeps serving the old catalog until it restarts, even though
-    // the config no longer references it.
+    // the config no longer references it. Report a failure instead of claiming
+    // a complete restore that still has a stale cached catalog.
     try { await restartCodexDaemon(alias); }
     catch (e) {
-      if (!(e && e.msg && e.msg.key === 'daemonUnsupported')) log(alias, 'logDaemonRestartFailed', { error: errMsg(e) });
+      if (!(e && e.msg && e.msg.key === 'daemonUnsupported')) {
+        result.daemonError = errMsg(e);
+        log(alias, 'logDaemonRestartFailed', { error: result.daemonError });
+      } else {
+        result.daemonUnsupported = true;
+      }
     }
   }
   return result;
@@ -815,15 +1142,239 @@ async function nativeRestore(alias, tool, force) {
 // Newer Codex versions keep a background app server that caches the model catalog.
 async function restartCodexDaemon(alias) {
   getHost(alias);
-  const script = `command -v bash >/dev/null 2>&1 || { echo DAEMON_UNSUPPORTED; exit 0; }
+  const script = `${remoteCodexEnv(alias)}
+command -v bash >/dev/null 2>&1 || { echo DAEMON_UNSUPPORTED; exit 0; }
 help=$(bash -lic 'codex app-server daemon --help' 2>/dev/null || true)
 case "$help" in *restart*) ;; *) echo DAEMON_UNSUPPORTED; exit 0;; esac
-bash -lic 'codex app-server daemon restart' >/dev/null 2>&1 && echo DAEMON_OK || echo DAEMON_FAIL
+bash -lic 'export CODEX_HOME="$1"; codex app-server daemon restart' -- "$CODEX_HOME" >/dev/null 2>&1 && echo DAEMON_OK || echo DAEMON_FAIL
 `;
   const r = await remoteScript(alias, script, 60000);
   if (r.out.includes('DAEMON_UNSUPPORTED')) throw httpError(400, 'daemonUnsupported');
   if (!r.out.includes('DAEMON_OK')) throw httpError(500, 'daemonFailed', { error: explainSshError(tail(r.err)) || M('noOutput') });
   log(alias, 'logDaemonRestarted');
+}
+
+// ---------- Codex history compatibility repair ----------
+// One operation checks the current transcript, then repairs all three error types.
+const CODEX_REPAIR_DIR = path.join(APP_DIR, 'tools', 'codex-history-repair');
+const LOCAL_TARGET = '@local';
+const repairInspections = new Map();
+function repairTarget(alias) {
+  if (alias !== LOCAL_TARGET) return getHost(alias);
+  if (process.platform !== 'win32') throw httpError(400, 'localRepairWindows');
+  return { alias: LOCAL_TARGET, codexHome: path.resolve(process.env.CODEX_HOME || path.join(HOME, '.codex')) };
+}
+function repairHelpers(alias) {
+  const names = alias === LOCAL_TARGET ? ['repair.py', 'codex_rpc.py', 'backups.py', 'local.py', 'windows_io.py', 'discovery.py'] : ['repair.py', 'codex_rpc.py', 'backups.py', 'discovery.py'];
+  try {
+    const files = Object.fromEntries(names.map(name => [name, fs.readFileSync(path.join(CODEX_REPAIR_DIR, name))]));
+    return { files, hash: names.map(name => hashText(files[name])).join('') +
+      hashText(alias === LOCAL_TARGET ? repairTarget(alias).codexHome : getHost(alias).codexHome || '') };
+  } catch (error) { if (error.status) throw error; throw httpError(500, 'repairMissing'); }
+}
+async function localHistoryCall(request, helper = 'local.py') {
+  const target = repairTarget(LOCAL_TARGET);
+  const result = await run('python', ['-B', path.join(CODEX_REPAIR_DIR, helper), '--codex-home', target.codexHome], {
+    input: JSON.stringify(request), timeout: request.apply || request.action === 'clear' ? 300000 : 120000,
+    env: { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+  });
+  if (result.code === -1 && /ENOENT/.test(result.err)) throw httpError(500, 'localPythonMissing');
+  return result;
+}
+function helperJson(result) {
+  const line = result.out.split(/\r?\n/).reverse().find(item => item.trim().startsWith('{'));
+  let parsed;
+  try { parsed = JSON.parse(line); } catch { throw httpError(502, 'raw', { text: tail(result.err, 800) || say('helperBad') }); }
+  if (result.code !== 0 && parsed.ok !== false) throw httpError(502, 'raw', { text: tail(result.err, 800) || say('helperBad') });
+  return parsed;
+}
+async function localHistoryStatus() {
+  return helperJson(await localHistoryCall({ action: 'status' }));
+}
+function validSessionRef(value) {
+  const s = String(value || '').trim();
+  if (!s || s.length > 128 || s.startsWith('-') || /[\x00-\x1f\x7f]/.test(s)) throw httpError(400, 'repairBadSession');
+  return s;
+}
+function codexRepairScript({ repair, rpc, backups, discovery, session, apply, verify, expectedHash, expectedConfig, expectedHome, homeScript = pythonCheck() }) {
+  return `set -e
+umask 077
+${homeScript}
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT HUP INT TERM
+echo '${b64(repair)}' | base64 -d > "$d/repair.py"
+echo '${b64(rpc)}' | base64 -d > "$d/codex_rpc.py"
+echo '${b64(backups)}' | base64 -d > "$d/backups.py"
+echo '${b64(discovery || fs.readFileSync(path.join(CODEX_REPAIR_DIR, 'discovery.py')))}' | base64 -d > "$d/discovery.py"
+echo '${b64(session)}' | base64 -d > "$d/session"
+cd "$d"
+python3 repair.py "$(cat "$d/session")" --codex-home "\${CODEX_HOME:-$HOME/.codex}" --combined${apply ? ' --apply' : ''}${verify ? ' --verify' : ''}${expectedHash ? ' --expected-sha256 ' + expectedHash : ''}${expectedConfig ? ' --expected-config-sha256 ' + expectedConfig : ''}${expectedHome ? ' --expected-home-sha256 ' + expectedHome : ''}
+`;
+}
+function parseCodexRepairResult(r) {
+  const output = [];
+  for (const line of r.out.split(/\r?\n/)) {
+    const s = line.trim();
+    if (!s.startsWith('{')) continue;
+    try { output.push(JSON.parse(s)); } catch { /* partial line */ }
+  }
+  const report = output.filter(x => x && x.thread_id && x.source_sha256).at(-1) || null;
+  const ok = r.code === 0 && !!report;
+  const error = ok ? null : report?.error || explainSshError(r.err) || tail(r.err, 800) || say('helperBad');
+  return { ok, error, output, report };
+}
+function validRepairSnapshot(report, local = false) {
+  return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(report.thread_id) &&
+    /^[0-9a-f]{64}$/.test(report.source_sha256) && /^[0-9a-f]{64}$/.test(report.candidate_sha256) &&
+    /^[0-9a-f]{64}$/.test(report.configuration_sha256) &&
+    (local || /^[0-9a-f]{64}$/.test(report.codex_home_sha256));
+}
+async function codexRepair(alias, body) {
+  repairTarget(alias);
+  const session = validSessionRef(body.session);
+  const mode = body.mode || 'combined';
+  if (mode !== 'combined' || [body.apply, body.verify].some(v => v !== undefined && typeof v !== 'boolean') || (body.verify && !body.apply)) {
+    throw httpError(400, 'repairBadMode');
+  }
+  const apply = body.apply === true;
+  const verify = body.verify === true;
+  const helpers = repairHelpers(alias);
+  const [repair, rpc, backups] = ['repair.py', 'codex_rpc.py', 'backups.py'].map(name => helpers.files[name]);
+  const toolHash = helpers.hash;
+  const executeRepair = (reference, applying = false, snapshot) => alias === LOCAL_TARGET ?
+    localHistoryCall({ action: 'repair', session: reference, apply: applying, verify: applying && verify,
+      expectedHash: snapshot?.sourceHash, expectedConfig: snapshot?.configHash }) :
+    remoteScript(alias, codexRepairScript({ repair, rpc, backups, discovery: helpers.files['discovery.py'], homeScript: remoteCodexEnv(alias), session: reference, apply: applying,
+      verify: applying && verify, expectedHash: snapshot?.sourceHash, expectedConfig: snapshot?.configHash, expectedHome: snapshot?.homeHash }), applying ? 300000 : 120000);
+  let inspection;
+  if (apply && body.inspectionId !== undefined) {
+    inspection = repairInspections.get(body.inspectionId);
+    if (!inspection || inspection.alias !== alias || inspection.session !== session || inspection.mode !== mode || inspection.toolHash !== toolHash || inspection.expires < Date.now()) {
+      throw httpError(409, 'repairNeedCheck');
+    }
+    repairInspections.delete(body.inspectionId);
+  }
+  if (apply && !inspection) {
+    const checked = parseCodexRepairResult(await executeRepair(session));
+    if (!checked.ok) {
+      log(alias, 'logRepairFailed', { error: checked.error });
+      return checked;
+    }
+    const report = checked.report;
+    if (!validRepairSnapshot(report, alias === LOCAL_TARGET)) {
+      throw httpError(502, 'helperBad');
+    }
+    inspection = { threadId: report.thread_id, sourceHash: report.source_sha256, configHash: report.configuration_sha256, homeHash: report.codex_home_sha256 };
+  }
+  const r = await executeRepair(inspection?.threadId || session, apply, inspection);
+  const result = parseCodexRepairResult(r);
+  if (!result.ok) {
+    log(alias, 'logRepairFailed', { error: result.error });
+    return result;
+  }
+  const report = result.report;
+  if (!validRepairSnapshot(report, alias === LOCAL_TARGET)) throw httpError(502, 'helperBad');
+  if (!apply && report.source_sha256 !== report.candidate_sha256) {
+    for (const [key, entry] of repairInspections) if (entry.expires < Date.now()) repairInspections.delete(key);
+    if (repairInspections.size >= 100) repairInspections.delete(repairInspections.keys().next().value);
+    result.inspectionId = crypto.randomBytes(18).toString('hex');
+    repairInspections.set(result.inspectionId, { alias, session, mode, toolHash,
+      threadId: report.thread_id, sourceHash: report.source_sha256, configHash: report.configuration_sha256, homeHash: report.codex_home_sha256, expires: Date.now() + 15 * 60000 });
+  }
+  log(alias, report.applied ? 'logRepairApplied' : 'logRepairChecked', { session: report.name || session });
+  if (report.backup_retention?.deletedCount) log(alias, 'logBackupsCleaned', { count: report.backup_retention.deletedCount });
+  return result;
+}
+async function codexSessions(alias) {
+  repairTarget(alias);
+  if (alias === LOCAL_TARGET) return helperJson(await localHistoryCall({ action: 'sessions' }));
+  const helper = fs.readFileSync(path.join(CODEX_REPAIR_DIR, 'discovery.py'));
+  const script = `set -e
+${remoteCodexEnv(alias)}
+f=$(mktemp)
+trap 'rm -f "$f"' EXIT HUP INT TERM
+printf '%s' '${b64(helper)}' | base64 -d > "$f"
+python3 "$f" --codex-home "$CODEX_HOME"
+`;
+  const r = await remoteScript(alias, script, 30000);
+  if (r.code !== 0) throw httpError(502, 'raw', { text: explainSshError(r.err) || tail(r.err) || say('noOutput') });
+  const line = r.out.split(/\r?\n/).reverse().find(l => l.trim().startsWith('{'));
+  let parsed; try { parsed = JSON.parse(line); } catch { throw httpError(502, 'raw', { text: tail(r.out) || say('noOutput') }); }
+  return { sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [] };
+}
+
+// Backup cleanup is restricted to the repair tool's own snapshot directory.
+const backupCleanupPreviews = new Map();
+function historyBackupPolicy(_host) {
+  return { keepPerSession: 1, autoClean: true };
+}
+function validBackupKeep(value) {
+  if (value !== 1) throw httpError(400, 'backupBadPolicy');
+  return value;
+}
+function saveHistoryBackupPolicy(alias, body) {
+  const host = repairTarget(alias);
+  const keepPerSession = validBackupKeep(body.keepPerSession);
+  if (body.autoClean !== true) throw httpError(400, 'backupBadPolicy');
+  host.historyBackupPolicy = { keepPerSession, autoClean: true };
+  if (alias !== LOCAL_TARGET) saveData();
+  return { policy: historyBackupPolicy(host) };
+}
+async function callHistoryBackups(alias, request) {
+  repairTarget(alias);
+  const helper = fs.readFileSync(path.join(CODEX_REPAIR_DIR, 'backups.py'));
+  if (alias === LOCAL_TARGET) {
+    const result = helperJson(await localHistoryCall(request, 'backups.py'));
+    return { ...result, helperHash: repairHelpers(alias).hash };
+  }
+  const script = `set -e
+umask 077
+${remoteCodexEnv(alias)}
+f=$(mktemp)
+r=$(mktemp)
+trap 'rm -f "$f" "$r"' EXIT HUP INT TERM
+echo '${b64(helper)}' | base64 -d > "$f"
+echo '${b64(JSON.stringify(request))}' | base64 -d > "$r"
+python3 "$f" --codex-home "$CODEX_HOME" < "$r"
+`;
+  const result = await remoteScript(alias, script, request.action === 'clear' ? 300000 : 120000);
+  const line = result.out.split(/\r?\n/).reverse().find(item => item.trim().startsWith('{'));
+  let parsed;
+  try { parsed = JSON.parse(line); } catch { throw httpError(502, 'raw', { text: explainSshError(result.err) || tail(result.err) || say('helperBad') }); }
+  if (result.code !== 0 && parsed.ok) throw httpError(502, 'helperBad');
+  return { ...parsed, helperHash: hashText(helper) + hashText(getHost(alias).codexHome || '') };
+}
+async function previewHistoryBackups(alias, keep) {
+  const host = repairTarget(alias);
+  const keepPerSession = validBackupKeep(keep === undefined ? historyBackupPolicy(host).keepPerSession : keep);
+  const result = await callHistoryBackups(alias, { action: 'preview', keepPerSession });
+  if (!result.ok) throw httpError(502, 'raw', { text: result.error || say('helperBad') });
+  for (const [key, preview] of backupCleanupPreviews) if (preview.expires < Date.now()) backupCleanupPreviews.delete(key);
+  if (backupCleanupPreviews.size >= 100) backupCleanupPreviews.delete(backupCleanupPreviews.keys().next().value);
+  const previewId = crypto.randomBytes(18).toString('hex');
+  backupCleanupPreviews.set(previewId, { alias, keepPerSession, helperHash: result.helperHash,
+    homeHash: result.data.codexHomeHash,
+    snapshot: result.data.snapshot, candidates: result.data.candidates,
+    clearAllSnapshot: result.data.clearAll?.ready === true ? result.data.clearAll.snapshot : null,
+    expires: Date.now() + 15 * 60000 });
+  return { ...result.data, previewId, policy: historyBackupPolicy(host) };
+}
+async function cleanHistoryBackups(alias, body, clearAll = false) {
+  repairTarget(alias);
+  const preview = backupCleanupPreviews.get(body.previewId);
+  if (!preview || preview.alias !== alias || preview.expires < Date.now() ||
+      (clearAll && !/^[0-9a-f]{64}$/.test(preview.clearAllSnapshot || '')) ||
+      preview.helperHash !== (alias === LOCAL_TARGET ? repairHelpers(alias).hash : hashText(fs.readFileSync(path.join(CODEX_REPAIR_DIR, 'backups.py'))) + hashText(getHost(alias).codexHome || ''))) {
+    throw httpError(409, 'backupNeedPreview');
+  }
+  backupCleanupPreviews.delete(body.previewId);
+  const request = clearAll ? { action: 'clear', snapshot: preview.clearAllSnapshot } : {
+    action: 'prune', keepPerSession: preview.keepPerSession, snapshot: preview.snapshot, candidates: preview.candidates };
+  if (preview.homeHash) request.expectedHome = preview.homeHash;
+  const result = await callHistoryBackups(alias, request);
+  if (result.ok) log(alias, clearAll ? 'logBackupsCleared' : 'logBackupsCleaned', { count: result.data.deletedCount });
+  else log(alias, 'logBackupsCleanupFailed', { error: result.error });
+  return result;
 }
 
 // ---------- add / remove servers ----------
@@ -835,6 +1386,7 @@ async function addHost(body) {
   if (data.hosts.some(h => h.alias.toLowerCase() === alias.toLowerCase())) throw httpError(400, 'aliasExists');
   const remotePort = body.remotePort ? validPort(body.remotePort) : data.settings.localPort;
   if (!remotePort) throw httpError(400, 'remotePortInvalid');
+  const auth = await prepareSshAuth(body.authMode || 'key', body.password);
 
   if (!sshEntry(alias)) {
     const hostname = String(body.hostname || '').trim();
@@ -843,16 +1395,16 @@ async function addHost(body) {
     if (!HOSTNAME_RE.test(hostname)) throw httpError(400, 'hostnameRequired');
     if (!USER_RE.test(user)) throw httpError(400, 'userInvalid');
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw httpError(400, 'sshPortInvalid');
-    appendSshHost({ alias, hostname, user, port });
+    const identityFile = String(body.identityFile || '').trim();
+    if (identityFile && (identityFile.length > 1024 || /[\x00-\x1f\x7f"%]/.test(identityFile) ||
+        (!path.isAbsolute(identityFile) && !/^~[/\\]/.test(identityFile)))) throw httpError(400, 'sshIdentityInvalid');
+    appendSshHost({ alias, hostname, user, port, identityFile });
     log(alias, 'logSshConfigWritten');
   }
 
-  let login = await testLogin(alias);
-  if (!login.ok && body.password) {
-    await setupKeyLogin(alias, String(body.password));
-    login = await testLogin(alias);
-  }
-  data.hosts.push({ alias, remotePort, autoStart: !!body.autoStart, addedAt: Date.now() });
+  const login = await testLogin(alias, auth);
+  if (auth.mode === 'password' && login.ok) sshPasswords.set(alias, auth);
+  data.hosts.push({ alias, remotePort, authMode: auth.mode, autoStart: !!body.autoStart, addedAt: Date.now() });
   saveData();
   const loginError = login.ok ? null : explainSshError(login.err) || M('connectFailed');
   if (login.ok) log(alias, 'logHostAddedOk');
@@ -860,10 +1412,25 @@ async function addHost(body) {
   if (login.ok && body.autoStart) startTunnel(alias);
   return { alias, login: login.ok, loginError };
 }
+async function setHostAuth(alias, body) {
+  const host = getHost(alias);
+  const auth = await prepareSshAuth(body.authMode, body.password);
+  const login = await testLogin(alias, auth);
+  if (!login.ok) throw httpError(400, 'sshAuthFailed', { error: explainSshError(login.err) || M('connectFailed') });
+  if (auth.mode === 'password') sshPasswords.set(alias, auth);
+  else sshPasswords.delete(alias);
+  host.authMode = auth.mode;
+  saveData();
+  log(alias, 'logSshAuthUpdated');
+  if (tstate(alias).wanted) restartTunnel(alias);
+  else if (body.connect === true) startTunnel(alias);
+  return { ok: true };
+}
 function removeHost(alias) {
   getHost(alias);
   stopTunnel(alias);
   tunnels.delete(alias);
+  sshPasswords.delete(alias);
   data.hosts = data.hosts.filter(h => h.alias !== alias);
   saveData();
   log(alias, 'logHostRemoved');
@@ -877,15 +1444,23 @@ function updateHost(alias, body) {
     next.remotePort = p;
   }
   if ('autoStart' in body) next.autoStart = !!body.autoStart;
+  if ('codexHome' in body) next.codexHome = validCodexHome(body.codexHome);
   const changedPort = next.remotePort !== h.remotePort;
+  const changedHome = next.codexHome !== h.codexHome;
   Object.assign(h, next);
   if (changedPort) { h.lastCheck = null; h.lastTest = null; if (h.native && (h.native.codex?.active || h.native.claude?.active)) h.nativeStale = true; }
+  if (changedHome) { h.native = null; h.lastCheck = null; }
   saveData();
   if (changedPort && tstate(alias).wanted) restartTunnel(alias);
 }
 function updateSettings(body) {
   const s = { ...data.settings };
-  if ('localPort' in body) { const p = validPort(body.localPort); if (!p) throw httpError(400, 'localPortInvalid'); s.localPort = p; }
+  if ('localPort' in body) {
+    const p = validPort(body.localPort);
+    if (!p) throw httpError(400, 'localPortInvalid');
+    if (p === PANEL_PORT) throw httpError(400, 'localPortConflict', { port: PANEL_PORT });
+    s.localPort = p;
+  }
   if ('magpieExe' in body) s.magpieExe = String(body.magpieExe).trim();
   if ('autoSyncMagpie' in body) s.autoSyncMagpie = !!body.autoSyncMagpie;
   if ('claudeBypass' in body) s.claudeBypass = !!body.claudeBypass;
@@ -898,6 +1473,7 @@ function updateSettings(body) {
   }
   const changedPort = s.localPort !== data.settings.localPort;
   data.settings = s;
+  if (!s.autoSyncMagpie) { clearTimeout(magpieSyncTimer); magpieSyncTimer = null; }
   saveData();
   if (changedPort) {
     externalCache = null;
@@ -906,14 +1482,16 @@ function updateSettings(body) {
 }
 
 // ---------- state ----------
-function hostView(h) {
+function hostView(h, entries) {
   const st = tstate(h.alias);
-  const e = sshEntry(h.alias);
+  const e = entries ? entries.find(entry => entry.alias.toLowerCase() === h.alias.toLowerCase()) : sshEntry(h.alias);
   return {
-    alias: h.alias, remotePort: h.remotePort, autoStart: !!h.autoStart,
+    alias: h.alias, remotePort: h.remotePort, autoStart: !!h.autoStart, codexHome: h.codexHome || '',
+    authMode: h.authMode || 'key', passwordReady: sshPasswords.has(h.alias),
     ssh: e ? { hostname: e.hostname, user: e.user, port: e.port } : null,
     native: h.native || null,
     nativeStale: !!h.nativeStale,
+    historyBackupPolicy: historyBackupPolicy(h),
     tunnel: { wanted: st.wanted, status: st.status, since: st.since, lastError: st.lastError, restarts: st.restarts, pid: st.proc ? st.proc.pid : null },
     lastCheck: h.lastCheck || null,
     lastTest: h.lastTest || null,
@@ -927,13 +1505,17 @@ function route(method, pattern, handler) { routes.push({ method, re: new RegExp(
 route('GET', '/api/state', async () => {
   const magpie = await magpieStatus();
   const fp = await magpieFingerprint(magpie);
+  const ssh = stateSshConfig();
+  const available = ssh.entries.filter(e => !data.hosts.some(h => h.alias.toLowerCase() === e.alias.toLowerCase()));
   return {
     magpie,
     settings: data.settings,
     magpieExeFound: findMagpieExe(),
-    hosts: data.hosts.map(hostView),
+    hosts: data.hosts.map(h => hostView(h, ssh.entries)),
     external: await findExternalTunnels(),
-    sshConfigHosts: parseSshConfig(readSshConfig()).map(e => e.alias).filter(a => !data.hosts.some(h => h.alias === a)),
+    sshConfigHosts: available.map(e => e.alias),
+    sshConfigEntries: available.map(({ alias, hostname, user, port }) => ({ alias, hostname, user, port })),
+    sshScan: { fileCount: ssh.fileCount, hostCount: ssh.entries.length, warnings: ssh.warnings },
     sync: {
       auto: data.settings.autoSyncMagpie !== false,
       changed: !!data.settings.lastMagpieHash && fp.hash !== data.settings.lastMagpieHash,
@@ -944,30 +1526,52 @@ route('GET', '/api/state', async () => {
   };
 });
 route('POST', '/api/sync/all', async () => syncAllMagpie('manual'));
+route('POST', '/api/ssh/rescan', async () => {
+  const ssh = stateSshConfig(true);
+  return { hostCount: ssh.entries.length, fileCount: ssh.fileCount, warnings: ssh.warnings };
+});
 route('GET', '/api/logs', async () => logs.slice(-200));
 route('POST', '/api/magpie/start', async () => { await startMagpie(); return {}; });
 route('POST', '/api/settings', async (m, b) => { updateSettings(b); return {}; });
 route('POST', '/api/hosts', async (m, b) => addHost(b));
 route('DELETE', '/api/hosts/([^/]+)', async m => { removeHost(m[1]); return {}; });
 route('POST', '/api/hosts/([^/]+)/update', async (m, b) => { updateHost(m[1], b); return {}; });
+route('POST', '/api/hosts/([^/]+)/auth', async (m, b) => setHostAuth(m[1], b));
 route('POST', '/api/hosts/([^/]+)/start', async m => { startTunnel(getHost(m[1]).alias); return {}; });
 route('POST', '/api/hosts/([^/]+)/stop', async m => { stopTunnel(getHost(m[1]).alias); return {}; });
 route('POST', '/api/hosts/([^/]+)/restart', async m => { restartTunnel(getHost(m[1]).alias); return {}; });
 route('POST', '/api/hosts/([^/]+)/check', async m => checkHost(m[1]));
 route('POST', '/api/hosts/([^/]+)/key', async (m, b) => {
-  getHost(m[1]);
-  if (!b.password) throw httpError(400, 'passwordRequired');
-  await setupKeyLogin(m[1], String(b.password));
-  const t = await testLogin(m[1]);
+  const host = getHost(m[1]);
+  if (typeof b.password !== 'string' || !b.password || b.password.length > 4096 || b.password.includes('\0')) throw httpError(400, 'passwordRequired');
+  await setupKeyLogin(m[1], b.password);
+  const t = await testLogin(m[1], { mode: 'key' });
   if (!t.ok) throw httpError(500, 'keyStillFails', { error: explainSshError(t.err) || M('connectFailed') });
+  host.authMode = 'key';
+  sshPasswords.delete(m[1]);
+  saveData();
+  if (tstate(m[1]).wanted) restartTunnel(m[1]);
   return {};
 });
-route('POST', '/api/hosts/([^/]+)/sync', async m => { await syncOpencode(m[1]); return {}; });
+route('POST', '/api/hosts/([^/]+)/sync', async m => syncOpencode(m[1]));
 route('POST', '/api/hosts/([^/]+)/native/(apply|restore)', async (m, b) => {
   const tool = String(b.tool || '');
   return m[2] === 'apply' ? nativeApply(m[1], tool, b.force) : nativeRestore(m[1], tool, b.force);
 });
 route('POST', '/api/hosts/([^/]+)/codex-daemon', async m => { await restartCodexDaemon(m[1]); return {}; });
+route('POST', '/api/hosts/([^/]+)/codex-repair', async (m, b) => codexRepair(m[1], b));
+route('GET', '/api/hosts/([^/]+)/codex-sessions', async m => codexSessions(m[1]));
+route('GET', '/api/hosts/([^/]+)/codex-backups', async m => previewHistoryBackups(m[1]));
+route('POST', '/api/hosts/([^/]+)/codex-backups/preview', async (m, b) => previewHistoryBackups(m[1], b.keepPerSession));
+route('POST', '/api/hosts/([^/]+)/codex-backups/cleanup', async (m, b) => cleanHistoryBackups(m[1], b));
+route('POST', '/api/hosts/([^/]+)/codex-backups/clear', async (m, b) => cleanHistoryBackups(m[1], b, true));
+route('POST', '/api/hosts/([^/]+)/codex-backups/policy', async (m, b) => saveHistoryBackupPolicy(m[1], b));
+route('GET', '/api/local/codex-status', async () => localHistoryStatus());
+route('GET', '/api/local/codex-sessions', async () => codexSessions(LOCAL_TARGET));
+route('POST', '/api/local/codex-repair', async (_m, b) => codexRepair(LOCAL_TARGET, b));
+route('POST', '/api/local/codex-backups/preview', async (_m, b) => previewHistoryBackups(LOCAL_TARGET, b.keepPerSession));
+route('POST', '/api/local/codex-backups/cleanup', async (_m, b) => cleanHistoryBackups(LOCAL_TARGET, b));
+route('POST', '/api/local/codex-backups/clear', async (_m, b) => cleanHistoryBackups(LOCAL_TARGET, b, true));
 route('POST', '/api/hosts/([^/]+)/test', async (m, b) => testInference(m[1], b.model));
 route('POST', '/api/all/(start|stop)', async m => {
   for (const h of data.hosts) (m[1] === 'start' ? startTunnel : stopTunnel)(h.alias);
@@ -979,8 +1583,18 @@ const operationLocks = new Set();
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
-    let s = '';
-    req.on('data', d => { s += d; if (s.length > 1e6) { reject(httpError(413, 'bodyTooLarge')); req.destroy(); } });
+    let s = '', tooLarge = false;
+    req.on('data', d => {
+      if (tooLarge) return;
+      s += d;
+      if (s.length > 1e6) {
+        tooLarge = true;
+        // Keep consuming the remaining bytes so the client can read the 413
+        // response instead of seeing a connection reset.
+        s = '';
+        reject(httpError(413, 'bodyTooLarge'));
+      }
+    });
     req.on('error', reject);
     req.on('end', () => {
       try {
@@ -1024,7 +1638,8 @@ const server = http.createServer(async (req, res) => {
     const m = url.pathname.match(r.re).map((v, i) => (i ? decodeURIComponent(v) : v));
     const body = req.method === 'POST' ? await readBody(req) : {};
     const lock = req.method === 'POST' && url.pathname === '/api/hosts' ? 'add-host' :
-      req.method === 'POST' && /\/(sync|key|test|check|codex-daemon|native\/apply|native\/restore)$/.test(url.pathname) ? m[1] : null;
+      req.method === 'DELETE' && /^\/api\/hosts\/[^/]+$/.test(url.pathname) ? m[1] :
+      req.method === 'POST' && /\/(update|sync|auth|key|test|check|codex-daemon|codex-repair|native\/apply|native\/restore|codex-backups\/(?:preview|cleanup|clear|policy))$/.test(url.pathname) ? url.pathname.startsWith('/api/local/') ? LOCAL_TARGET : m[1] : null;
     if (lock && operationLocks.has(lock)) throw httpError(409, 'opBusy');
     if (lock) operationLocks.add(lock);
     try { send(res, 200, (await r.handler(m, body)) || {}); }
@@ -1039,10 +1654,10 @@ function shutdown() {
   if (closing) return;
   closing = true;
   server.close();
-  for (const [, st] of tunnels) { st.wanted = false; clearTimeout(st.timer); if (st.proc) st.proc.kill(); }
-  const children = [...tunnels.values()].map(st => st.proc).filter(Boolean);
-  const deadline = setTimeout(() => process.exit(0), 3000);
-  Promise.all(children.map(child => new Promise(resolve => child.once('close', resolve))))
+  const stopped = [...tunnels.keys()].map(stopTunnel);
+  sshPasswords.clear();
+  const deadline = setTimeout(() => process.exit(0), 3500);
+  Promise.all(stopped)
     .then(() => { clearTimeout(deadline); process.exit(0); });
 }
 process.on('SIGINT', shutdown);
@@ -1106,4 +1721,4 @@ if (require.main === module) {
   else if (process.argv.includes('--status')) panelCommand('status');
   else startPanel();
 }
-module.exports = { parseSshConfig, validPort, forwardSpec, portCleanupScript, cleanupRemotePort, updateSettings, updateHost, getHost, startTunnel, stopTunnel, restartTunnel, hostView, tstate, data: () => data, server, startPanel, ALIAS_RE, HOSTNAME_RE, ensureAskpass, nativeCall, nativeStatus, nativeApply, nativeRestore, pickModel, appendCapped, I18N };
+module.exports = { parseSshConfig, scanSshConfig, setHostAuth, validPort, forwardSpec, portCleanupScript, cleanupRemotePort, updateSettings, updateHost, getHost, startTunnel, stopTunnel, restartTunnel, hostView, tstate, data: () => data, server, startPanel, PANEL_PORT, ALIAS_RE, HOSTNAME_RE, ensureAskpass, keyInstallScript, nativeCall, nativeStatus, nativeApply, nativeRestore, pickModel, appendCapped, sanitizeOpencodeProvider, sanitizeModelMetadata, I18N, validSessionRef, codexRepair, codexRepairScript, parseCodexRepairResult, historyBackupPolicy, saveHistoryBackupPolicy, previewHistoryBackups, cleanHistoryBackups, LOCAL_TARGET, terminateChild, startMagpie, syncOpencode, remoteCodexEnv, eventRecord, pollMagpieConfig };

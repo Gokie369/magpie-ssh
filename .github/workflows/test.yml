@@ -1,0 +1,37 @@
+name: Tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            node: '22'
+            python: '3.11'
+          - os: ubuntu-22.04
+            node: '18'
+            python: '3.7'
+          - os: ubuntu-latest
+            node: '24'
+            python: '3.13'
+          - os: macos-latest
+            node: '22'
+            python: '3.11'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: npm test
+      - run: git diff --exit-code

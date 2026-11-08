@@ -5,6 +5,7 @@ Read one JSON action from stdin. Never print credentials or complete configurati
 import base64
 import copy
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -12,6 +13,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+
+_spec = importlib.util.spec_from_file_location("magpie_toml", os.path.join(os.path.dirname(__file__), "tools/toml-config.py"))
+toml = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(toml)
 
 
 def digest(raw):
@@ -30,10 +35,14 @@ def read_bytes(file):
 def atomic_write(file, raw):
     directory = os.path.dirname(file)
     os.makedirs(directory, mode=0o700, exist_ok=True)
+    if shutil.disk_usage(directory).free < len(raw) + 1024 * 1024:
+        raise RuntimeError("Insufficient free disk space for native configuration")
     fd, tmp = tempfile.mkstemp(prefix=".magpie-native-", dir=directory)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp, file)
     finally:
         if os.path.exists(tmp):
@@ -47,11 +56,19 @@ def load_json(raw):
     return value
 
 
-def codex_catalog(home, model, extra=None, metadata=None):
+def permission_default_mode(value):
+    if not isinstance(value, dict):
+        return None
+    permissions = value.get("permissions")
+    return permissions.get("defaultMode") if isinstance(permissions, dict) else None
+
+
+def codex_catalog(home, model, extra=None, metadata=None, codex_home=None, authoritative=False):
     """Register magpie model ids so Codex's /model picker can select them."""
     try:
         proc = subprocess.run(
-            ["bash", "-lic", "codex debug models --bundled"],
+            ["bash", "-lic", 'export CODEX_HOME="$1"; codex debug models --bundled', "--",
+             codex_home or os.path.join(home, ".codex")],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
         )
         data = json.loads(proc.stdout)
@@ -59,7 +76,7 @@ def codex_catalog(home, model, extra=None, metadata=None):
     except Exception:
         templates = []
     if not templates:
-        cache = os.path.join(home, ".codex/models_cache.json")
+        cache = os.path.join(codex_home or os.path.join(home, ".codex"), "models_cache.json")
         try:
             with open(cache, encoding="utf-8") as handle:
                 templates = json.load(handle).get("models", [])
@@ -67,7 +84,7 @@ def codex_catalog(home, model, extra=None, metadata=None):
             raise ValueError("Cannot load Codex model schema; catalog unchanged")
     base = model.split("/")[-1]
     template = next((m for m in templates if m.get("slug") == base), None) or templates[0]
-    candidates = [model]
+    candidates = [] if authoritative else [model]
     for slug in extra or []:
         if isinstance(slug, str) and re.fullmatch(r"[A-Za-z0-9._/:\[\]-]{1,128}", slug):
             candidates.append(slug)
@@ -85,16 +102,29 @@ def codex_catalog(home, model, extra=None, metadata=None):
         entry["supported_in_api"] = True
         entry["priority"] = priority
         info = (metadata or {}).get(slug, {})
+        if not isinstance(info, dict):
+            info = {}
+        variants = info.get("variants")
         levels = []
-        for variant, options in info.get("variants", {}).items():
-            effort = options.get("reasoningEffort", variant)
-            if effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra") and effort not in levels:
-                levels.append(effort)
-        entry["supported_reasoning_levels"] = [{"effort": x, "description": x} for x in levels]
-        entry["default_reasoning_level"] = levels[0] if levels else None
-        limits = info.get("limit", {})
-        if limits.get("context"):
-            entry["context_window"] = limits["context"]
+        if isinstance(variants, dict):
+            for variant, options in variants.items():
+                if not isinstance(options, dict):
+                    continue
+                effort = options.get("reasoningEffort", variant)
+                if effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra") and effort not in levels:
+                    levels.append(effort)
+        if levels:
+            entry["supported_reasoning_levels"] = [{"effort": x, "description": x} for x in levels]
+            entry["default_reasoning_level"] = levels[0]
+        # Without local metadata, keep the template's valid reasoning hints, but
+        # never inherit another model's context window.
+        limits = info.get("limit")
+        context = limits.get("context") if isinstance(limits, dict) else None
+        try:
+            context = int(context)
+        except (TypeError, ValueError):
+            context = 0
+        entry["context_window"] = context if 1024 <= context <= 10000000 else 128000
         # Model prompts and service tiers from another model must not be copied.
         for key in ("model_messages", "availability_nux", "service_tiers", "additional_speed_tiers"):
             entry.pop(key, None)
@@ -102,9 +132,11 @@ def codex_catalog(home, model, extra=None, metadata=None):
         # Older Codex builds require this field; some catalogs omit it.
         entry.setdefault("supports_parallel_tool_calls", True)
         entries.append(entry)
-    target = os.path.join(home, ".codex/magpie-models.json")
+    target = os.path.join(codex_home or os.path.join(home, ".codex"), "magpie-models.json")
     os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
-    atomic_write(target, (json.dumps({"models": entries}, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    content = (json.dumps({"models": entries}, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    if read_bytes(target) != content:
+        atomic_write(target, content)
     return target
 
 
@@ -114,114 +146,26 @@ def codex_config(raw, port, model, catalog_path=None):
     Only the selected provider's endpoint/auth is redirected to the tunnel.
     """
     text = (raw or b"").decode("utf-8-sig")
-    if '"""' in text or "'''" in text:
-        raise ValueError("Multiline TOML strings need manual configuration; original file unchanged")
-    lines = text.splitlines(keepends=True)
-    first_table = next((i for i, line in enumerate(lines) if line.lstrip().startswith("[")), len(lines))
-    root = lines[:first_table]
-    for line in root:
-        if re.match(r'^\s*["\']?model_providers["\']?\s*[.=]', line):
-            raise ValueError("Inline/dotted model_providers needs manual configuration")
-    provider = "OpenAI"
-    for line in root:
-        match = re.match(r'^\s*model_provider\s*=\s*"([^"]+)"\s*(?:#.*)?$', line)
-        if match:
-            provider = match.group(1)
-    if not re.fullmatch(r'[A-Za-z0-9_.-]+', provider):
-        raise ValueError("Provider id is too complex for automatic configuration")
-
-    # Rewrite root model_provider/model/model_catalog_json in place, keeping all other root keys.
-    eol = "\r\n" if "\r\n" in text else "\n"
-    out_root = []
-    saw_provider = saw_model = saw_catalog = False
-    for line in root:
-        match = re.match(r'^(\s*)("?)(model_provider|model|model_catalog_json)\2(\s*=\s*)(.*?)(\r?\n)?$', line)
-        if match and match.group(3) in ("model_provider", "model", "model_catalog_json"):
-            key = match.group(3)
-            if key == "model_provider":
-                value = provider
-            elif key == "model":
-                value = model
-            else:
-                if not catalog_path:
-                    out_root.append(line)
-                    saw_catalog = True
-                    continue
-                existing = match.group(5).strip()
-                if existing and existing not in ('"%s"' % catalog_path, "'%s'" % catalog_path, '"~/.codex/magpie-models.json"'):
-                    raise ValueError("Existing model_catalog_json needs manual merge")
-                value = catalog_path
-            out_root.append('%s%s = "%s"%s' % (match.group(1), key, value, match.group(6) or ""))
-            saw_provider = saw_provider or key == "model_provider"
-            saw_model = saw_model or key == "model"
-            saw_catalog = saw_catalog or key == "model_catalog_json"
-        else:
-            out_root.append(line)
-    if not saw_provider:
-        out_root.insert(0, 'model_provider = "%s"%s' % (provider, eol))
-    if not saw_model:
-        out_root.append('model = "%s"%s' % (model, eol))
-    if catalog_path and not saw_catalog:
-        out_root.append('model_catalog_json = "%s"%s' % (catalog_path, eol))
-
-    # Find the provider's table and replace it. Its sub-tables are dropped because
-    # env_key/auth would conflict with the local bearer token.
-    header_re = re.compile(r'^\s*\[\s*model_providers\s*\.\s*([A-Za-z0-9_.-]+)\s*\]\s*(?:#.*)?$')
-    start = None
-    for i, line in enumerate(lines[first_table:], first_table):
-        match = header_re.match(line)
-        if match and match.group(1) == provider:
-            if start is not None:
-                raise ValueError("Duplicate provider table: " + provider)
-            start = i
-    if start is None:
-        raise ValueError("Provider table not found: " + provider)
-    end = start + 1
-    sub_re = re.compile(r'^\s*\[\s*model_providers\s*\.\s*' + re.escape(provider) + r'\s*\.')
-    while end < len(lines):
-        stripped = lines[end].lstrip()
-        if stripped.startswith("["):
-            if sub_re.match(lines[end]):
-                end += 1
-                continue
-            break
-        end += 1
-
-    # Keep the provider ID for history, and label the gateway accurately.
-    name = "magpie"
-    block = [
-        "[model_providers.%s]%s" % (provider, eol),
-        'name = "%s"%s' % (name, eol),
-        'base_url = "http://127.0.0.1:%d/v1"%s' % (port, eol),
-        'wire_api = "responses"%s' % eol,
-        "requires_openai_auth = false" + eol,
-        # Local placeholder; real upstream credentials stay on Windows.
-        'experimental_bearer_token = "magpie"%s' % eol,
-    ]
-    result = "".join(out_root) + "".join(lines[first_table:start]) + "".join(block) + "".join(lines[end:])
-    result = result.rstrip("\r\n") + eol
-
-    # Validate whole TOML when a parser is available, without installing one.
-    try:
-        import tomllib as toml
-    except ImportError:
-        try:
-            import tomli as toml
-        except ImportError:
-            try:
-                from pip._vendor import tomli as toml
-            except ImportError:
-                toml = None
-    if toml is not None:
-        parsed = toml.loads(result)
-        if parsed.get("model_provider") != provider or parsed.get("model") != model:
-            raise ValueError("TOML validation failed")
-        if parsed.get("model_providers", {}).get(provider, {}).get("base_url") != "http://127.0.0.1:%d/v1" % port:
-            raise ValueError("Provider validation failed")
-    return result.encode("utf-8")
+    parsed = toml.loads(text)
+    provider = parsed.get("model_provider", "OpenAI")
+    if not isinstance(provider, str) or not provider or any(ord(char) < 32 for char in provider):
+        raise ValueError("Invalid Codex provider ID")
+    existing = parsed.get("model_catalog_json")
+    if catalog_path and existing and os.path.expanduser(existing) != catalog_path:
+        raise ValueError("Existing model_catalog_json needs manual merge")
+    changes = {("model_provider",): provider, ("model",): model}
+    if catalog_path:
+        changes[("model_catalog_json",)] = catalog_path
+    settings = {"name": "magpie", "base_url": "http://127.0.0.1:%d/v1" % port,
+                "wire_api": "responses", "requires_openai_auth": False,
+                "experimental_bearer_token": "magpie", "env_key": None,
+                "env_key_instructions": None, "http_headers": None, "env_http_headers": None}
+    changes.update({("model_providers", provider, key): value for key, value in settings.items()})
+    return toml.update(text, changes).encode("utf-8")
 
 
-def claude_config(raw, port, model, window=None, windows=None, bypass=False):
+def claude_config(raw, port, model, window=None, windows=None, bypass=False,
+                  original_default_mode=None, restore_bypass=False):
     config = load_json(raw)
     try:
         window = max(100000, min(1000000, int(window)))
@@ -244,7 +188,9 @@ def claude_config(raw, port, model, window=None, windows=None, bypass=False):
         entry = settings.setdefault(name, {})
         if not isinstance(entry, dict):
             raise ValueError("Claude modelSettings entry must be an object")
-        entry["autoCompactWindow"] = value
+        # Leave room for generation and prompt growth before reaching the upstream limit.
+        reserve = max(50000, min(80000, int(value * 0.2)))
+        entry["autoCompactWindow"] = max(100000, value - reserve)
     env = config.setdefault("env", {})
     if not isinstance(env, dict):
         raise ValueError("Claude env must be an object")
@@ -255,22 +201,39 @@ def claude_config(raw, port, model, window=None, windows=None, bypass=False):
         "ANTHROPIC_MODEL": model,
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1",
+        "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "32768",
     })
     config["model"] = model
+    permissions = config.get("permissions")
     if bypass:
-        permissions = config.setdefault("permissions", {})
+        if permissions is None:
+            permissions = config.setdefault("permissions", {})
         if not isinstance(permissions, dict):
             raise ValueError("Claude permissions must be an object")
         permissions["defaultMode"] = "bypassPermissions"
+    elif restore_bypass and permissions is not None:
+        if not isinstance(permissions, dict):
+            raise ValueError("Claude permissions must be an object")
+        if original_default_mode is None:
+            permissions.pop("defaultMode", None)
+        else:
+            permissions["defaultMode"] = original_default_mode
     return (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
-def paths(home, tool):
-    return os.path.join(home, ".codex/config.toml" if tool == "codex" else ".claude/settings.json")
+def paths(home, tool, codex_home=None):
+    return os.path.join(codex_home or os.path.join(home, ".codex"), "config.toml") if tool == "codex" else os.path.join(home, ".claude/settings.json")
 
 
-def status(home, tool, state_dir):
-    file = paths(home, tool)
+def state_directory(home, tool, codex_home):
+    directory = os.path.join(home, ".config/magpie-panel/native")
+    if tool == "codex" and codex_home != os.path.realpath(os.path.join(home, ".codex")):
+        directory = os.path.join(directory, digest(codex_home.encode("utf-8"))[:16])
+    return directory
+
+
+def status(home, tool, state_dir, codex_home=None):
+    file = paths(home, tool, codex_home)
     raw = read_bytes(file)
     record_file = os.path.join(state_dir, tool + ".json")
     record = load_json(read_bytes(record_file))
@@ -308,34 +271,29 @@ def rolling_backup(file, raw):
 
 def dispatch(request, home=None):
     home = home or os.path.expanduser("~")
-    state_dir = os.path.join(home, ".config/magpie-panel/native")
+    codex_home = os.path.realpath(os.path.expanduser(request.get("codexHome") or os.environ.get("CODEX_HOME") or os.path.join(home, ".codex")))
     action = request.get("action")
     if action == "status":
-        return {tool: status(home, tool, state_dir) for tool in ("codex", "claude")}
+        return {tool: status(home, tool, state_directory(home, tool, codex_home), codex_home) for tool in ("codex", "claude")}
     if action == "catalog":
+        state_dir = state_directory(home, "codex", codex_home)
         model = request.get("model", "")
         if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9._/:\[\]-]{1,128}", model):
             raise ValueError("Invalid model")
-        catalog = codex_catalog(home, model, request.get("extra") or [], request.get("metadata"))
-        file = paths(home, "codex")
+        file = paths(home, "codex", codex_home)
         raw = read_bytes(file)
         record_file = os.path.join(state_dir, "codex.json")
         record = load_json(read_bytes(record_file))
+        if record.get("active") and digest(raw) != record.get("appliedHash"):
+            raise ValueError("Configuration changed after activation; refusing catalog update")
+        catalog = codex_catalog(home, model, request.get("extra"), request.get("metadata"), codex_home,
+                                request.get("authoritative", False))
         if record.get("active"):
             text = raw.decode("utf-8-sig")
-            provider = re.search(r'^model_provider\s*=\s*"([A-Za-z0-9_.-]+)"', text, re.M)
+            provider = toml.loads(text).get("model_provider")
             if not provider:
                 raise ValueError("Cannot identify active Codex provider")
-            pattern = r'(\[model_providers\.' + re.escape(provider.group(1)) + r'\]\s*\n)([^\[]*)'
-            def rename(match):
-                block = match.group(2)
-                block = re.sub(r'^name\s*=.*$', 'name = "magpie"', block, flags=re.M)
-                return match.group(1) + block
-            text = re.sub(pattern, rename, text)
-            if re.search(r'^model_catalog_json\s*=', text, re.M):
-                text = re.sub(r'^model_catalog_json\s*=.*$', 'model_catalog_json = ' + json.dumps(catalog), text, flags=re.M)
-            else:
-                text = 'model_catalog_json = ' + json.dumps(catalog) + '\n' + text
+            text = toml.update(text, {("model_catalog_json",): catalog, ("model_providers", provider, "name"): "magpie"})
             updated = text.encode("utf-8")
             if updated != raw:
                 rolling_backup(file, raw)
@@ -346,7 +304,8 @@ def dispatch(request, home=None):
     tool = request.get("tool")
     if tool not in ("codex", "claude") or action not in ("apply", "restore"):
         raise ValueError("Invalid native CLI action")
-    file = paths(home, tool)
+    state_dir = state_directory(home, tool, codex_home)
+    file = paths(home, tool, codex_home)
     raw = read_bytes(file)
     record_file = os.path.join(state_dir, tool + ".json")
     record = load_json(read_bytes(record_file))
@@ -385,16 +344,25 @@ def dispatch(request, home=None):
             raise ValueError("Backup changed; refusing overwrite")
     else:
         source = raw
-    if force and tool == "claude" and isinstance(load_json(source).get("model"), str) and load_json(source).get("model"):
-        model = load_json(source)["model"]
+    bypass = bool(request.get("bypass"))
+    original_default = permission_default_mode(load_json(source)) if tool == "claude" and source is not None else None
+    if tool == "claude" and "originalDefaultMode" not in record:
+        baseline = (read_bytes(record["backup"]) if record.get("originalExists") else None) if record.get("active") else source
+        if record.get("active") and digest(baseline) != record.get("originalHash"):
+            raise ValueError("Backup changed; refusing permission migration")
+        record["originalDefaultMode"] = permission_default_mode(load_json(baseline)) if baseline else None
+    restore_bypass = tool == "claude" and not bypass and (
+        bool(record.get("bypassApplied")) or original_default == "bypassPermissions")
     window = request.get("contextWindow")
     limits = ((request.get("metadata") or {}).get(model) or {}).get("limit") or {}
     try:
         window = int(limits.get("context")) or window
     except (TypeError, ValueError):
         pass
-    catalog_path = codex_catalog(home, model, request.get("extra"), request.get("metadata")) if tool == "codex" else None
-    updated = codex_config(source, port, model, catalog_path) if tool == "codex" else claude_config(source, port, model, window, request.get("windows"), bool(request.get("bypass")))
+    catalog_path = os.path.join(codex_home, "magpie-models.json") if tool == "codex" else None
+    updated = codex_config(source, port, model, catalog_path) if tool == "codex" else claude_config(
+        source, port, model, window, request.get("windows"), bypass,
+        record.get("originalDefaultMode"), restore_bypass)
     if not record.get("active"):
         backup = os.path.join(state_dir, tool + ".original.bak")
         if source is not None:
@@ -407,9 +375,13 @@ def dispatch(request, home=None):
                 except OSError:
                     pass
         record = {"originalExists": source is not None, "originalHash": digest(source), "backup": backup,
-                  "originalMode": os.stat(file).st_mode & 0o777 if source is not None else 0o600}
+                  "originalMode": os.stat(file).st_mode & 0o777 if source is not None else 0o600,
+                  "originalDefaultMode": original_default, "bypassApplied": False}
     elif raw is not None:
         rolling_backup(file, raw)
+    if tool == "codex":
+        codex_catalog(home, model, request.get("extra"), request.get("metadata"), codex_home)
+    record["bypassApplied"] = tool == "claude" and bypass
     record.update({"active": True, "appliedHash": digest(updated), "port": port, "model": model})
     # Save recoverable metadata first; a failed config write is detected as a hash conflict.
     atomic_write(record_file, json.dumps(record).encode("utf-8"))
@@ -419,6 +391,8 @@ def dispatch(request, home=None):
 
 if __name__ == "__main__":
     try:
+        if sys.version_info < (3, 7):
+            raise RuntimeError("Python 3.7 or newer is required on the remote server")
         home = os.environ.get("MAGPIE_NATIVE_HOME") or None
         print(json.dumps({"ok": True, "data": dispatch(json.load(sys.stdin), home)}, ensure_ascii=False))
     except Exception as error:

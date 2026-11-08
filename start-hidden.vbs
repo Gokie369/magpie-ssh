@@ -1,6 +1,6 @@
 Option Explicit
 ' Start the magpie SSH tunnel panel without any console window.
-' Output goes to panel.log next to this script; server.js keeps it under 1 MB.
+' Output goes to panel.log in the user's local magpie-ssh-panel data directory.
 Dim shell, fso, dir
 Set shell = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
@@ -13,5 +13,5 @@ End If
 
 shell.CurrentDirectory = dir
 ' 0 = hidden window, False = do not wait. server.js opens the browser itself.
-' server.js writes UTF-8 output to panel.log, trimming old lines to stay under 1 MB.
+' server.js writes UTF-8 output outside the repository, capped at 1 MB.
 shell.Run "cmd /c node.exe server.js --log panel.log", 0, False

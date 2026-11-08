@@ -28,7 +28,7 @@ This lets a CLI running on the remote server use the magpie instance running on 
 - Linux or another Unix-like SSH server.
 - SSH access and a user with a home directory.
 - `curl` for the connection check and inference test.
-- `python3` for OpenCode synchronization and native Codex/Claude configuration.
+- `python3` 3.7 or newer for synchronization, native configuration and history repair. The TOML parser is bundled; pip and additional Python packages are not required.
 - `bash` is recommended for discovering CLI installations and for the optional Codex daemon restart button.
 
 ## Download and start
@@ -45,25 +45,29 @@ The panel listens only on `http://127.0.0.1:3480` and normally opens that addres
 
 ### Start without a console window
 
-`start-hidden.vbs` launches the same backend with no visible cmd/PowerShell window. Its output is written to `panel.log` in the project folder (UTF-8, kept under 1 MB by dropping the oldest lines), so startup errors are still diagnosable. Use **Quit panel** in the web UI or double-click `stop-hidden.vbs` to stop it; Ctrl+C is not available in hidden mode.
+`start-hidden.vbs` launches the same backend with no visible cmd/PowerShell window. Its output is written to `%LOCALAPPDATA%\magpie-ssh-panel\panel.log` (UTF-8, kept under 1 MB by dropping the oldest lines), so startup errors are still diagnosable. Use **Quit panel** in the web UI or double-click `stop-hidden.vbs` to stop it; Ctrl+C is not available in hidden mode.
 
 `start.bat` / `stop.bat` remain available for troubleshooting and show a console window. A desktop shortcut should point to `wscript.exe "<folder>\start-hidden.vbs"` (or directly to `start-hidden.vbs`) to stay hidden.
 
-The first launch creates `hosts.json` next to the panel. It contains your servers and local settings and is intentionally ignored by Git. Do not copy it into a public issue or commit it to a repository.
+Server selections, ports and local settings are stored in `%LOCALAPPDATA%\magpie-ssh-panel\hosts.json`, outside the code repository. An older `hosts.json` next to the panel is migrated on startup and removed only after the new file is saved successfully. Passwords are never written to this file. On Linux, runtime data uses `${XDG_STATE_HOME:-~/.local/state}/magpie-ssh-panel/`.
+
+The event list survives restarts in a capped `events.jsonl` in the same user data directory. It stores event types, server aliases, numeric counts and known CLI names; error text, conversation names, model replies and credentials are omitted. Detailed messages remain in process memory for the current run. Panel-owned SSH processes have bounded shutdown and timeout handling, with forced termination of a stuck local child when needed. Concurrent magpie start requests share one launch.
 
 ## Quick start
 
 1. Start magpie and confirm that its local API is listening on port `3425`, or set the port in **Settings**.
 2. Open the panel and choose **Add server**.
-3. Enter an SSH alias. An alias already present in `~/.ssh/config` reuses its existing host, user, port, key, proxy, and other SSH options.
-4. For a new alias, enter the host address, SSH user, and SSH port. Choose a remote tunnel port, normally `3425`.
-5. Use an existing key login, or enter the server password once so the panel can create a dedicated Ed25519 key and append its public key to `authorized_keys`. The password is not saved and the private key is not uploaded.
+3. Select a discovered alias under **Servers from local SSH configuration**. The panel scans `~/.ssh/config` and its `Include` files, including multiple files, wildcard paths and paths with spaces; **Rescan local SSH** refreshes the list. Discovery does not execute `Match exec` or proxy commands, or read private key contents. Actual connections use system OpenSSH and its original configuration, including jump hosts and other options.
+4. For a new alias, enter the address, user, SSH port and optional local private key path; these are saved to local `~/.ssh/config`. Choose a remote tunnel port, normally `3425`.
+5. Choose **Local key / SSH agent** or **Server password**. Key mode uses configured `IdentityFile` entries, default keys and the agent; load passphrase-protected keys into the agent first. Password mode connects directly without installing a key. Passwords stay only in panel process memory for connections and reconnects; they are cleared on exit and must be entered again under **Connection method** after restarting the panel. **Set up key login** remains a separate explicit action for generating a dedicated key and installing its public key.
 6. Turn on the server switch. Use **Check** to verify the remote HTTP path and **Test model** to make a small inference request.
 7. Optionally enable automatic start for the tunnel and automatic magpie configuration synchronization in Settings.
 
 Different physical servers may use the same remote port. Different users on the same physical server share the same remote port space, so they need different ports. The tunnel binds both ends to loopback; it is not a public reverse proxy.
 
 The first SSH connection uses OpenSSH `StrictHostKeyChecking=accept-new`: a new fingerprint is recorded, but a changed fingerprint is rejected. Verify the server address and fingerprint in security-sensitive environments.
+
+Local SSH files, private keys and passwords are never included in configuration sync to servers or in repository content. Discovery results are served only by the loopback panel. Runtime configuration, the password helper and new logs live in the user data directory outside the checkout. Git also ignores `hosts*.json`, `.ssh/`, environment files, private key files, logs, database snapshots and local exports. Source and tests use fictional server and conversation examples.
 
 ## Native Codex and Claude Code
 
@@ -85,6 +89,10 @@ No `codex-magpie` or `claude-magpie` wrapper is installed.
 - It writes `~/.codex/magpie-models.json` and registers it through `model_catalog_json`, allowing `/model` to list the live magpie models and their available reasoning levels.
 - After a catalog update, newer Codex versions may need **Restart Codex server** on the server card. This runs `codex app-server daemon restart` and can interrupt running Codex tasks. `codex --no-daemon` is an alternative for a one-off check.
 
+Each server card also has a **Codex home** field. Leave it blank to discover the server's `CODEX_HOME` from its environment/login shell, falling back to `~/.codex`; an explicit absolute path or `~/...` takes precedence. Native configuration, catalogs, conversation discovery, repair, backup management and daemon commands all use this directory. Claude retains its normal `~/.claude` configuration and restore state. Changing the directory requires a new history inspection or backup preview.
+
+Codex configuration uses a complete TOML parser and validates the edited document before writing. Multiline strings, quoted and dotted keys, inline tables and unrelated settings are supported; unrelated statements keep their original text. Python 3.11+ uses `tomllib`; older versions use the included, unmodified Tomli 2.0.1 source and license.
+
 ### Claude Code
 
 - It updates `~/.claude/settings.json` with the remote magpie URL, model, and authentication token.
@@ -104,9 +112,59 @@ The panel watches these local sources:
 - `~/.config/opencode/opencode.json`
 - the live magpie `/v1/models` response
 
-When automatic sync is enabled, a change waits briefly and then syncs all configured servers. The remote old file is saved as one rolling `*.magpie-panel.bak`. Only client configuration is synchronized; magpie credentials, login files, quotas, and other local gateway data are not copied to the server.
+When automatic sync is enabled, a change waits briefly and then syncs all configured servers. A successful live inventory is authoritative, including an empty list: removed models disappear from the panel-owned provider and active Codex catalogs. If the gateway is unavailable or returns an invalid inventory, OpenCode synchronization preserves the remote model list and automatic catalog synchronization waits for recovery. Equal content does not rewrite configuration, catalogs or backups. Changes keep one rolling `*.magpie-panel.bak`; unrelated providers and settings remain intact. An existing `opencode.jsonc` is never silently shadowed by creating a new `opencode.json`.
+
+Only an explicit allowlist of client metadata is sent: recognized runtime packages, model IDs and names, reasoning variants, safe generation settings, supported compatibility flags, capabilities, costs and context/output limits. Unknown fields, custom runtime paths, arbitrary request bodies, headers, environment values and `{env:...}` / `{file:...}` expansions are excluded. Custom extensions outside this allowlist need a manual remote merge. The remote provider uses the fixed `magpie` placeholder token; upstream credentials, login files, quotas and other local gateway data stay on this PC.
 
 The Codex catalog is built from the live model IDs and local OpenCode metadata. A model appearing in `/model` does not by itself prove that every upstream model supports Codex tool calls; verify models before relying on them for unattended work.
+
+## Repairing Codex history compatibility
+
+One operation handles three history errors: `The requested item was created under a different Azure OpenAI resource`, `The encrypted content ... could not be verified` / `Encrypted content could not be decrypted or parsed`, and `Item ... not found` / `store=false`. `Error running remote compact task` is an outer label; inspect its attached inner error. Healthy history can contain ciphertext and server IDs; finding them does not prove a fault or justify routine cleanup.
+
+Use **Local Codex → History repair** for this Windows PC, or the same button on an SSH server card. **Conversation location** switches between local and remote history; the backup dialog has its own location selector.
+
+**Local Windows repair** uses the panel process's `CODEX_HOME`, defaulting to `~/.codex`. It reads the local index, read-only SQLite metadata and active transcripts directly, without SSH. The latest indexed name is used; the active database path takes precedence over obsolete duplicate rollout files. Ambiguous names or paths stop the operation. Inspection does not start Codex, create backups or call a model.
+
+Before a local write, finish tasks and background terminals and exit Codex Desktop, CLI and the VS Code Codex extension. The panel shows detected client PIDs and checks again before backup and writing, without terminating clients. Native Windows writer locks cover the whole file; atomic replacement preserves file permissions and validates the UUID, transcript and configuration hashes. Executables are discovered on PATH and in Codex Desktop/VS Code installations. A short-lived app-server reloads the original UUID after repair; optional verification uses the latest ended turn. Without an executable, file repair remains available but the conversation must be reopened manually and API verification is unavailable. Local Python 3.7+ is required. Restart the panel after changing `CODEX_HOME`.
+
+To repair:
+
+1. Choose a recent conversation or enter its name (for example `sample-session`) or UUID. Suggestions use the latest name and select by UUID to avoid duplicate-name and rename ambiguity.
+2. Optionally paste the full error to check applicability. There is no mode to select.
+3. Press **One-click repair** directly. The backend checks automatically and binds the current UUID, complete history lineage, configuration hash, resolved history directory and helper version, then backs up, repairs all three issues and reloads the original UUID. No manual check is required. Optional **Check only** shows proposed changes without backups, restarts or model requests. Changed history, configuration or directory invalidates the inspection.
+4. Original and candidate records, the existing session index and history SQLite are backed up to `CODEX_HOME/backups/history-repair/<time>-<session-id>/`. Free disk space is checked before replacing an older backup or writing history, and SQLite backup progress has a timeout. The new backup is completed before replacing that session's previous copies and writing history under the writer lock. At most one backup is retained per session.
+5. Counts for all three fixes, backup rotation, reload outcome and API verification status are shown; the JSON report can be downloaded. Optional verification sends one real request through the original session/current gateway with the full effective context and ordinary API usage. Not verified, applied but verification failed, and verified `OK` are distinct outcomes. If nothing needs repair, no new backup, reload or model request occurs.
+
+The combined repair clears known optional server IDs on messages, reasoning, tools and compaction checkpoints, clears known `reasoning.encrypted_content`, then removes empty reasoning placeholders from the effective context, including items made empty by clearing ciphertext. Compacted history metadata stays aligned. Encrypted intermediate peer parts are removed only if that message has a complete plaintext `MESSAGE` / `FINAL_ANSWER` payload, or the same sender, recipient and turn already have a plaintext final answer. An interrupted message with its own plaintext payload needs no separate final answer; existing plaintext stays identical. Clearing ciphertext loses the corresponding internal reasoning state.
+
+Paginated conversations follow `session_meta.history_base` through every inherited prefix. Reports and inspection tokens bind the entire lineage. Individual record byte lengths, ordinals, segment cutoffs and excluded tails stay unchanged. Top-level empty reasoning becomes an empty token-count event at the same ordinal, avoiding a pagination gap. One backup contains every segment's original and candidate, still capped at one backup per conversation. Missing sources, cycles, conflicting identities or inconsistent boundaries stop the operation. `CODEX_HOME` itself may be a symlink or Windows junction; links beneath `sessions` or `archived_sessions` are rejected, and locks and writes use the resolved directory. An interrupted multi-file apply reports the files already written and retains the complete backup.
+
+Archived conversations appear with an **Archived** label. They can be inspected and repaired while keeping their archive state; repair skips automatic resume. Restore the conversation in Codex before reopening it or requesting API verification. An unreadable current session database stops discovery instead of selecting a possibly obsolete transcript from an older database.
+
+Readable summaries and messages, tool arguments and outputs, `call_id` links, the thread ID, current gateway, provider and model settings are preserved. Fields such as `id`, `type` and `encrypted_content` inside tool business data are left intact. Contextual ciphertext in encrypted `compaction` checkpoints stays identical. Verification may still fail if that ciphertext is incompatible; the checkpoint is preserved. A known peer message without its own confirmed complete plaintext payload or a same-turn final answer keeps its ciphertext and metadata. Combined repair continues with other known items and reports the retained count; persistent decryption errors need further investigation. Unknown encrypted structures still stop repair.
+
+SSH sessions must be idle. Running tasks, pending input or background terminals stop repair instead of being killed; other clients reconnect after the brief restart. Local Windows repair uses closed clients and native writer locks as described above. Return to the original conversation afterwards, and refresh or reopen it if the old error is still on screen.
+
+Upstream account, deployment or Azure resource rotation can cause these errors. If they recur within a few turns, ask the gateway operator to inspect `trace_id` and resource/ciphertext compatibility for the same session. Local repair cannot guarantee compatible future routing. Do not use it for 401, 429, quota or network errors.
+
+Informed by [codex-api-compat](https://github.com/Lester0504/codex-api-compat), repair recognizes non-hex server IDs and distinguishes 429/rate limits/temporary high demand from history failures. Long server IDs are cleared only on known history items; short local IDs remain intact. An ID-only `item_reference` stops repair because its complete context cannot be established, rather than silently dropping it. Business fields and compaction ciphertext are preserved. No compatibility proxy is reinstalled; the current gateway and provider configuration stay in place.
+
+The tool lives in `tools/codex-history-repair/`. Local runs execute these scripts directly; SSH sends them to a temporary directory on the server for each run, leaving any existing `~/.codex/tools/` copy untouched.
+
+### Cleaning up repair backups
+
+**Manage backups** is available under **Local Codex**, on each server card and in the history repair dialog. It lists entries and sizes under `CODEX_HOME/backups/history-repair/` at the selected location (default `~/.codex/backups/history-repair/`) and explains retention for old-backup cleanup. The preview counts nested files, including config and compatibility archives created by other tools. Symlinks and Windows junctions are counted as links without accessing their targets.
+
+The fixed policy is **at most one repair backup per conversation, with automatic replacement enabled**. Saved rules from older versions are migrated. The previous backup stays usable until the staged replacement is fully written and synced. The complete replacement is promoted, older copies for that session are removed, and only then is history repaired. Old and staged files coexist briefly during creation. Failed repairs, reloads or verification still retain only the new complete backup, without recent, unfinished-repair or verified-backup exemptions. A failed backup write removes its staging files and preserves the previous backup.
+
+**Preview cleanup** only reads directories and reports. **Delete previewed old backups** deletes only the listed snapshot directories. A preview expires after 15 minutes; added or changed backups, or an updated cleanup helper, require another preview. Deletion is limited to recognized ordinary files in recognized snapshot directories and does not use recursive removal.
+
+**Clear all backups** removes every entry under this directory on the **selected PC or server** after one confirmation. This includes the last backup, incomplete snapshots, config copies and old compatibility or compaction archives; it does not retain one per conversation. The scope is fixed to this backup directory. Actual sessions, the session index, current configuration and other backup directories are unaffected. Clearing leaves zero backups; the next history repair still creates a new one first.
+
+Clearing is bound to the complete previewed directory tree, file content hashes, metadata and resolved `CODEX_HOME`. Added or changed content, a changed directory target or an updated helper invalidates the preview. Linux uses pinned directory descriptors; Windows uses native file handles without following reparse points. Neither uses a broad recursive path deletion. Clearing shares the repair lock. A deletion failure stops the operation and reports removed items, bytes, remaining contents and errors. Deletion cannot be undone. Opening or refreshing the dialog previews only; it never clears automatically.
+
+Starting or refreshing the panel does not delete accumulated backups. Repair automatically rotates the target session; **Manage backups** can preview and prune older copies across all sessions on that server. Backup creation, rotation, repair and verification share a remote lock so cleanup cannot delete an active snapshot. Unexpected content, symlinks or deletion permissions that prevent safe replacement stop repair with a reported error, before creating additional backups. A filesystem deletion failure may temporarily leave directories to clean up; retries first reconcile the existing directories.
 
 ## Language and controls
 
@@ -123,7 +181,7 @@ The web UI includes a Chinese/English switch in the top-right controls. The choi
 
 - The panel and all tunnel endpoints bind to `127.0.0.1`; do not expose port `3480` through a proxy or port forward.
 - API requests require a random token generated for each panel launch and cross-site browser origins are rejected. This protects against accidental browser requests, not against another local Windows user with access to the same machine.
-- Passwords are used only during one-time public-key installation and are never written to `hosts.json`.
+- Passwords are used only for SSH authentication and are never written to `hosts.json`. Password-mode credentials stay in panel process memory for reconnects; key installation is a separate explicit action.
 - The panel does not provide arbitrary remote shell execution. It sends narrowly scoped scripts for checks and configuration updates.
 - `bypassPermissions` can allow destructive commands without confirmation. Keep it disabled unless the server and project are trusted.
 - The panel refuses changed SSH host keys and invalid JSON/configuration instead of silently overwriting them.
@@ -162,19 +220,33 @@ Check that Node.js is version 18 or newer, that port `3480` is available, and th
 - `index.html` — browser UI.
 - `i18n.js` — shared Chinese/English message tables.
 - `native-cli.py` — remote native CLI configuration and byte-preserving backup/restore helper.
+- `tools/toml-config.py`, `tools/vendor/tomli/` — validated TOML edits and the bundled parser/license for older Python.
+- `tools/sync-opencode.py` — authoritative provider synchronization, no-op detection and rolling backups.
+- `tools/codex-history-repair/` — combined repair for three Codex history errors, single backup rotation and isolated replay tests; the CLI checks by default.
 - `start.bat` / `stop.bat` — Windows launch and shutdown scripts with a console.
 - `start-hidden.vbs` / `stop-hidden.vbs` — windowless launch and shutdown; output goes to `panel.log`.
-- `server.test.js` and `native-cli.test.py` — isolated regression tests.
+- `tools/test.js`, `tools/test-ssh.py`, `tools/config.test.py` and the other `*.test.*` files — portable entry points and isolated regressions.
+- `.github/workflows/test.yml` — Windows, Linux and macOS test matrix across supported Node/Python versions.
 
 Run the tests from the project directory:
 
 ```powershell
-node --test server.test.js
-python native-cli.test.py
+npm test
+npm run check
+npm run test:node
+npm run test:python
+# Optional native paginated-lineage check; requires a local Codex binary:
+python -B tools/codex-history-repair/lineage.integration.py --binary <path-to-codex>
+# Optional SSH validation on a server you choose:
+python -B tools/test-ssh.py <ssh-alias> --native
 ```
 
-The test suite uses temporary homes and does not contact your servers or modify your local Codex/OpenCode configuration.
+`npm test` requires Git and Python 3.7+ as well as Node; set `PYTHON` to an interpreter path if discovery needs help. It checks syntax and runs Node and Python suites, with Python site packages disabled. Unit tests use isolated homes, fake clients and temporary backup trees, clear inherited Codex state overrides and do not contact your servers or modify real CLI configuration. Platform-specific cases are skipped on other systems; the CI matrix covers both Windows handles/junctions and POSIX locks/deletion.
+
+The optional SSH runner transfers only explicitly listed source/test files to a temporary directory, excludes Git metadata and all local runtime/private files, and removes the directory on exit. `--native` additionally runs the installed Codex binary against a synthetic loopback endpoint, verifies original-UUID reload and inherited-context replay, and captures one deliberately rejected test request. It does not send an external model request or access real conversations. The standalone native check uses the same isolation.
 
 ## License
 
 This project is released under the [MIT License](LICENSE). magpie, Codex, Claude Code, OpenCode, and Node.js remain the property of their respective authors.
+
+Bundled Tomli 2.0.1 is distributed under its [upstream MIT license](tools/vendor/tomli/LICENSE); provenance and the verified distribution hash are recorded in [tools/vendor/README.md](tools/vendor/README.md).

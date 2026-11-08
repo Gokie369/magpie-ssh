@@ -7,34 +7,65 @@ const os = require('node:os');
 const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
 const cp = require('node:child_process');
+const vm = require('node:vm');
 
 // 完全隔离配置和 SSH 子进程，不接触用户服务器、密钥和配置。
 const parent = path.join(process.env.LOCALAPPDATA || os.tmpdir(), process.env.LOCALAPPDATA ? 'Temp/opencode' : 'opencode');
 fs.mkdirSync(parent, { recursive: true });
 const dir = fs.mkdtempSync(path.join(parent, 'magpie-panel-test-'));
 const home = path.join(dir, 'home');
+const runtime = path.join(dir, 'runtime');
+const dataFile = path.join(runtime, 'hosts.json');
 fs.mkdirSync(path.join(home, '.ssh'), { recursive: true });
 fs.writeFileSync(path.join(home, '.ssh/config'), 'Host imported-host\n HostName 192.0.2.1\n User tester\n');
-fs.writeFileSync(path.join(dir, 'server.js'), fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8').replace('const HOME = os.homedir();', 'const HOME = ' + JSON.stringify(home) + ';'));
+fs.writeFileSync(path.join(dir, 'server.js'), fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8')
+  .replace('const HOME = os.homedir();', 'const HOME = ' + JSON.stringify(home) + ';')
+  .replace(/^const LOCAL_DIR = .+;$/m, 'const LOCAL_DIR = ' + JSON.stringify(runtime) + ';'));
 fs.copyFileSync(path.join(__dirname, 'index.html'), path.join(dir, 'index.html'));
 fs.copyFileSync(path.join(__dirname, 'i18n.js'), path.join(dir, 'i18n.js'));
+fs.mkdirSync(path.join(dir, 'tools/codex-history-repair'), { recursive: true });
+for (const file of ['repair.py', 'codex_rpc.py', 'backups.py', 'local.py', 'windows_io.py']) fs.copyFileSync(path.join(__dirname, 'tools/codex-history-repair', file), path.join(dir, 'tools/codex-history-repair', file));
+fs.copyFileSync(path.join(__dirname, 'tools/codex-history-repair/discovery.py'), path.join(dir, 'tools/codex-history-repair/discovery.py'));
+for (const file of ['toml-config.py', 'sync-opencode.py']) fs.copyFileSync(path.join(__dirname, 'tools', file), path.join(dir, 'tools', file));
+fs.mkdirSync(path.join(dir, 'tools/vendor/tomli'), { recursive: true });
+for (const file of ['__init__.py', '_parser.py', '_re.py', '_types.py', 'LICENSE']) fs.copyFileSync(path.join(__dirname, 'tools/vendor/tomli', file), path.join(dir, 'tools/vendor/tomli', file));
+fs.copyFileSync(path.join(__dirname, 'native-cli.py'), path.join(dir, 'native-cli.py'));
 fs.writeFileSync(path.join(dir, 'hosts.json'), JSON.stringify({ settings: { localPort: 3425 }, hosts: [{ alias: 'test-host', remotePort: 3425, autoStart: false }] }));
 const originalSpawn = cp.spawn;
 const children = [];
-cp.spawn = (cmd, args) => {
-  assert.equal(cmd, 'ssh');
+let remoteReply = null;
+let loginReply = null;
+let localReply = null;
+cp.spawn = (cmd, args, options) => {
+  assert.ok(['ssh', 'python', path.join(dir, 'synthetic-magpie.exe')].includes(cmd));
   const p = new EventEmitter();
   p.pid = 100000 + children.length;
   p.stdout = new PassThrough(); p.stderr = new PassThrough(); p.stdin = new PassThrough();
+  p.input = '';
+  p.stdin.on('data', d => { p.input += d.toString(); });
   p.args = args;
+  p.options = options;
+  p.unref = () => {};
   p.kill = () => { p.killed = true; process.nextTick(() => p.emit('close', 0)); return true; };
   children.push(p);
-  if (args.at(-1) === 'echo MAGPIE_LOGIN_OK') process.nextTick(() => { p.stdout.end('MAGPIE_LOGIN_OK\n'); p.emit('close', 0); });
-  if (args.at(-1) === 'sh -s') process.nextTick(() => { p.stdout.end('MAGPIE_CLEANUP_UNSAFE\n'); p.emit('close', 0); });
+  if (cmd === path.join(dir, 'synthetic-magpie.exe')) process.nextTick(() => p.emit('spawn'));
+  if (cmd === 'python') process.nextTick(async () => {
+    const result = localReply ? await localReply(JSON.parse(p.input), args, options) : { out: '{}', code: 0 };
+    p.stdout.end(result.out || ''); p.stderr.end(result.err || ''); p.emit('close', result.code || 0);
+  });
+  if (args.at(-1) === 'echo MAGPIE_LOGIN_OK') process.nextTick(() => {
+    const result = loginReply ? loginReply(p) : { out: 'MAGPIE_LOGIN_OK\n', code: 0 };
+    p.stdout.end(result.out || ''); p.stderr.end(result.err || ''); p.emit('close', result.code || 0);
+  });
+  if (args.at(-1) === 'sh -s') process.nextTick(async () => {
+    const result = remoteReply ? await remoteReply(p.input) : { out: 'MAGPIE_CLEANUP_UNSAFE\n', code: 0 };
+    p.stdout.end(result.out || ''); p.stderr.end(result.err || ''); p.emit('close', result.code || 0);
+  });
   return p;
 };
 const app = require(path.join(dir, 'server.js'));
 const tick = () => new Promise(resolve => setImmediate(resolve));
+const remoteSnapshot = { configuration_sha256: 'c'.repeat(64), codex_home_sha256: 'd'.repeat(64) };
 
 after(() => {
   app.server.close();
@@ -53,6 +84,720 @@ test('both languages define the same message keys and the page uses only known k
   const server = fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8');
   for (const m of server.matchAll(/(?:httpError\(\d+, |M\(|log\([^,]+, )'(\w+)'/g)) assert.ok(m[1] in MESSAGES.en, 'missing message ' + m[1]);
   assert.equal(app.I18N.format('en', 'logTunnelDropped', { error: { key: 'sshTimeout' }, delay: 3 }), 'Tunnel dropped: Connection timed out: server unreachable; reconnecting in 3s');
+});
+
+test('codex repair accepts Unicode names and UUIDs but rejects control characters and options', () => {
+  assert.equal(app.validSessionRef(' sample-session '), 'sample-session');
+  assert.equal(app.validSessionRef('查看'), '查看');
+  assert.equal(app.validSessionRef('PPO fixed'), 'PPO fixed');
+  const id = '11111111-2222-4333-8444-555555555555';
+  assert.equal(app.validSessionRef(id), id);
+  for (const bad of ['', '-x', 'a\u0000b', 'x'.repeat(129)]) {
+    assert.throws(() => app.validSessionRef(bad));
+  }
+});
+
+test('repair response uses the final report and preserves applied state on verification failure', () => {
+  const initial = { thread_id: 'id', source_sha256: 'source', applied: false };
+  const final = { ...initial, applied: true, backup_directory: '/private/backup', verification: 'passed', validation: { text: 'OK' } };
+  const result = app.parseCodexRepairResult({ code: 0, err: '', out: [initial, { '备份目录': '/private/backup' }, final, { '结果': '完成' }].map(JSON.stringify).join('\n') });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.report, final);
+  const failure = { ...final, verification: 'failed', error: 'different Azure OpenAI resource' };
+  const partial = app.parseCodexRepairResult({ code: 1, err: '停止', out: [initial, failure].map(JSON.stringify).join('\n') });
+  assert.equal(partial.ok, false);
+  assert.equal(partial.report.applied, true);
+  assert.equal(partial.error, failure.error);
+  assert.equal(app.parseCodexRepairResult({ code: 0, out: 'not a report', err: '' }).ok, false);
+});
+
+test('repair report makes retained opaque peer ciphertext visible instead of claiming complete repair', () => {
+  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const source = html.match(/function showRepair\(result\) \{[\s\S]*?\n\}/)[0];
+  const elements = { repairOut: { style: {} }, repairDownload: {} };
+  const context = { $: id => elements[id], repairResult: null, repairAlias: 'test-host', targetLabel: alias => alias,
+    t: (key, params) => params?.n !== undefined ? key + ':' + params.n : key };
+  vm.runInNewContext(source, context);
+  context.showRepair({ ok: true, report: { thread_id: '11111111-2222-4333-8444-555555555555',
+    source_sha256: 'a'.repeat(64), candidate_sha256: 'b'.repeat(64), applied: true,
+    resumed_thread_id: '11111111-2222-4333-8444-555555555555', verification: 'not_requested',
+    counts: { encrypted_peer_parts_preserved: 1, server_item_ids_cleared: 2 } } });
+  const lines = elements.repairOut.textContent.split('\n');
+  assert.ok(lines.includes('repairPeersKept:1'));
+  assert.ok(lines.includes('repairKnownItemsDone'));
+  assert.ok(!lines.includes('repairDone'));
+  assert.ok(lines.includes('repairUnverified'));
+});
+
+test('repair report includes inherited segments and reports a partial multi-file apply honestly', () => {
+  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const source = html.match(/function showRepair\(result\) \{[\s\S]*?\n\}/)[0];
+  const elements = { repairOut: { style: {} }, repairDownload: {} };
+  const context = { $: id => elements[id], repairResult: null, repairAlias: 'test-host', targetLabel: alias => alias,
+    t: (key, params) => params?.n !== undefined ? key + ':' + params.n : key };
+  vm.runInNewContext(source, context);
+  context.showRepair({ ok: false, error: 'synthetic second-file failure', report: {
+    thread_id: '11111111-2222-4333-8444-555555555555', source_sha256: 'a'.repeat(64), candidate_sha256: 'b'.repeat(64),
+    history_segments: 3, applied: true, partial_apply: true, applied_files: ['sessions/parent.jsonl'],
+    verification: 'not_requested', counts: { server_item_ids_cleared: 20 } } });
+  const lines = elements.repairOut.textContent.split('\n');
+  assert.ok(lines.includes('repairHistorySegments:3'));
+  assert.ok(lines.includes('repairFilesPartial:1'));
+  assert.ok(lines.includes('repairIdsPlanned:20'));
+  assert.ok(lines.includes('repairAppliedPartial'));
+  assert.ok(!lines.includes('repairIdsCleared:20'));
+  assert.ok(!lines.includes('repairDone'));
+});
+
+test('OpenCode sync strips provider and model credentials before sending to a server', () => {
+  const provider = {
+    name: 'magpie', npm: '@ai-sdk/openai-compatible',
+    options: { apiKey: 'REAL-PROVIDER-KEY', baseURL: 'http://127.0.0.1:3425/v1', setCacheKey: true,
+      headers: { Authorization: 'Bearer REAL-PROVIDER-KEY' } },
+    models: { 'model-a': { name: 'A', limit: { context: 1000 }, variants: { high: { reasoningEffort: 'high' } },
+      options: { apiKey: 'REAL-MODEL-KEY' } } },
+  };
+  const sanitized = app.sanitizeOpencodeProvider(provider);
+  const text = JSON.stringify(sanitized);
+  assert.equal(text.includes('REAL-PROVIDER-KEY'), false);
+  assert.equal(text.includes('REAL-MODEL-KEY'), false);
+  assert.equal(sanitized.options.apiKey, 'magpie');
+  assert.equal(sanitized.options.baseURL, undefined);
+  assert.equal(sanitized.options.setCacheKey, true);
+  assert.equal(sanitized.models['model-a'].name, 'A');
+  assert.equal(sanitized.models['model-a'].limit.context, 1000);
+});
+
+test('key installation transports public-key comments as base64, not shell source', () => {
+  const publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample x';id>/tmp/proof;echo'";
+  const script = app.keyInstallScript(publicKey);
+  assert.doesNotMatch(script, /x';id>/);
+  const encoded = script.match(/printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d/)[1];
+  assert.equal(Buffer.from(encoded, 'base64').toString(), publicKey);
+});
+
+test('model metadata sent to native helpers is reduced to reasoning and context fields', () => {
+  const metadata = app.sanitizeModelMetadata({
+    model: { variants: { high: { reasoningEffort: 'high', apiKey: 'secret' } }, limit: { context: 400000 }, apiKey: 'secret' },
+    invalid: 'not-an-object',
+    oversized: { limit: { context: 999999999 } },
+  });
+  assert.deepEqual(metadata, {
+    model: { variants: { high: { reasoningEffort: 'high' } }, limit: { context: 400000 } },
+    oversized: {},
+  });
+});
+
+test('provider allowlist drops unknown nested payloads, file expansions and custom runtime paths', () => {
+  const provider = app.sanitizeOpencodeProvider({
+    name: 'magpie', package: 'file:///private/runtime.js', customCredential: 'PRIVATE',
+    settings: { credentialBlob: 'PRIVATE', apiKey: 'PRIVATE', baseURL: 'https://secret.example', reasoningEffort: 'high' },
+    models: { model: { name: '{file:/private/secret}', arbitrary: { data: 'PRIVATE' },
+      variants: [{ id: 'high', settings: { reasoningEffort: 'high', tenantSecret: 'PRIVATE' }, body: { metadata: 'PRIVATE' } }],
+      capabilities: { tools: true, input: ['text'], secret: 'PRIVATE' } } },
+  });
+  assert.doesNotMatch(JSON.stringify(provider), /PRIVATE|private|secret\.example/);
+  assert.equal(provider.package, undefined);
+  assert.equal(provider.settings.apiKey, 'magpie');
+  assert.equal(provider.settings.reasoningEffort, 'high');
+  assert.equal(provider.models.model.variants[0].settings.reasoningEffort, 'high');
+  assert.deepEqual(app.sanitizeModelMetadata(provider.models).model.variants, { high: { reasoningEffort: 'high' } });
+});
+
+test('remote Codex home is encoded and changing it invalidates repair and cleanup previews', async () => {
+  const host = app.getHost('test-host'), original = host.codexHome;
+  const session = '11111111-2222-4333-8444-555555555555';
+  try {
+    const custom = "/srv/codex home/'$(DO_NOT_EXECUTE)'";
+    app.updateHost(host.alias, { codexHome: custom });
+    const script = app.remoteCodexEnv(host.alias);
+    assert.ok(script.includes(Buffer.from(custom).toString('base64')));
+    assert.doesNotMatch(script, /DO_NOT_EXECUTE/);
+    assert.match(script, /export CODEX_HOME/);
+    remoteReply = () => ({ out: JSON.stringify({ ...remoteSnapshot, thread_id: session, source_sha256: 'a'.repeat(64), candidate_sha256: 'b'.repeat(64) }) });
+    const inspection = await app.codexRepair(host.alias, { session });
+    remoteReply = () => ({ out: JSON.stringify({ ok: true, data: clearAllPlan() }) });
+    const preview = await app.previewHistoryBackups(host.alias);
+    app.updateHost(host.alias, { codexHome: '/srv/other-home' });
+    const before = children.length;
+    await assert.rejects(app.codexRepair(host.alias, { session, apply: true, inspectionId: inspection.inspectionId }), error => error.status === 409);
+    await assert.rejects(app.cleanHistoryBackups(host.alias, { previewId: preview.previewId }, true), error => error.status === 409);
+    assert.equal(children.length, before);
+    const saved = fs.readFileSync(dataFile, 'utf8');
+    assert.throws(() => app.updateHost(host.alias, { codexHome: 'relative/path', autoStart: true }));
+    assert.equal(fs.readFileSync(dataFile, 'utf8'), saved);
+  } finally { remoteReply = null; app.updateHost(host.alias, { codexHome: original || '' }); }
+});
+
+test('remote native staging carries the complete parser and works without site packages', async () => {
+  const stage = path.join(dir, 'staged-native');
+  fs.mkdirSync(stage);
+  try {
+    remoteReply = script => {
+      const files = new Set();
+      for (const match of script.matchAll(/(?:echo|printf '%s') '([A-Za-z0-9+/=]+)' \| base64 -d > "\$d\/([^"\n]+)"/g)) {
+        const name = match[2];
+        assert.ok(['native.py', 'tools/toml-config.py', 'request', ...['__init__.py', '_parser.py', '_re.py', '_types.py', 'LICENSE'].map(file => 'tools/vendor/tomli/' + file)].includes(name));
+        const target = path.join(stage, name);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, Buffer.from(match[1], 'base64'));
+        files.add(name);
+      }
+      assert.equal(files.size, 8);
+      const code = String.raw`import builtins, importlib.util, json, os, pathlib, sys
+original_import = builtins.__import__
+def isolated_import(name, *args, **kwargs):
+    if name in {'tomllib', 'tomli', 'pip'} or name.startswith('pip.'):
+        raise ImportError('synthetic dependency-free Python')
+    return original_import(name, *args, **kwargs)
+builtins.__import__ = isolated_import
+spec = importlib.util.spec_from_file_location('staged_native', sys.argv[1])
+native = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(native)
+native.subprocess.run = lambda *args, **kwargs: type('BundledModels', (), {'stdout': json.dumps({'models': [{'slug': 'template'}]})})()
+home = pathlib.Path(sys.argv[2])
+file = home / '.codex/config.toml'
+original = b'model_provider="Open.AI"\n[model_providers."Open.AI"]\nname="old"\n'
+native.atomic_write(str(file), original)
+request = {'action': 'apply', 'tool': 'codex', 'port': 3425, 'model': 'synthetic-model', 'codexHome': str(file.parent)}
+assert native.dispatch(request, str(home))['applied']
+assert native.toml.loads(file.read_text())['model_providers']['Open.AI']['wire_api'] == 'responses'
+assert native.toml.parser().__version__ == '2.0.1'
+assert native.dispatch(dict(request, action='restore'), str(home))['restored']
+assert file.read_bytes() == original
+print('staged helper passed')`;
+      const executable = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+      assert.match(cp.execFileSync(executable, ['-S', '-B', '-c', code, path.join(stage, 'native.py'), path.join(stage, 'isolated-home')], { encoding: 'utf8', windowsHide: true, timeout: 15000 }), /staged helper passed/);
+      return { out: JSON.stringify({ ok: true, data: { staged: true } }) };
+    };
+    assert.deepEqual(await app.nativeCall('test-host', { action: 'status' }), { staged: true });
+  } finally { remoteReply = null; }
+});
+
+test('turning off automatic sync cancels a queued configuration write', async () => {
+  const previousFetch = global.fetch, previousSetTimeout = global.setTimeout, previousClearTimeout = global.clearTimeout;
+  const settings = { ...app.data().settings };
+  let queued, cancelled = false;
+  const timer = {};
+  global.fetch = async () => ({ ok: true, json: async () => ({ data: [{ id: 'synthetic-new-model' }] }) });
+  global.setTimeout = (callback, delay, ...args) => delay === 3000 ? (queued = callback, timer) : previousSetTimeout(callback, delay, ...args);
+  global.clearTimeout = value => { if (value === timer) cancelled = true; else previousClearTimeout(value); };
+  try {
+    app.data().settings.autoSyncMagpie = true;
+    app.data().settings.lastMagpieHash = 'synthetic-old-hash';
+    await app.pollMagpieConfig();
+    assert.equal(typeof queued, 'function');
+    app.updateSettings({ autoSyncMagpie: false });
+    assert.equal(cancelled, true);
+    const before = children.length;
+    queued();
+    await tick();
+    assert.equal(children.length, before);
+  } finally {
+    global.fetch = previousFetch; global.setTimeout = previousSetTimeout; global.clearTimeout = previousClearTimeout;
+    app.data().settings = settings;
+    app.updateSettings({});
+  }
+});
+
+test('event log survives reload and persists only status, counts and safe tool names', () => {
+  const entry = app.eventRecord({ t: 123, alias: 'test-host', msg: { key: 'logInferenceOk', params: {
+    reply: 'PRIVATE_REPLY', model: 'PRIVATE_MODEL', ms: 12, error: 'PRIVATE_ERROR', password: 'PRIVATE_PASSWORD',
+  } } });
+  assert.doesNotMatch(JSON.stringify(entry), /PRIVATE/);
+  assert.equal(app.eventRecord({ t: 123, alias: 'test-host', msg: { key: 'raw', params: { text: 'secret' } } }), null);
+  const events = fs.readFileSync(path.join(runtime, 'events.jsonl'), 'utf8');
+  assert.ok(events.includes('test-host'));
+  const loaded = originalSpawn(process.execPath, ['-e', `const p=require(${JSON.stringify(path.join(dir, 'server.js'))});p.server.listen(0,'127.0.0.1',async()=>{const base='http://127.0.0.1:'+p.server.address().port;const html=await(await fetch(base)).text();const token=html.match(/const TOKEN = '([a-f0-9]+)'/)[1];const logs=await(await fetch(base+'/api/logs',{headers:{'X-Panel-Token':token}})).json();console.log(JSON.stringify(logs));p.server.close();});`], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  return new Promise((resolve, reject) => {
+    let output = '';
+    loaded.stdout.on('data', chunk => { output += chunk; });
+    loaded.on('error', reject);
+    loaded.on('close', code => { try { assert.equal(code, 0); assert.ok(JSON.parse(output).some(log => log.alias === 'test-host')); resolve(); } catch (error) { reject(error); } });
+  });
+});
+
+test('termination escalates a stuck child and magpie starts only once for concurrent callers', async () => {
+  const proc = new EventEmitter(), signals = [];
+  proc.kill = signal => { signals.push(signal || 'TERM'); if (signal === 'SIGKILL') process.nextTick(() => proc.emit('close', 0)); };
+  await app.terminateChild(proc, 10);
+  assert.deepEqual(signals, ['TERM', 'SIGKILL']);
+  const previousFetch = global.fetch, previousExe = app.data().settings.magpieExe;
+  const exe = path.join(dir, 'synthetic-magpie.exe');
+  fs.writeFileSync(exe, 'synthetic executable');
+  app.data().settings.magpieExe = exe;
+  let probes = 0;
+  global.fetch = async () => (++probes === 1 ? { ok: false, status: 503 } : { ok: true, json: async () => ({ data: [] }) });
+  try {
+    const before = children.length;
+    const first = app.startMagpie(), second = app.startMagpie();
+    assert.equal(first, second);
+    await Promise.all([first, second]);
+    assert.equal(children.length, before + 1);
+    await app.startMagpie();
+    assert.equal(children.length, before + 1);
+  } finally { global.fetch = previousFetch; app.data().settings.magpieExe = previousExe; }
+});
+
+test('OpenCode sync uses the successful live inventory even when it is empty', async () => {
+  const file = path.join(home, '.config/opencode/opencode.json'), previousFetch = global.fetch;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ providers: { magpie: { package: '@opencode/ai/providers/openai-compatible', models: { stale: {} } } } }));
+  try {
+    global.fetch = async () => ({ ok: true, json: async () => ({ data: [] }) });
+    remoteReply = script => {
+      const encoded = script.match(/printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d > "\$d\/request"/)[1];
+      const request = JSON.parse(Buffer.from(encoded, 'base64').toString());
+      assert.deepEqual(request.provider.models, {});
+      assert.equal(request.authoritative, true);
+      assert.equal(request.provider.settings.apiKey, 'magpie');
+      assert.equal(request.provider.settings.baseURL, 'http://127.0.0.1:3425/v1');
+      return { out: JSON.stringify({ changed: false, count: 0, added: 0, removed: 0 }) };
+    };
+    assert.equal((await app.syncOpencode('test-host')).changed, false);
+    for (const reply of [{ ok: false, status: 503 }, { ok: true, json: async () => ({ error: 'invalid inventory' }) }]) {
+      global.fetch = async () => reply;
+      remoteReply = script => {
+        const encoded = script.match(/printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d > "\$d\/request"/)[1];
+        const request = JSON.parse(Buffer.from(encoded, 'base64').toString());
+        assert.equal(request.authoritative, false);
+        return { out: JSON.stringify({ changed: false, count: 1, added: 0, removed: 0 }) };
+      };
+      assert.equal((await app.syncOpencode('test-host')).changed, false);
+    }
+  } finally { remoteReply = null; global.fetch = previousFetch; fs.unlinkSync(file); }
+});
+
+test('pasted errors distinguish resource references, decryption failures and unrelated errors', () => {
+  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const source = html.match(/function inferRepairMode\(text\) \{[\s\S]*?\n\}/)[0];
+  const infer = vm.runInNewContext('(' + source + ')');
+  for (const error of [
+    'The requested item was created under a different Azure OpenAI resource.',
+    'The requested item was created under a different *** OpenAI resource.',
+    'The requested item was created under a different OpenAI resource.',
+    "Item with id 'rs_old' not found. Items are not persisted when 'store' is set to false.",
+    'Item rs_old not found (store=false)',
+  ]) assert.equal(infer(error), 'combined');
+  for (const error of ['The encrypted content abc could not be verified', 'Encrypted content could not be decrypted or parsed']) assert.equal(infer(error), 'combined');
+  for (const error of ['401 unauthorized', '429 quota exceeded', 'Item not found', 'network timeout']) assert.equal(infer(error), null);
+});
+
+test('repair apply is tied to the inspected thread, mode, source hash and tool version', async () => {
+  const thread = '11111111-2222-4333-8444-555555555555';
+  const hash = 'a'.repeat(64);
+  const initial = { ...remoteSnapshot, thread_id: thread, name: '查看', source_sha256: hash, candidate_sha256: 'b'.repeat(64), mode: 'combined', applied: false };
+  const session = "查看 $(touch SHOULD_NOT_RUN); '";
+  try {
+    const before = children.length;
+    await assert.rejects(app.codexRepair('test-host', { session, apply: true, inspectionId: 'missing' }), e => e.status === 409);
+    await assert.rejects(app.codexRepair('test-host', { session, mode: '--bad' }), e => e.status === 400);
+    await assert.rejects(app.codexRepair('test-host', { session, apply: 'false' }), e => e.status === 400);
+    assert.equal(children.length, before);
+    remoteReply = script => {
+      assert.match(script, / --combined/);
+      assert.match(script, / > "\$d\/backups.py"/);
+      assert.doesNotMatch(script, / --apply| --verify/);
+      assert.ok(!script.includes('SHOULD_NOT_RUN'));
+      assert.ok(script.includes(Buffer.from(session).toString('base64')));
+      return { code: 0, out: JSON.stringify(initial) };
+    };
+    const checked = await app.codexRepair('test-host', { session });
+    assert.ok(checked.inspectionId);
+    for (const body of [{ session: 'other' }]) {
+      await assert.rejects(app.codexRepair('test-host', { ...body, apply: true, inspectionId: checked.inspectionId }), e => e.status === 409);
+    }
+    remoteReply = script => {
+      assert.match(script, / --combined --apply --verify/);
+      assert.ok(script.includes('--expected-sha256 ' + hash));
+      assert.ok(script.includes(Buffer.from(thread).toString('base64')));
+      const final = { ...initial, applied: true, resumed_thread_id: thread, verification: 'passed', backup_directory: '/isolated/backup' };
+      return { code: 0, out: [initial, final].map(JSON.stringify).join('\n') };
+    };
+    const applied = await app.codexRepair('test-host', { session, apply: true, verify: true, inspectionId: checked.inspectionId });
+    assert.equal(applied.report.applied, true);
+    assert.equal(applied.report.verification, 'passed');
+    await assert.rejects(app.codexRepair('test-host', { session, apply: true, inspectionId: checked.inspectionId }), e => e.status === 409);
+
+    remoteReply = () => ({ code: 0, out: JSON.stringify(initial) });
+    const second = await app.codexRepair('test-host', { session });
+    const helper = path.join(dir, 'tools/codex-history-repair/backups.py');
+    const original = fs.readFileSync(helper);
+    fs.appendFileSync(helper, '\n# tool changed\n');
+    try {
+      await assert.rejects(app.codexRepair('test-host', { session, apply: true, inspectionId: second.inspectionId }), e => e.status === 409);
+    } finally { fs.writeFileSync(helper, original); }
+  } finally { remoteReply = null; }
+});
+
+function backupRequest(script) {
+  const encoded = script.match(/echo '([A-Za-z0-9+/=]+)' \| base64 -d > "\$r"/)[1];
+  return JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
+}
+
+test('backup policy is fixed at one with automatic replacement and validates atomically', () => {
+  const host = app.getHost('test-host');
+  assert.deepEqual(app.historyBackupPolicy(host), { keepPerSession: 1, autoClean: true });
+  assert.deepEqual(JSON.parse(fs.readFileSync(dataFile, 'utf8')).hosts[0].historyBackupPolicy, { keepPerSession: 1, autoClean: true });
+  const before = fs.readFileSync(dataFile, 'utf8');
+  for (const body of [{ keepPerSession: 0, autoClean: true }, { keepPerSession: true, autoClean: true }, { keepPerSession: 2, autoClean: true }, { keepPerSession: 1, autoClean: false }]) {
+    assert.throws(() => app.saveHistoryBackupPolicy('test-host', body));
+  }
+  assert.equal(fs.readFileSync(dataFile, 'utf8'), before);
+});
+
+test('backup cleanup uses only a fresh server-side preview and refuses helper changes or token reuse', async () => {
+  const plan = { snapshot: 'snapshot-hash', candidates: [{ name: 'known-backup', fingerprint: 'known-hash' }], entries: [], deleteCount: 1 };
+  try {
+    const before = children.length;
+    await assert.rejects(app.cleanHistoryBackups('test-host', { previewId: 'missing', candidates: ['../sessions'] }), e => e.status === 409);
+    assert.equal(children.length, before);
+    remoteReply = script => {
+      assert.deepEqual(backupRequest(script), { action: 'preview', keepPerSession: 1 });
+      return { out: JSON.stringify({ ok: true, data: plan }) };
+    };
+    const preview = await app.previewHistoryBackups('test-host', 1);
+    assert.ok(preview.previewId);
+    remoteReply = script => {
+      assert.deepEqual(backupRequest(script), { action: 'prune', keepPerSession: 1, snapshot: plan.snapshot, candidates: plan.candidates });
+      return { out: JSON.stringify({ ok: true, data: { deletedCount: 1, deletedBytes: 1024 } }) };
+    };
+    assert.equal((await app.cleanHistoryBackups('test-host', { previewId: preview.previewId, candidates: ['../sessions'] })).ok, true);
+    await assert.rejects(app.cleanHistoryBackups('test-host', { previewId: preview.previewId }), e => e.status === 409);
+
+    remoteReply = () => ({ out: JSON.stringify({ ok: true, data: plan }) });
+    const next = await app.previewHistoryBackups('test-host', 1);
+    const file = path.join(dir, 'tools/codex-history-repair/backups.py');
+    const original = fs.readFileSync(file);
+    fs.appendFileSync(file, '\n# changed helper\n');
+    try {
+      await assert.rejects(app.cleanHistoryBackups('test-host', { previewId: next.previewId }), e => e.status === 409);
+    } finally { fs.writeFileSync(file, original); }
+  } finally { remoteReply = null; }
+});
+
+function clearAllPlan(clearAll = { ready: true, snapshot: 'c'.repeat(64), totalCount: 2, totalBytes: 100 }) {
+  return { snapshot: 'retention-snapshot', candidates: [{ name: 'old-backup', fingerprint: 'known' }],
+    entries: [], deleteCount: 1, clearAll };
+}
+
+test('clear all uses the full-tree server preview, ignores client paths and consumes the token', async () => {
+  const plan = clearAllPlan();
+  try {
+    remoteReply = () => ({ out: JSON.stringify({ ok: true, data: plan }) });
+    const preview = await app.previewHistoryBackups('test-host');
+    remoteReply = script => {
+      assert.deepEqual(backupRequest(script), { action: 'clear', snapshot: plan.clearAll.snapshot });
+      assert.match(script, /--codex-home "\$CODEX_HOME"/);
+      assert.doesNotMatch(script, / --apply| --verify|SHOULD_NOT_RUN/);
+      return { out: JSON.stringify({ ok: true, data: { complete: true, deletedCount: 2, deletedBytes: 100, remainingCount: 0, errors: [] } }) };
+    };
+    const result = await app.cleanHistoryBackups('test-host', { previewId: preview.previewId,
+      root: '/sessions', path: '../config.toml', action: 'prune', snapshot: 'forged', candidates: ['SHOULD_NOT_RUN'] }, true);
+    assert.equal(result.data.complete, true);
+    for (const clearAll of [false, true]) {
+      await assert.rejects(app.cleanHistoryBackups('test-host', { previewId: preview.previewId }, clearAll), e => e.status === 409);
+    }
+  } finally { remoteReply = null; }
+});
+
+test('clear all refuses unavailable full-tree previews while ordinary cleanup remains available', async () => {
+  try {
+    for (const clearAll of [undefined, { ready: false, error: 'unsafe tree' }, { ready: true, snapshot: 'bad' }]) {
+      const plan = clearAllPlan(clearAll);
+      // The default argument is useful elsewhere, but this case must represent an older helper.
+      if (clearAll === undefined) delete plan.clearAll;
+      remoteReply = () => ({ out: JSON.stringify({ ok: true, data: plan }) });
+      const preview = await app.previewHistoryBackups('test-host');
+      const before = children.length;
+      await assert.rejects(app.cleanHistoryBackups('test-host', { previewId: preview.previewId }, true), e => e.status === 409);
+      assert.equal(children.length, before);
+      remoteReply = script => {
+        assert.equal(backupRequest(script).action, 'prune');
+        return { out: JSON.stringify({ ok: true, data: { deletedCount: 1, errors: [] } }) };
+      };
+      assert.equal((await app.cleanHistoryBackups('test-host', { previewId: preview.previewId })).ok, true);
+    }
+  } finally { remoteReply = null; }
+});
+
+test('clear all rejects another host, expired previews and changed helper versions before SSH', async () => {
+  const hosts = app.data().hosts;
+  hosts.push({ alias: 'other-host', remotePort: 3425, autoStart: false });
+  const helper = path.join(dir, 'tools/codex-history-repair/backups.py');
+  const original = fs.readFileSync(helper);
+  const now = Date.now;
+  try {
+    remoteReply = () => ({ out: JSON.stringify({ ok: true, data: clearAllPlan() }) });
+    const preview = await app.previewHistoryBackups('test-host');
+    const before = children.length;
+    await assert.rejects(app.cleanHistoryBackups('other-host', { previewId: preview.previewId }, true), e => e.status === 409);
+    Date.now = () => now() + 15 * 60000 + 1000;
+    try {
+      await assert.rejects(app.cleanHistoryBackups('test-host', { previewId: preview.previewId }, true), e => e.status === 409);
+    } finally { Date.now = now; }
+    fs.appendFileSync(helper, '\n# new clear helper version\n');
+    await assert.rejects(app.cleanHistoryBackups('test-host', { previewId: preview.previewId }, true), e => e.status === 409);
+    assert.equal(children.length, before);
+  } finally {
+    Date.now = now;
+    fs.writeFileSync(helper, original);
+    hosts.splice(hosts.findIndex(host => host.alias === 'other-host'), 1);
+    remoteReply = null;
+  }
+});
+
+test('clear all preserves partial results and consumes its preview even on failure', async () => {
+  const data = { complete: false, deletedCount: 1, deletedBytes: 73, deletedFiles: 3, remainingCount: null,
+    remainingBytes: null, errors: [{ name: 'archive', error: 'permission denied' }] };
+  try {
+    remoteReply = () => ({ out: JSON.stringify({ ok: true, data: clearAllPlan() }) });
+    const preview = await app.previewHistoryBackups('test-host');
+    remoteReply = () => ({ code: 1, out: JSON.stringify({ ok: false, error: 'permission denied', data }) });
+    const result = await app.cleanHistoryBackups('test-host', { previewId: preview.previewId }, true);
+    assert.equal(result.ok, false);
+    assert.equal(result.error, 'permission denied');
+    assert.deepEqual(result.data, data);
+    await assert.rejects(app.cleanHistoryBackups('test-host', { previewId: preview.previewId }, true), e => e.status === 409);
+  } finally { remoteReply = null; }
+});
+
+test('one-click repair checks automatically, binds the original UUID/hash and reports rotation even if verification fails', async () => {
+  const thread = '11111111-2222-4333-8444-555555555555';
+  const initial = { ...remoteSnapshot, thread_id: thread, source_sha256: 'a'.repeat(64), candidate_sha256: 'b'.repeat(64), applied: false };
+  let failRepair = false, checks = 0, applies = 0;
+  remoteReply = script => {
+    assert.match(script, / --combined/);
+    assert.doesNotMatch(script, /python3 "\$f" --codex-home/);
+    if (!script.includes(' --apply')) {
+      checks++;
+      assert.ok(script.includes(Buffer.from('sample-session').toString('base64')));
+      return { out: JSON.stringify(initial) };
+    }
+    applies++;
+    assert.ok(script.includes(Buffer.from(thread).toString('base64')));
+    assert.ok(script.includes('--expected-sha256 ' + initial.source_sha256));
+    const final = { ...initial, applied: true, resumed_thread_id: thread, backup_retention: { keepPerSession: 1, remainingForSession: 1, deletedCount: 1 }, verification: failRepair ? 'failed' : 'passed', ...(failRepair ? { error: 'different Azure OpenAI resource' } : {}) };
+    return { code: failRepair ? 1 : 0, out: [initial, final].map(JSON.stringify).join('\n') };
+  };
+  async function perform() {
+    return app.codexRepair('test-host', { session: 'sample-session', apply: true, verify: true });
+  }
+  try {
+    assert.equal((await perform()).ok, true);
+    assert.equal(checks, 1);
+    assert.equal(applies, 1);
+    failRepair = true;
+    const partial = await perform();
+    assert.equal(partial.ok, false);
+    assert.equal(partial.report.applied, true);
+    assert.equal(partial.report.backup_retention.remainingForSession, 1);
+    assert.equal(checks, 2);
+    assert.equal(applies, 2);
+  } finally { remoteReply = null; }
+});
+
+test('one-click repair stops on a failed automatic check before applying', async () => {
+  let calls = 0;
+  remoteReply = script => {
+    calls++;
+    assert.doesNotMatch(script, / --apply/);
+    return { code: 1, err: 'unknown encrypted checkpoint' };
+  };
+  try {
+    const result = await app.codexRepair('test-host', { session: 'sample-session', apply: true });
+    assert.equal(result.ok, false);
+    assert.equal(calls, 1);
+  } finally { remoteReply = null; }
+});
+
+test('unexpected snapshot identifiers or hashes cannot become apply arguments', async () => {
+  const initial = { ...remoteSnapshot, thread_id: '11111111-2222-4333-8444-555555555555', source_sha256: 'a'.repeat(64), candidate_sha256: 'b'.repeat(64), applied: false };
+  try {
+    for (const report of [{ ...initial, source_sha256: 'hash; touch injected' }, { ...initial, thread_id: '--apply' },
+      { ...initial, configuration_sha256: 'bad; shell' }, { ...initial, codex_home_sha256: 'bad; shell' }]) {
+      let calls = 0;
+      remoteReply = script => { calls++; assert.doesNotMatch(script, / --apply/); return { out: JSON.stringify(report) }; };
+      await assert.rejects(app.codexRepair('test-host', { session: 'sample-session', apply: true }), e => e.status === 502);
+      assert.equal(calls, 1);
+    }
+  } finally { remoteReply = null; }
+});
+
+test('repair button sends one combined operation without a preceding manual check or confirmation', async () => {
+  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  assert.doesNotMatch(html, /id="repairMode"|id="backupKeep"|id="backupAuto"/);
+  const source = html.match(/\$\('repairApply'\)\.onclick = async \(\) => \{[\s\S]*?\n\};/)[0];
+  const elements = { repairApply: {}, repairSession: { value: 'sample-session' }, repairVerify: { checked: false } };
+  const requests = [];
+  const context = { $: id => elements[id], repairPending: false, repairResult: null, repairAlias: 'test-host', enc: encodeURIComponent,
+    codexApi: alias => '/api/hosts/' + encodeURIComponent(alias), targetLabel: alias => alias,
+    invalidateRepair() {}, setRepairPending() {}, showRepair() {}, refresh() {}, toast() {}, t: x => x,
+    api: async (...args) => { requests.push(args); return { ok: true, report: { applied: true } }; } };
+  vm.runInNewContext(source, context);
+  await elements.repairApply.onclick();
+  assert.deepEqual(JSON.parse(JSON.stringify(requests)), [['POST', '/api/hosts/test-host/codex-repair', { session: 'sample-session', apply: true, verify: false }]]);
+});
+
+test('local repair uses local Python, binds original UUID/config and never spawns SSH', { skip: process.platform !== 'win32' }, async () => {
+  const report = { thread_id: '11111111-2222-4333-8444-555555555555', source_sha256: 'a'.repeat(64),
+    candidate_sha256: 'b'.repeat(64), configuration_sha256: 'c'.repeat(64), applied: false, name: 'local-sample' };
+  const requests = [], before = children.length;
+  localReply = (request, args, options) => {
+    assert.ok(args.includes('-B'));
+    assert.equal(args[1], path.join(dir, 'tools/codex-history-repair/local.py'));
+    assert.equal(args[2], '--codex-home');
+    assert.equal(args[3], path.resolve(process.env.CODEX_HOME || path.join(home, '.codex')));
+    assert.equal(options.env.PYTHONIOENCODING, 'utf-8');
+    requests.push(request);
+    return { out: JSON.stringify({ ...report, applied: request.apply, target: 'local' }) };
+  };
+  try {
+    const result = await app.codexRepair(app.LOCAL_TARGET, { session: 'local-sample', apply: true, codexHome: 'ignored-client-path' });
+    assert.equal(result.ok, true);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests[0], { action: 'repair', session: 'local-sample', apply: false, verify: false });
+    assert.deepEqual(requests[1], { action: 'repair', session: report.thread_id, apply: true, verify: false,
+      expectedHash: report.source_sha256, expectedConfig: report.configuration_sha256 });
+    assert.equal(children.length, before + 2);
+    assert.equal(app.data().hosts.some(host => host.alias === app.LOCAL_TARGET), false);
+  } finally { localReply = null; }
+});
+
+test('local inspections expire when native helpers or CODEX_HOME change, and cannot apply on SSH', { skip: process.platform !== 'win32' }, async () => {
+  const report = { thread_id: '11111111-2222-4333-8444-555555555555', source_sha256: 'a'.repeat(64),
+    candidate_sha256: 'b'.repeat(64), configuration_sha256: 'c'.repeat(64), applied: false };
+  const helper = path.join(dir, 'tools/codex-history-repair/windows_io.py');
+  const helperBefore = fs.readFileSync(helper);
+  const homeBefore = process.env.CODEX_HOME;
+  localReply = () => ({ out: JSON.stringify(report) });
+  try {
+    const result = await app.codexRepair(app.LOCAL_TARGET, { session: 'local-sample' });
+    const before = children.length;
+    await assert.rejects(app.codexRepair('test-host', { session: 'local-sample', apply: true, inspectionId: result.inspectionId }), error => error.status === 409);
+    fs.appendFileSync(helper, '\n# synthetic helper change\n');
+    await assert.rejects(app.codexRepair(app.LOCAL_TARGET, { session: 'local-sample', apply: true, inspectionId: result.inspectionId }), error => error.status === 409);
+    fs.writeFileSync(helper, helperBefore);
+    process.env.CODEX_HOME = path.join(home, 'other-codex-home');
+    await assert.rejects(app.codexRepair(app.LOCAL_TARGET, { session: 'local-sample', apply: true, inspectionId: result.inspectionId }), error => error.status === 409);
+    assert.equal(children.length, before);
+  } finally {
+    localReply = null;
+    fs.writeFileSync(helper, helperBefore);
+    if (homeBefore === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = homeBefore;
+  }
+});
+
+test('local backup preview tokens are location-bound and include native helper versions', { skip: process.platform !== 'win32' }, async () => {
+  const helper = path.join(dir, 'tools/codex-history-repair/windows_io.py');
+  const beforeHelper = fs.readFileSync(helper);
+  const requests = [];
+  localReply = (request, args) => {
+    assert.equal(args[1], path.join(dir, 'tools/codex-history-repair/backups.py'));
+    requests.push(request);
+    return { out: JSON.stringify({ ok: true, data: request.action === 'preview' ? clearAllPlan() : { deletedCount: 2, deletedBytes: 90 } }) };
+  };
+  try {
+    const plan = await app.previewHistoryBackups(app.LOCAL_TARGET);
+    const before = children.length;
+    await assert.rejects(app.cleanHistoryBackups('test-host', { previewId: plan.previewId }, true), error => error.status === 409);
+    fs.appendFileSync(helper, '\n# synthetic native cleanup change\n');
+    await assert.rejects(app.cleanHistoryBackups(app.LOCAL_TARGET, { previewId: plan.previewId }, true), error => error.status === 409);
+    assert.equal(children.length, before);
+    fs.writeFileSync(helper, beforeHelper);
+    const result = await app.cleanHistoryBackups(app.LOCAL_TARGET, { previewId: plan.previewId, path: '/ignored/client/path' }, true);
+    assert.equal(result.ok, true);
+    assert.deepEqual(requests.at(-1), { action: 'clear', snapshot: clearAllPlan().clearAll.snapshot });
+    await assert.rejects(app.cleanHistoryBackups(app.LOCAL_TARGET, { previewId: plan.previewId }, true), error => error.status === 409);
+  } finally { fs.writeFileSync(helper, beforeHelper); localReply = null; }
+});
+
+test('local UI routes use native endpoints and carry the inspected version into apply', async () => {
+  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const source = html.match(/\$\('repairApply'\)\.onclick = async \(\) => \{[\s\S]*?\n\};/)[0];
+  const elements = { repairApply: {}, repairSession: { value: 'local-sample' }, repairVerify: { checked: false } };
+  const requests = [];
+  const context = { $: id => elements[id], repairPending: false, repairResult: { inspectionId: 'server-inspection' }, repairAlias: '@local',
+    codexApi: alias => alias === '@local' ? '/api/local' : '/api/hosts/' + alias, targetLabel: alias => alias,
+    invalidateRepair() { context.repairResult = null; }, setRepairPending() {}, showRepair() {}, refresh() {}, toast() {}, t: x => x,
+    api: async (...args) => { requests.push(args); return { ok: true, report: { applied: true } }; } };
+  vm.runInNewContext(source, context);
+  await elements.repairApply.onclick();
+  assert.deepEqual(JSON.parse(JSON.stringify(requests)), [['POST', '/api/local/codex-repair', { session: 'local-sample', apply: true, verify: false, inspectionId: 'server-inspection' }]]);
+  assert.match(html, /id="localRepair"/);
+  assert.match(html, /id="repairTarget"/);
+});
+
+function backupUI(plan, confirmed = true, responder) {
+  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const source = html.match(/async function deleteBackups\(clearAll = false\) \{[\s\S]*?\n\}/)[0];
+  const elements = { backupResult: { style: {}, textContent: '' }, backupSummary: { textContent: '' } };
+  const requests = [], confirmations = [], pending = [];
+  const context = { $: id => elements[id], backupPlan: plan, backupPending: false, backupAlias: 'test-host', enc: encodeURIComponent,
+    codexApi: alias => '/api/hosts/' + encodeURIComponent(alias), targetLabel: alias => alias,
+    t: (key, vars = {}) => key + ' ' + JSON.stringify(vars), formatBytes: value => value + ' B',
+    confirm: message => { confirmations.push(message); return confirmed; },
+    setBackupPending(value) { context.backupPending = value; pending.push(value); },
+    showBackupPlan(value) { context.backupPlan = value; },
+    api: async (...args) => { requests.push(args); return responder ? responder(...args) : { ok: true, data: {} }; } };
+  vm.runInNewContext(source, context);
+  return { context, elements, requests, confirmations, pending };
+}
+
+test('clear-all UI confirms the complete scope once and cancellation sends no request', async () => {
+  const plan = { ...clearAllPlan(), previewId: 'preview-token' };
+  plan.clearAll.root = '/home/test/.codex/backups/history-repair';
+  const ui = backupUI(plan, false);
+  await ui.context.deleteBackups(true);
+  assert.equal(ui.confirmations.length, 1);
+  assert.match(ui.confirmations[0], /^backupClearConfirm /);
+  assert.match(ui.confirmations[0], /history-repair/);
+  assert.match(ui.confirmations[0], /"n":2/);
+  assert.deepEqual(ui.requests, []);
+  assert.equal(ui.context.backupPlan, plan);
+  assert.deepEqual(ui.pending, []);
+});
+
+test('clear-all UI sends only the preview token, reports partial deletion and keeps results if refresh fails', async () => {
+  const plan = { ...clearAllPlan(), previewId: 'preview-token' };
+  const ui = backupUI(plan, true, async (_method, url) => {
+    if (url.endsWith('/preview')) throw new Error('refresh offline');
+    return { ok: false, error: 'permission denied', data: { deletedCount: 0, deletedBytes: 5,
+      remainingCount: null, remainingBytes: null, errors: [{ name: 'archive/b.txt', error: 'permission denied' }] } };
+  });
+  await ui.context.deleteBackups(true);
+  assert.deepEqual(JSON.parse(JSON.stringify(ui.requests)), [
+    ['POST', '/api/hosts/test-host/codex-backups/clear', { previewId: 'preview-token' }],
+    ['POST', '/api/hosts/test-host/codex-backups/preview', { keepPerSession: 1 }],
+  ]);
+  assert.match(ui.elements.backupResult.textContent, /backupClearDone.*"size":"5 B"/);
+  assert.match(ui.elements.backupResult.textContent, /"remaining":"—"/);
+  assert.match(ui.elements.backupResult.textContent, /archive\/b.txt: permission denied/);
+  assert.match(ui.elements.backupResult.textContent, /backupPreviewFailed.*refresh offline/);
+  assert.match(ui.elements.backupSummary.textContent, /backupNeedPreview/);
+  assert.equal(ui.context.backupPlan, null);
+  assert.deepEqual(ui.pending, [true, false]);
+});
+
+test('clear-all UI guards busy, empty and unsafe previews and ordinary cleanup still uses its own route', async () => {
+  for (const plan of [null, { clearAll: { ready: false, totalCount: 3 } }, { clearAll: { ready: true, totalCount: 0 } }]) {
+    const ui = backupUI(plan);
+    await ui.context.deleteBackups(true);
+    assert.deepEqual(ui.requests, []);
+    assert.deepEqual(ui.confirmations, []);
+  }
+  const busy = backupUI(clearAllPlan());
+  busy.context.backupPending = true;
+  await busy.context.deleteBackups(true);
+  assert.deepEqual(busy.confirmations, []);
+  const refreshed = { ...clearAllPlan(), deleteCount: 0 };
+  const ui = backupUI({ ...clearAllPlan(), previewId: 'preview-token' }, true, async (_method, url) => url.endsWith('/preview')
+    ? refreshed : { ok: true, data: { deletedCount: 1, deletedBytes: 50, remainingCount: 1, remainingBytes: 50 } });
+  await ui.context.deleteBackups();
+  assert.match(ui.confirmations[0], /^backupConfirm /);
+  assert.equal(ui.requests[0][1], '/api/hosts/test-host/codex-backups/cleanup');
+  assert.match(ui.elements.backupResult.textContent, /^backupDone /);
+  assert.equal(ui.context.backupPlan, refreshed);
 });
 
 test('empty model settings pick a fitting live model', () => {
@@ -96,11 +841,188 @@ test('SSH parser lists literal aliases and preserves shared Host fields', () => 
   assert.equal(parsed[0].port, '2222');
 });
 
+test('SSH discovery handles quotes, comments, defaults, negation and duplicate aliases without executing Match', () => {
+  const parsed = app.parseSshConfig('\uFEFFHost prod !prod-skip\n HostName="192.0.2.11" # note\n User deploy\n IdentityFile "C:/keys/private key"\n IdentityFile ~/.ssh/second\nHost prod\n User later-ignored\nHost prod-skip\nHost *\n Port 2201\n ProxyJump bastion\nMatch exec "never-run-this"\n User ignored\nHost PROD\n');
+  assert.deepEqual(parsed.map(entry => entry.alias), ['prod', 'prod-skip']);
+  assert.equal(parsed[0].hostname, '192.0.2.11');
+  assert.equal(parsed[0].user, 'deploy');
+  assert.equal(parsed[0].port, '2201');
+  assert.deepEqual(parsed[0].identityFiles, ['C:/keys/private key', '~/.ssh/second']);
+  assert.equal(parsed[0].proxyJump, 'bastion');
+  assert.equal(parsed[1].hostname, 'prod-skip');
+  assert.equal(parsed[1].user, '');
+});
+
+test('SSH file scanning expands nested Includes, spaces and globs, detects cycles, and does not read private keys', () => {
+  const config = path.join(home, '.ssh/config');
+  const before = fs.readFileSync(config, 'utf8');
+  const included = path.join(home, '.ssh/config parts');
+  fs.mkdirSync(included);
+  fs.writeFileSync(path.join(included, 'a.conf'), 'Host included-a\n HostName 192.0.2.31\n IdentityFile ~/.ssh/private-key\nInclude "~/\.ssh/config parts/b.conf"\n');
+  fs.writeFileSync(path.join(included, 'b.conf'), 'Host included-b\n User tester\nInclude config\n');
+  fs.writeFileSync(path.join(home, '.ssh/private-key'), 'not a real private key');
+  fs.writeFileSync(config, 'Include "config parts/a*.conf"\nHost primary\n HostName 192.0.2.30\n');
+  const read = fs.readFileSync;
+  const touched = [];
+  fs.readFileSync = (file, ...args) => { touched.push(String(file)); return read(file, ...args); };
+  try {
+    const count = children.length;
+    const scan = app.scanSshConfig();
+    assert.deepEqual(scan.entries.map(entry => entry.alias), ['included-a', 'included-b', 'primary']);
+    assert.equal(scan.fileCount, 3);
+    assert.equal(scan.warnings, 1);
+    assert.equal(scan.entries[0].identityFile, '~/.ssh/private-key');
+    assert.equal(touched.some(file => file.endsWith('private-key')), false);
+    assert.equal(children.length, count);
+    assert.equal(read(config, 'utf8'), 'Include "config parts/a*.conf"\nHost primary\n HostName 192.0.2.30\n');
+  } finally {
+    fs.readFileSync = read;
+    fs.writeFileSync(config, before);
+    fs.rmSync(included, { recursive: true });
+    fs.unlinkSync(path.join(home, '.ssh/private-key'));
+  }
+});
+
+test('local runtime data migrates outside the checkout and private material is ignored by Git', () => {
+  assert.equal(fs.existsSync(path.join(dir, 'hosts.json')), false);
+  assert.equal(fs.existsSync(dataFile), true);
+  assert.equal(JSON.parse(fs.readFileSync(dataFile, 'utf8')).hosts[0].alias, 'test-host');
+  const privateFiles = ['hosts.json', 'hosts.json.tmp', 'hosts-private.json', '.ssh/config', '.ssh/id_ed25519',
+    '.env', '.env.local', 'private.pem', 'private.ppk', 'id_rsa', 'magpie_example_ed25519', 'known_hosts',
+    'panel.log', 'debug.log', 'backups/archive/file.json', 'screenshots/server.png', 'report.jsonl', 'state.sqlite-wal'];
+  const ignoreRepo = path.join(dir, 'ignore-test');
+  fs.mkdirSync(ignoreRepo);
+  fs.copyFileSync(path.join(__dirname, '.gitignore'), path.join(ignoreRepo, '.gitignore'));
+  cp.execFileSync('git', ['init', '--quiet'], { cwd: ignoreRepo });
+  const ignored = cp.execFileSync('git', ['check-ignore', '--stdin'], { cwd: ignoreRepo, input: privateFiles.join('\n'), encoding: 'utf8' }).trim().split(/\r?\n/);
+  assert.deepEqual(ignored, privateFiles);
+  if (fs.existsSync(path.join(__dirname, '.git'))) assert.equal(cp.execFileSync('git', ['ls-files', '--cached', '--ignored', '--exclude-standard'], { cwd: __dirname, encoding: 'utf8' }).trim(), '');
+});
+
+test('password connections use process memory and askpass environment for login, commands and reconnects', async () => {
+  const secret = 'synthetic-password-for-test-only';
+  fs.writeFileSync(path.join(runtime, 'askpass.exe'), 'test helper placeholder');
+  const host = app.getHost('test-host');
+  const beforeConfig = fs.readFileSync(path.join(home, '.ssh/config'), 'utf8');
+  try {
+    const before = children.length;
+    await app.setHostAuth('test-host', { authMode: 'password', password: secret });
+    const login = children[before];
+    assert.ok(login.args.includes('PubkeyAuthentication=no'));
+    assert.ok(login.args.includes('BatchMode=no'));
+    assert.ok(login.args.includes('NumberOfPasswordPrompts=1'));
+    assert.equal(login.options.env.MAGPIE_PANEL_PW, secret);
+    assert.equal(login.options.env.SSH_ASKPASS_REQUIRE, 'force');
+    assert.equal(login.args.join(' ').includes(secret), false);
+    assert.equal(fs.readFileSync(path.join(home, '.ssh/config'), 'utf8'), beforeConfig);
+    assert.equal(JSON.stringify(host).includes(secret), false);
+    assert.equal(fs.readFileSync(dataFile, 'utf8').includes(secret), false);
+    assert.equal(JSON.parse(fs.readFileSync(dataFile, 'utf8')).hosts[0].authMode, 'password');
+    assert.equal(app.hostView(host).passwordReady, true);
+    assert.equal(JSON.stringify(app.hostView(host)).includes(secret), false);
+    remoteReply = () => ({ out: JSON.stringify({ ok: true, data: clearAllPlan() }) });
+    await app.previewHistoryBackups('test-host');
+    assert.equal(children.at(-1).options.env.MAGPIE_PANEL_PW, secret);
+    app.startTunnel('test-host');
+    const tunnel = children.at(-1);
+    assert.equal(tunnel.options.env.MAGPIE_PANEL_PW, secret);
+    tunnel.stderr.write('debug1: remote forward success for: listen 127.0.0.1:3425\n');
+    assert.equal(app.tstate('test-host').status, 'running');
+    tunnel.stderr.write(secret + '\n');
+    tunnel.emit('close', 255);
+    assert.equal(app.tstate('test-host').status, 'retrying');
+    assert.equal(JSON.stringify(app.tstate('test-host').lastError).includes(secret), false);
+    assert.match(JSON.stringify(app.tstate('test-host').lastError), /redacted/);
+    app.stopTunnel('test-host');
+  } finally {
+    remoteReply = null;
+    app.stopTunnel('test-host');
+    await tick();
+    await app.setHostAuth('test-host', { authMode: 'key' });
+    assert.equal(app.hostView(host).passwordReady, false);
+  }
+});
+
+test('password failures and invalid authentication leave the previous connection and persisted state intact', async () => {
+  const before = fs.readFileSync(dataFile, 'utf8');
+  const attempts = children.length;
+  for (const body of [{ authMode: 'other' }, { authMode: 'password' }, { authMode: 'password', password: true }, { authMode: 'password', password: 'bad\0value' }]) {
+    await assert.rejects(app.setHostAuth('test-host', body), error => error.status === 400);
+  }
+  assert.equal(children.length, attempts);
+  const secret = 'synthetic-rejected-password';
+  loginReply = () => ({ code: 255, err: 'Permission denied ' + secret });
+  try {
+    await assert.rejects(app.setHostAuth('test-host', { authMode: 'password', password: secret }), error => {
+      assert.equal(error.message.includes(secret), false);
+      return error.status === 400;
+    });
+    assert.equal(fs.readFileSync(dataFile, 'utf8'), before);
+    assert.equal(app.getHost('test-host').authMode, 'key');
+    assert.equal(app.hostView(app.getHost('test-host')).passwordReady, false);
+  } finally { loginReply = null; }
+});
+
+test('a rejected tunnel password is cleared and does not retry until the user enters it again', async () => {
+  const host = app.getHost('test-host');
+  try {
+    await app.setHostAuth('test-host', { authMode: 'password', password: 'synthetic-rejected-tunnel-password' });
+    app.startTunnel('test-host');
+    const proc = children.at(-1);
+    proc.stderr.write('Permission denied (password).\n');
+    proc.emit('close', 255);
+    assert.equal(app.tstate('test-host').status, 'error');
+    assert.equal(app.tstate('test-host').lastError.key, 'sshPasswordRejected');
+    assert.equal(app.hostView(host).passwordReady, false);
+    const before = children.length;
+    app.startTunnel('test-host');
+    assert.equal(children.length, before);
+  } finally {
+    app.stopTunnel('test-host');
+    await app.setHostAuth('test-host', { authMode: 'key' });
+  }
+});
+
+test('password hosts wait for a fresh password after restart instead of spawning an interactive SSH process', () => {
+  const host = app.getHost('test-host');
+  host.authMode = 'password';
+  const before = children.length;
+  try {
+    app.startTunnel('test-host');
+    assert.equal(children.length, before);
+    assert.equal(app.tstate('test-host').status, 'error');
+    assert.equal(app.tstate('test-host').lastError.key, 'sshPasswordMissing');
+  } finally { app.stopTunnel('test-host'); host.authMode = 'key'; }
+});
+
+test('authentication UI clears password fields, sends one local request and never uses browser storage for secrets', async () => {
+  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const source = html.match(/\$\('authSubmit'\)\.onclick = async \(\) => \{[\s\S]*?\n\};/)[0];
+  const elements = { authSubmit: {}, authCancel: {}, authMode: { value: 'password' }, authPassword: { value: 'synthetic-ui-password' },
+    authResult: {}, authDialog: { close() { elements.closed = true; } } };
+  const calls = [];
+  const context = { $: id => elements[id], authAlias: 'test-host', authPending: false, busy: new Set(),
+    render() {}, refresh() {}, toast() {}, t: key => key, enc: encodeURIComponent,
+    api: async (...args) => { assert.equal(elements.authPassword.value, ''); calls.push(args); } };
+  vm.runInNewContext(source, context);
+  await elements.authSubmit.onclick();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['POST', '/api/hosts/test-host/auth', { authMode: 'password', password: 'synthetic-ui-password', connect: true }]]);
+  assert.equal(elements.closed, true);
+  assert.equal(elements.authSubmit.disabled, false);
+  assert.equal(context.authPending, false);
+  assert.doesNotMatch(source, /localStorage|sessionStorage/);
+  const storage = [...html.matchAll(/(?:localStorage|sessionStorage)\.setItem\([^\n]+/g)].map(match => match[0]);
+  assert.ok(storage.every(statement => statement.includes('LANG_KEY')));
+});
+
 test('settings validation is atomic and leaves file unchanged on failure', () => {
-  const before = fs.readFileSync(path.join(dir, 'hosts.json'), 'utf8');
+  const before = fs.readFileSync(dataFile, 'utf8');
   assert.throws(() => app.updateSettings({ localPort: 5000, codexModel: 'bad;model' }));
   assert.equal(app.data().settings.localPort, 3425);
-  assert.equal(fs.readFileSync(path.join(dir, 'hosts.json'), 'utf8'), before);
+  assert.equal(fs.readFileSync(dataFile, 'utf8'), before);
+  assert.throws(() => app.updateSettings({ localPort: app.PANEL_PORT }), e => e.status === 400);
+  assert.equal(app.data().settings.localPort, 3425);
+  assert.equal(fs.readFileSync(dataFile, 'utf8'), before);
 });
 
 test('host validation is atomic and does not partially change autoStart', () => {
@@ -198,6 +1120,9 @@ test('HTTP API rejects missing token, foreign origin, invalid JSON and SSH optio
   for (const body of ['null', '[]', '{invalid']) {
     assert.equal((await fetch(base + '/api/hosts', { method: 'POST', headers, body })).status, 400);
   }
+  const oversized = await fetch(base + '/api/settings', { method: 'POST', headers, body: JSON.stringify({ pad: 'x'.repeat(1100000) }) });
+  assert.equal(oversized.status, 413);
+  assert.match((await oversized.json()).error, /too large|请求太大/i);
   for (const alias of ['-oProxyCommand=bad', 'x\nHost *', 'test-host']) {
     assert.equal((await fetch(base + '/api/hosts', { method: 'POST', headers, body: JSON.stringify({ alias }) })).status, 400);
   }
@@ -218,4 +1143,136 @@ test('HTTP API rejects missing token, foreign origin, invalid JSON and SSH optio
   assert.equal(fs.readFileSync(path.join(home, '.ssh/config.magpie-panel.bak'), 'utf8'), sshBefore);
   await fetch(base + '/api/hosts/new-host', { method: 'DELETE', headers });
   assert.equal(fs.readFileSync(path.join(home, '.ssh/config'), 'utf8'), sshAfter);
+});
+
+test('HTTP clear-all route shares the host lock with repair and cleanup and releases it after failure', async () => {
+  const base = 'http://127.0.0.1:' + app.server.address().port;
+  const html = await (await fetch(base)).text();
+  const token = html.match(/const TOKEN = '([a-f0-9]+)'/)[1];
+  const headers = { 'X-Panel-Token': token, 'Content-Type': 'application/json' };
+  let release, started;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const entered = new Promise(resolve => { started = resolve; });
+  let clearRequest;
+  try {
+    remoteReply = () => ({ out: JSON.stringify({ ok: true, data: clearAllPlan() }) });
+    const previewResponse = await fetch(base + '/api/hosts/test-host/codex-backups/preview', { method: 'POST', headers, body: '{}' });
+    const preview = await previewResponse.json();
+    assert.equal(previewResponse.status, 200);
+    remoteReply = async script => {
+      assert.deepEqual(backupRequest(script), { action: 'clear', snapshot: 'c'.repeat(64) });
+      started();
+      await blocked;
+      return { out: JSON.stringify({ ok: false, error: 'simulated failure', data: { deletedCount: 0, errors: [] } }) };
+    };
+    clearRequest = fetch(base + '/api/hosts/test-host/codex-backups/clear', { method: 'POST', headers, body: JSON.stringify({ previewId: preview.previewId }) });
+    await entered;
+    const before = children.length;
+    for (const route of ['codex-repair', 'codex-backups/cleanup', 'codex-backups/clear', 'codex-backups/preview']) {
+      const response = await fetch(base + '/api/hosts/test-host/' + route, { method: 'POST', headers, body: '{}' });
+      assert.equal(response.status, 409, route);
+    }
+    assert.equal(children.length, before);
+    release();
+    const cleared = await clearRequest;
+    assert.equal(cleared.status, 200);
+    assert.equal((await cleared.json()).ok, false);
+    remoteReply = () => ({ out: JSON.stringify({ ok: true, data: clearAllPlan() }) });
+    assert.equal((await fetch(base + '/api/hosts/test-host/codex-backups/preview', { method: 'POST', headers, body: '{}' })).status, 200);
+    const reused = await fetch(base + '/api/hosts/test-host/codex-backups/clear', { method: 'POST', headers, body: JSON.stringify({ previewId: preview.previewId }) });
+    assert.equal(reused.status, 409);
+  } finally {
+    release();
+    if (clearRequest) await clearRequest;
+    remoteReply = null;
+  }
+});
+
+test('HTTP supports password import from local SSH, protects auth changes and omits credentials from results and logs', async () => {
+  const base = 'http://127.0.0.1:' + app.server.address().port;
+  const html = await (await fetch(base)).text();
+  const token = html.match(/const TOKEN = '([a-f0-9]+)'/)[1];
+  const headers = { 'X-Panel-Token': token, 'Content-Type': 'application/json' };
+  const beforeConfig = fs.readFileSync(path.join(home, '.ssh/config'), 'utf8');
+  const secret = 'synthetic-http-password';
+  try {
+    const added = await fetch(base + '/api/hosts', { method: 'POST', headers, body: JSON.stringify({ alias: 'imported-host', authMode: 'password', password: secret }) });
+    assert.equal(added.status, 200);
+    const result = await added.json();
+    assert.equal(result.login, true);
+    assert.equal(JSON.stringify(result).includes(secret), false);
+    assert.equal(app.hostView(app.getHost('imported-host')).authMode, 'password');
+    assert.equal(app.hostView(app.getHost('imported-host')).passwordReady, true);
+    assert.equal(fs.readFileSync(path.join(home, '.ssh/config'), 'utf8'), beforeConfig);
+    assert.equal(fs.existsSync(path.join(home, '.ssh/magpie_imported-host_ed25519')), false);
+    assert.equal(fs.readFileSync(dataFile, 'utf8').includes(secret), false);
+    assert.equal((await fetch(base + '/api/hosts/imported-host/auth', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 401);
+    assert.equal((await fetch(base + '/api/hosts/imported-host/auth', { method: 'POST', headers: { ...headers, Origin: 'https://foreign.example' }, body: '{}' })).status, 403);
+    const switched = await fetch(base + '/api/hosts/imported-host/auth', { method: 'POST', headers, body: JSON.stringify({ authMode: 'key' }) });
+    assert.equal(switched.status, 200);
+    assert.equal(app.hostView(app.getHost('imported-host')).passwordReady, false);
+    const logText = await (await fetch(base + '/api/logs', { headers })).text();
+    assert.equal(logText.includes(secret), false);
+  } finally {
+    await fetch(base + '/api/hosts/imported-host', { method: 'DELETE', headers });
+  }
+});
+
+test('HTTP private-key paths are local-only and reject SSH config injection atomically', async () => {
+  const base = 'http://127.0.0.1:' + app.server.address().port;
+  const html = await (await fetch(base)).text();
+  const token = html.match(/const TOKEN = '([a-f0-9]+)'/)[1];
+  const headers = { 'X-Panel-Token': token, 'Content-Type': 'application/json' };
+  const config = path.join(home, '.ssh/config');
+  const beforeConfig = fs.readFileSync(config, 'utf8');
+  for (const identityFile of ['relative-key', '~/.ssh/key\nProxyCommand bad', '~/.ssh/"bad"', '~/.ssh/%d/key']) {
+    const response = await fetch(base + '/api/hosts', { method: 'POST', headers, body: JSON.stringify({ alias: 'identity-host', hostname: '192.0.2.21', user: 'tester', identityFile }) });
+    assert.equal(response.status, 400);
+    assert.equal(fs.readFileSync(config, 'utf8'), beforeConfig);
+  }
+  try {
+    const response = await fetch(base + '/api/hosts', { method: 'POST', headers, body: JSON.stringify({ alias: 'identity-host', hostname: '192.0.2.21', user: 'tester', identityFile: '~/.ssh/private key' }) });
+    assert.equal(response.status, 200);
+    assert.match(fs.readFileSync(config, 'utf8'), /IdentityFile "~\/\.ssh\/private key"/);
+    assert.equal('identityFile' in app.getHost('identity-host'), false);
+    assert.equal(children.at(-1).args.includes('-i'), false);
+  } finally {
+    await fetch(base + '/api/hosts/identity-host', { method: 'DELETE', headers });
+    fs.writeFileSync(config, beforeConfig);
+  }
+});
+
+test('HTTP local history routes require a token, return local sessions and share the repair/backup operation lock', { skip: process.platform !== 'win32' }, async () => {
+  const base = 'http://127.0.0.1:' + app.server.address().port;
+  const html = await (await fetch(base)).text();
+  const token = html.match(/const TOKEN = '([a-f0-9]+)'/)[1];
+  const headers = { 'X-Panel-Token': token, 'Content-Type': 'application/json' };
+  let release, entered;
+  const waiting = new Promise(resolve => { entered = resolve; });
+  const held = new Promise(resolve => { release = resolve; });
+  localReply = async request => {
+    if (request.action === 'status') return { out: JSON.stringify({ target: 'local', codexHome: 'synthetic-home', clients: [], binaryFound: true }) };
+    if (request.action === 'sessions') return { out: JSON.stringify({ sessions: [{ id: '11111111-2222-4333-8444-555555555555', name: 'local-sample', at: '2026-01-01' }] }) };
+    if (request.action === 'preview') { entered(); await held; return { out: JSON.stringify({ ok: true, data: clearAllPlan() }) }; }
+    return { out: '{}', code: 1, err: 'unexpected operation' };
+  };
+  try {
+    assert.equal((await fetch(base + '/api/local/codex-status')).status, 401);
+    assert.equal((await fetch(base + '/api/local/codex-repair', { method: 'POST', headers: { ...headers, Origin: 'https://foreign.example' }, body: '{}' })).status, 403);
+    const status = await (await fetch(base + '/api/local/codex-status', { headers })).json();
+    assert.equal(status.target, 'local');
+    const sessions = await (await fetch(base + '/api/local/codex-sessions', { headers })).json();
+    assert.equal(sessions.sessions[0].name, 'local-sample');
+    const preview = fetch(base + '/api/local/codex-backups/preview', { method: 'POST', headers, body: '{}' });
+    await waiting;
+    const before = children.length;
+    for (const route of ['codex-repair', 'codex-backups/clear', 'codex-backups/cleanup']) {
+      const result = await fetch(base + '/api/local/' + route, { method: 'POST', headers, body: JSON.stringify({ session: 'local-sample' }) });
+      assert.equal(result.status, 409);
+    }
+    assert.equal(children.length, before);
+    release();
+    assert.equal((await preview).status, 200);
+    assert.equal((await fetch(base + '/api/local/codex-backups/preview', { method: 'POST', headers, body: '{}' })).status, 200);
+  } finally { release(); localReply = null; }
 });

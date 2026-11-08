@@ -1,0 +1,14 @@
+{
+  "name": "magpie-ssh-panel",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local SSH tunnel and native CLI configuration panel",
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node tools/test.js",
+    "test:node": "node --test server.test.js",
+    "test:python": "node tools/test.js --python-only",
+    "check": "node tools/test.js --check-only"
+  }
+}

@@ -1,6 +1,10 @@
 # Local server configuration and temporary files
 hosts.json
 hosts.json.tmp
+hosts*.json
+/local/
+/runtime/
+/data/
 
 # Local password helper and generated Python cache
 askpass.exe
@@ -14,6 +18,33 @@ legacy/
 # Windowless launcher log
 panel.log
 panel-stop.log
+*.log
+
+# SSH material and local credentials must never be published
+.ssh/
+.codex/
+.claude/
+.env
+.env.*
+*.pem
+*.key
+*.ppk
+id_rsa*
+id_dsa*
+id_ecdsa*
+id_ed25519*
+magpie_*_ed25519*
+known_hosts*
+authorized_keys*
+
+# Local history, database snapshots, exports and screenshots
+*.jsonl
+*.sqlite*
+*.db
+*.db-*
+/backups/
+/screenshots/
+/artifacts/
 
 # Optional local tooling
 node_modules/

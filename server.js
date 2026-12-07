@@ -868,13 +868,12 @@ async function syncAllMagpie(reason = 'manual') {
           await syncOpencode(h.alias);
           result.opencode = true;
         }
-        if (h.native?.codex?.active) {
-          await nativeCall(h.alias, { action: 'catalog', model: h.native.codex.model || pickModel('codex', fp.models), extra: fp.models, metadata, authoritative: true });
-          result.codexCatalog = true;
-          log(h.alias, 'logCatalogUpdated', { count: fp.modelCount });
-        }
+        const catalog = await syncCodexCatalog(h.alias, fp, metadata);
+        result.codexCatalog = !catalog.skipped;
+        result.codexCatalogChanged = !!catalog.changed;
         result.ok = true;
       } catch (e) {
+        if (locked && e.code === 'config-changed') await refreshNativeStatus(h.alias);
         result.error = I18N.render(CONSOLE_LANG, errMsg(e));
         log(h.alias, 'logSyncHostFailed', { error: errMsg(e) });
       } finally {
@@ -1054,24 +1053,29 @@ async function nativeCall(alias, request) {
   const tomlHelper = fs.readFileSync(path.join(APP_DIR, 'tools/toml-config.py'));
   const tomliFiles = ['__init__.py', '_parser.py', '_re.py', '_types.py', 'LICENSE'];
   const tomliStage = tomliFiles.map(name => `printf '%s' '${b64(fs.readFileSync(path.join(APP_DIR, 'tools/vendor/tomli', name)))}' | base64 -d > "$d/tools/vendor/tomli/${name}"`).join('\n');
+  const daemonStage = request.action === 'daemon-restart' ? ['tools/codex-daemon.py', 'tools/codex-history-repair/codex_rpc.py']
+    .map(name => `printf '%s' '${b64(fs.readFileSync(path.join(APP_DIR, name)))}' | base64 -d > "$d/${name}"`).join('\n') : '';
   const script = `set -e
 umask 077
 ${remoteCodexEnv(alias)}
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT HUP INT TERM
-mkdir -p "$d/tools/vendor/tomli"
+mkdir -p "$d/tools/vendor/tomli" "$d/tools/codex-history-repair"
 echo '${b64(helper)}' | base64 -d > "$d/native.py"
 echo '${b64(tomlHelper)}' | base64 -d > "$d/tools/toml-config.py"
 ${tomliStage}
+${daemonStage}
 echo '${b64(JSON.stringify(request))}' | base64 -d > "$d/request"
 python3 "$d/native.py" < "$d/request"
 `;
-  const r = await remoteScript(alias, script, 60000);
+  const r = await remoteScript(alias, script, request.action === 'daemon-restart' ? 150000 : 60000);
   const line = r.out.split(/\r?\n/).find(l => l.startsWith('{'));
   if (!line) throw httpError(502, 'helperNoOutput', { error: explainSshError(tail(r.err)) || M('helperNoPython') });
   let result;
   try { result = JSON.parse(line); } catch { throw httpError(502, 'helperBad'); }
   if (!result.ok) {
+    if (result.errorCode === 'daemon-unsupported') throw httpError(400, 'daemonUnsupported');
+    if (result.errorCode === 'daemon-empty-catalog') throw httpError(409, 'daemonCatalogEmpty');
     const message = result.error || 'native CLI helper failed';
     if (/Configuration changed after activation/i.test(message)) {
       const err = httpError(409, 'nativeConflict');
@@ -1080,11 +1084,29 @@ python3 "$d/native.py" < "$d/request"
     }
     throw httpError(409, 'raw', { text: message });
   }
+  if (r.code !== 0) throw httpError(502, 'helperBad');
   return result.data;
 }
 async function nativeStatus(alias) {
   try { return await nativeCall(alias, { action: 'status' }); }
   catch (e) { return { error: e.message }; }
+}
+async function refreshNativeStatus(alias) {
+  const native = await nativeStatus(alias);
+  if (!native.error) { getHost(alias).native = native; saveData(); }
+  return native;
+}
+async function syncCodexCatalog(alias, fp, metadata = modelMetadata()) {
+  const h = getHost(alias);
+  const result = await nativeCall(alias, { action: 'catalog', activeOnly: true,
+    model: h.native?.codex?.model || data.settings.codexModel || fp.models[0] || '',
+    extra: fp.models, metadata, authoritative: true });
+  if (result.native) h.native = { ...(h.native || {}), codex: result.native };
+  h.codexCatalogEmpty = !result.skipped && result.count === 0;
+  if (result.changed) h.codexCatalogPending = true;
+  saveData();
+  if (!result.skipped) log(alias, h.codexCatalogEmpty ? 'logCatalogEmpty' : result.changed ? 'logCatalogUpdated' : 'logCatalogUnchanged', { count: fp.modelCount });
+  return result;
 }
 async function nativeCallSafe(alias, request) {
   try {
@@ -1110,6 +1132,7 @@ async function nativeApply(alias, tool, force) {
     extra: fp.models, metadata, contextWindow, windows, bypass: !!data.settings.claudeBypass,
   });
   h.native = { ...(h.native || {}), [tool]: { active: true, changed: false, canRestore: true, port: result.port, model: result.model, backup: result.backup } };
+  if (tool === 'codex') { h.codexCatalogPending = true; h.codexCatalogEmpty = false; }
   h.nativeStale = false;
   saveData();
   log(alias, 'logNativeApplied', { tool: tool === 'codex' ? 'Codex' : 'Claude Code' });
@@ -1127,7 +1150,7 @@ async function nativeRestore(alias, tool, force) {
     // The daemon keeps serving the old catalog until it restarts, even though
     // the config no longer references it. Report a failure instead of claiming
     // a complete restore that still has a stale cached catalog.
-    try { await restartCodexDaemon(alias); }
+    try { await restartCodexDaemon(alias, false, false); }
     catch (e) {
       if (!(e && e.msg && e.msg.key === 'daemonUnsupported')) {
         result.daemonError = errMsg(e);
@@ -1140,18 +1163,31 @@ async function nativeRestore(alias, tool, force) {
   return result;
 }
 // Newer Codex versions keep a background app server that caches the model catalog.
-async function restartCodexDaemon(alias) {
-  getHost(alias);
-  const script = `${remoteCodexEnv(alias)}
-command -v bash >/dev/null 2>&1 || { echo DAEMON_UNSUPPORTED; exit 0; }
-help=$(bash -lic 'codex app-server daemon --help' 2>/dev/null || true)
-case "$help" in *restart*) ;; *) echo DAEMON_UNSUPPORTED; exit 0;; esac
-bash -lic 'export CODEX_HOME="$1"; codex app-server daemon restart' -- "$CODEX_HOME" >/dev/null 2>&1 && echo DAEMON_OK || echo DAEMON_FAIL
-`;
-  const r = await remoteScript(alias, script, 60000);
-  if (r.out.includes('DAEMON_UNSUPPORTED')) throw httpError(400, 'daemonUnsupported');
-  if (!r.out.includes('DAEMON_OK')) throw httpError(500, 'daemonFailed', { error: explainSshError(tail(r.err)) || M('noOutput') });
-  log(alias, 'logDaemonRestarted');
+async function restartCodexDaemon(alias, syncCatalog = true, force = true) {
+  const h = getHost(alias);
+  // A successful restart of an old on-disk catalog cannot fix failed sync.
+  // Refresh the catalog first when the gateway is available; preserve it offline.
+  if (syncCatalog) {
+    const fp = await magpieFingerprint();
+    if (fp.up) {
+      try { await syncCodexCatalog(alias, fp); }
+      catch (e) { if (e.code === 'config-changed') await refreshNativeStatus(alias); throw e; }
+    }
+  }
+  let result;
+  try {
+    result = await nativeCall(alias, { action: 'daemon-restart', force: !!force });
+    if (result?.restarted !== true || result?.verified !== true) throw httpError(502, 'helperBad');
+  } catch (e) {
+    if (['daemonUnsupported', 'daemonCatalogEmpty'].includes(e.msg?.key)) throw e;
+    throw httpError(500, 'daemonFailed', { error: errMsg(e) });
+  }
+  h.codexCatalogPending = false;
+  h.codexCatalogEmpty = false;
+  h.codexDaemon = { ...result, at: Date.now() };
+  saveData();
+  log(alias, 'logDaemonVerified');
+  return result;
 }
 
 // ---------- Codex history compatibility repair ----------
@@ -1449,7 +1485,7 @@ function updateHost(alias, body) {
   const changedHome = next.codexHome !== h.codexHome;
   Object.assign(h, next);
   if (changedPort) { h.lastCheck = null; h.lastTest = null; if (h.native && (h.native.codex?.active || h.native.claude?.active)) h.nativeStale = true; }
-  if (changedHome) { h.native = null; h.lastCheck = null; }
+  if (changedHome) { h.native = null; h.lastCheck = null; h.codexDaemon = null; h.codexCatalogPending = false; h.codexCatalogEmpty = false; }
   saveData();
   if (changedPort && tstate(alias).wanted) restartTunnel(alias);
 }
@@ -1491,6 +1527,10 @@ function hostView(h, entries) {
     ssh: e ? { hostname: e.hostname, user: e.user, port: e.port } : null,
     native: h.native || null,
     nativeStale: !!h.nativeStale,
+    busy: operationLocks.has(h.alias),
+    codexCatalogPending: !!h.codexCatalogPending,
+    codexCatalogEmpty: !!h.codexCatalogEmpty,
+    codexDaemon: h.codexDaemon || null,
     historyBackupPolicy: historyBackupPolicy(h),
     tunnel: { wanted: st.wanted, status: st.status, since: st.since, lastError: st.lastError, restarts: st.restarts, pid: st.proc ? st.proc.pid : null },
     lastCheck: h.lastCheck || null,
@@ -1558,7 +1598,7 @@ route('POST', '/api/hosts/([^/]+)/native/(apply|restore)', async (m, b) => {
   const tool = String(b.tool || '');
   return m[2] === 'apply' ? nativeApply(m[1], tool, b.force) : nativeRestore(m[1], tool, b.force);
 });
-route('POST', '/api/hosts/([^/]+)/codex-daemon', async m => { await restartCodexDaemon(m[1]); return {}; });
+route('POST', '/api/hosts/([^/]+)/codex-daemon', async (m, b) => restartCodexDaemon(m[1], true, b.force !== false));
 route('POST', '/api/hosts/([^/]+)/codex-repair', async (m, b) => codexRepair(m[1], b));
 route('GET', '/api/hosts/([^/]+)/codex-sessions', async m => codexSessions(m[1]));
 route('GET', '/api/hosts/([^/]+)/codex-backups', async m => previewHistoryBackups(m[1]));
@@ -1721,4 +1761,4 @@ if (require.main === module) {
   else if (process.argv.includes('--status')) panelCommand('status');
   else startPanel();
 }
-module.exports = { parseSshConfig, scanSshConfig, setHostAuth, validPort, forwardSpec, portCleanupScript, cleanupRemotePort, updateSettings, updateHost, getHost, startTunnel, stopTunnel, restartTunnel, hostView, tstate, data: () => data, server, startPanel, PANEL_PORT, ALIAS_RE, HOSTNAME_RE, ensureAskpass, keyInstallScript, nativeCall, nativeStatus, nativeApply, nativeRestore, pickModel, appendCapped, sanitizeOpencodeProvider, sanitizeModelMetadata, I18N, validSessionRef, codexRepair, codexRepairScript, parseCodexRepairResult, historyBackupPolicy, saveHistoryBackupPolicy, previewHistoryBackups, cleanHistoryBackups, LOCAL_TARGET, terminateChild, startMagpie, syncOpencode, remoteCodexEnv, eventRecord, pollMagpieConfig };
+module.exports = { parseSshConfig, scanSshConfig, setHostAuth, validPort, forwardSpec, portCleanupScript, cleanupRemotePort, updateSettings, updateHost, getHost, startTunnel, stopTunnel, restartTunnel, hostView, tstate, data: () => data, server, startPanel, PANEL_PORT, ALIAS_RE, HOSTNAME_RE, ensureAskpass, keyInstallScript, nativeCall, nativeStatus, nativeApply, nativeRestore, pickModel, appendCapped, sanitizeOpencodeProvider, sanitizeModelMetadata, I18N, validSessionRef, codexRepair, codexRepairScript, parseCodexRepairResult, historyBackupPolicy, saveHistoryBackupPolicy, previewHistoryBackups, cleanHistoryBackups, LOCAL_TARGET, terminateChild, startMagpie, syncOpencode, remoteCodexEnv, eventRecord, pollMagpieConfig, syncAllMagpie, restartCodexDaemon };

@@ -26,7 +26,7 @@ fs.copyFileSync(path.join(__dirname, 'i18n.js'), path.join(dir, 'i18n.js'));
 fs.mkdirSync(path.join(dir, 'tools/codex-history-repair'), { recursive: true });
 for (const file of ['repair.py', 'codex_rpc.py', 'backups.py', 'local.py', 'windows_io.py']) fs.copyFileSync(path.join(__dirname, 'tools/codex-history-repair', file), path.join(dir, 'tools/codex-history-repair', file));
 fs.copyFileSync(path.join(__dirname, 'tools/codex-history-repair/discovery.py'), path.join(dir, 'tools/codex-history-repair/discovery.py'));
-for (const file of ['toml-config.py', 'sync-opencode.py']) fs.copyFileSync(path.join(__dirname, 'tools', file), path.join(dir, 'tools', file));
+for (const file of ['toml-config.py', 'sync-opencode.py', 'codex-daemon.py']) fs.copyFileSync(path.join(__dirname, 'tools', file), path.join(dir, 'tools', file));
 fs.mkdirSync(path.join(dir, 'tools/vendor/tomli'), { recursive: true });
 for (const file of ['__init__.py', '_parser.py', '_re.py', '_types.py', 'LICENSE']) fs.copyFileSync(path.join(__dirname, 'tools/vendor/tomli', file), path.join(dir, 'tools/vendor/tomli', file));
 fs.copyFileSync(path.join(__dirname, 'native-cli.py'), path.join(dir, 'native-cli.py'));
@@ -366,6 +366,144 @@ test('OpenCode sync uses the successful live inventory even when it is empty', a
       assert.equal((await app.syncOpencode('test-host')).changed, false);
     }
   } finally { remoteReply = null; global.fetch = previousFetch; fs.unlinkSync(file); }
+});
+
+function nativeRequest(script) {
+  return JSON.parse(Buffer.from(script.match(/echo '([A-Za-z0-9+/=]+)' \| base64 -d > "\$d\/request"/)[1], 'base64').toString());
+}
+
+test('catalog sync trusts remote activation, refreshes selected models and exposes its operation lock', async () => {
+  const host = app.getHost('test-host'), original = { ...host }, settings = { ...app.data().settings }, previousFetch = global.fetch;
+  global.fetch = async () => ({ ok: true, json: async () => ({ data: [{ id: 'live-model' }] }) });
+  try {
+    host.native = { codex: { active: false, model: 'stale' } };
+    remoteReply = script => {
+      const request = nativeRequest(script);
+      assert.equal(request.action, 'catalog');
+      assert.equal(request.activeOnly, true);
+      assert.equal(request.authoritative, true);
+      assert.deepEqual(request.extra, ['live-model']);
+      assert.equal(app.hostView(host).busy, true);
+      return { out: JSON.stringify({ ok: true, data: { changed: true,
+        native: { active: true, model: 'user-choice', changed: true, canRestore: false } } }) };
+    };
+    let result = await app.syncAllMagpie();
+    assert.equal(result.results[0].ok, true);
+    assert.equal(host.native.codex.model, 'user-choice');
+    assert.equal(host.native.codex.canRestore, false);
+    assert.equal(host.codexCatalogPending, true);
+    assert.equal(app.hostView(host).busy, false);
+    remoteReply = () => ({ out: JSON.stringify({ ok: true, data: { skipped: true, native: { active: false } } }) });
+    result = await app.syncAllMagpie();
+    assert.equal(result.results[0].ok, true);
+    assert.equal(result.results[0].codexCatalog, false);
+    assert.equal(host.native.codex.active, false);
+  } finally {
+    for (const key of Object.keys(host)) delete host[key]; Object.assign(host, original);
+    app.data().settings = settings; global.fetch = previousFetch; remoteReply = null;
+  }
+});
+
+test('managed-field sync conflicts refresh stale status without force or a successful fingerprint', async () => {
+  const host = app.getHost('test-host'), original = { ...host }, settings = { ...app.data().settings }, previousFetch = global.fetch;
+  global.fetch = async () => ({ ok: true, json: async () => ({ data: [{ id: 'live-model' }] }) });
+  const actions = [];
+  try {
+    app.data().settings.lastMagpieHash = 'unchanged-on-failure';
+    remoteReply = script => {
+      const request = nativeRequest(script);
+      actions.push(request.action);
+      assert.equal(request.force, undefined);
+      return { out: JSON.stringify(request.action === 'catalog'
+        ? { ok: false, error: 'Configuration changed after activation; refusing catalog update' }
+        : { ok: true, data: { codex: { active: true, changed: true, canRestore: false } } }) };
+    };
+    const result = await app.syncAllMagpie();
+    assert.equal(result.results[0].ok, undefined);
+    assert.deepEqual(actions, ['catalog', 'status']);
+    assert.equal(host.native.codex.changed, true);
+    assert.equal(app.data().settings.lastMagpieHash, 'unchanged-on-failure');
+    assert.equal(app.hostView(host).busy, false);
+  } finally {
+    for (const key of Object.keys(host)) delete host[key]; Object.assign(host, original);
+    app.data().settings = settings; global.fetch = previousFetch; remoteReply = null;
+  }
+});
+
+test('restart syncs first and returns verified daemon metadata instead of accepting a success marker', async () => {
+  const host = app.getHost('test-host'), original = { ...host }, previousFetch = global.fetch;
+  global.fetch = async () => ({ ok: true, json: async () => ({ data: [{ id: 'live-model' }] }) });
+  const actions = [];
+  try {
+    remoteReply = script => {
+      const request = nativeRequest(script); actions.push(request.action);
+      if (request.action === 'catalog') return { out: JSON.stringify({ ok: true, data: { changed: true, native: { active: true } } }) };
+      assert.match(script, / > "\$d\/tools\/codex-daemon\.py"/);
+      assert.match(script, / > "\$d\/tools\/codex-history-repair\/codex_rpc\.py"/);
+      assert.equal(request.force, true, 'manual daemon restart is explicitly forced');
+      return { out: JSON.stringify({ ok: true, data: { restarted: true, verified: true, modelCount: 1, appServerVersion: 'synthetic' } }) };
+    };
+    const result = await app.restartCodexDaemon(host.alias);
+    assert.deepEqual(actions, ['catalog', 'daemon-restart']);
+    assert.equal(result.verified, true);
+    assert.equal(host.codexCatalogPending, false);
+    assert.equal(host.codexDaemon.modelCount, 1);
+    for (const reply of [{ out: 'DAEMON_OK' }, { out: JSON.stringify({ ok: true, data: { restarted: true } }) },
+      { code: 1, out: JSON.stringify({ ok: true, data: { restarted: true, verified: true } }) }]) {
+      host.codexCatalogPending = true;
+      remoteReply = () => reply;
+      await assert.rejects(app.restartCodexDaemon(host.alias, false), e => e.msg.key === 'daemonFailed');
+      assert.equal(host.codexCatalogPending, true);
+    }
+  } finally {
+    for (const key of Object.keys(host)) delete host[key]; Object.assign(host, original);
+    global.fetch = previousFetch; remoteReply = null;
+  }
+});
+
+test('restart preserves an offline catalog and restore never resyncs the removed integration', async () => {
+  const host = app.getHost('test-host'), original = { ...host }, previousFetch = global.fetch;
+  const actions = [];
+  global.fetch = async () => ({ ok: false, status: 503 });
+  remoteReply = script => {
+    const request = nativeRequest(script); actions.push(request.action);
+    if (request.action === 'daemon-restart') assert.equal(request.force, actions.includes('restore') ? false : true);
+    return { out: JSON.stringify({ ok: true, data: request.action === 'restore' ? { restored: true }
+      : { restarted: true, verified: true, modelCount: 1 } }) };
+  };
+  try {
+    await app.restartCodexDaemon(host.alias);
+    assert.deepEqual(actions, ['daemon-restart']);
+    actions.length = 0;
+    host.codexCatalogEmpty = true;
+    global.fetch = async () => { throw new Error('restore must not query gateway'); };
+    await app.nativeRestore(host.alias, 'codex', true);
+    assert.deepEqual(actions, ['restore', 'daemon-restart']);
+    assert.equal(host.codexCatalogEmpty, false);
+  } finally {
+    for (const key of Object.keys(host)) delete host[key]; Object.assign(host, original);
+    global.fetch = previousFetch; remoteReply = null;
+  }
+});
+
+test('empty catalog restart returns actionable preflight failure and retains pending status', async () => {
+  const host = app.getHost('test-host'), original = { ...host }, previousFetch = global.fetch;
+  global.fetch = async () => ({ ok: true, json: async () => ({ data: [] }) });
+  try {
+    remoteReply = script => {
+      const request = nativeRequest(script);
+      return { out: JSON.stringify(request.action === 'catalog'
+        ? { ok: true, data: { changed: true, count: 0, native: { active: true } } }
+        : { ok: false, errorCode: 'daemon-empty-catalog', error: 'empty' }) };
+    };
+    await assert.rejects(app.restartCodexDaemon(host.alias), e => e.status === 409 && e.msg.key === 'daemonCatalogEmpty');
+    assert.equal(host.codexCatalogEmpty, true);
+    assert.equal(host.codexCatalogPending, true);
+    assert.equal(app.hostView(host).codexCatalogEmpty, true);
+  } finally {
+    for (const key of Object.keys(host)) delete host[key]; Object.assign(host, original);
+    global.fetch = previousFetch; remoteReply = null;
+  }
 });
 
 test('pasted errors distinguish resource references, decryption failures and unrelated errors', () => {
@@ -1143,6 +1281,95 @@ test('HTTP API rejects missing token, foreign origin, invalid JSON and SSH optio
   assert.equal(fs.readFileSync(path.join(home, '.ssh/config.magpie-panel.bak'), 'utf8'), sshBefore);
   await fetch(base + '/api/hosts/new-host', { method: 'DELETE', headers });
   assert.equal(fs.readFileSync(path.join(home, '.ssh/config'), 'utf8'), sshAfter);
+});
+
+test('HTTP inference handles text, truncation, API errors and malformed responses without external requests', async () => {
+  const base = 'http://127.0.0.1:' + app.server.address().port;
+  const html = await (await fetch(base)).text();
+  const token = html.match(/const TOKEN = '([a-f0-9]+)'/)[1];
+  const headers = { 'X-Panel-Token': token, 'Content-Type': 'application/json' };
+  const host = app.getHost('test-host'), previousTest = host.lastTest;
+  let response = { choices: [{ message: { content: 'MAGPIE_OK' }, finish_reason: 'stop' }] };
+  remoteReply = script => {
+    const payload = script.match(/echo '([A-Za-z0-9+/=]+)' \| base64 -d > "\$f"/)[1];
+    const body = JSON.parse(Buffer.from(payload, 'base64').toString());
+    assert.equal(body.model, 'synthetic/model');
+    assert.equal(body.max_tokens, 256);
+    assert.match(script, /http:\/\/127\.0\.0\.1:\d+\/v1\/chat\/completions/);
+    return { out: (typeof response === 'string' ? response : JSON.stringify(response)) + '\nELAPSED=12\n' };
+  };
+  const request = model => fetch(base + '/api/hosts/test-host/test', {
+    method: 'POST', headers, body: JSON.stringify({ model }),
+  });
+  try {
+    let res = await request('synthetic/model');
+    assert.equal(res.status, 200);
+    let body = await res.json();
+    assert.equal(body.exactMatch, true);
+    assert.equal(body.elapsedMs, 12);
+    assert.equal(body.truncated, false);
+    response.choices[0] = { message: { content: 'partial' }, finish_reason: 'length' };
+    body = await (await request('synthetic/model')).json();
+    assert.equal(body.exactMatch, false);
+    assert.equal(body.truncated, true);
+    const successful = host.lastTest;
+    for (const failure of [{ error: { message: 'synthetic rate limit' } }, { choices: [] },
+      { choices: [{ message: { content: '   ' } }] }, 'not-json', '{invalid']) {
+      response = failure;
+      res = await request('synthetic/model');
+      assert.ok(res.status >= 400);
+      assert.equal(typeof (await res.json()).error, 'string');
+      assert.equal(host.lastTest, successful);
+    }
+    const before = children.length;
+    assert.equal((await request('bad model;command')).status, 400);
+    assert.equal(children.length, before);
+  } finally { remoteReply = null; host.lastTest = previousTest; }
+});
+
+test('HTTP daemon restart locks sync, restore and host edits until verified completion', async () => {
+  const base = 'http://127.0.0.1:' + app.server.address().port;
+  const html = await (await fetch(base)).text();
+  const token = html.match(/const TOKEN = '([a-f0-9]+)'/)[1];
+  const headers = { 'X-Panel-Token': token, 'Content-Type': 'application/json' };
+  const host = app.getHost('test-host'), original = { ...host }, previousFetch = global.fetch;
+  const settings = { ...app.data().settings };
+  let release, entered, pending;
+  const held = new Promise(resolve => { release = resolve; });
+  const waiting = new Promise(resolve => { entered = resolve; });
+  global.fetch = (url, ...args) => String(url).endsWith('/v1/models')
+    ? Promise.resolve({ ok: true, json: async () => ({ data: [{ id: 'synthetic' }] }) })
+    : previousFetch(url, ...args);
+  const request = route => fetch(base + route, { method: 'POST', headers, body: '{}' });
+  remoteReply = async script => {
+    const req = nativeRequest(script);
+    if (req.action === 'catalog') return { out: JSON.stringify({ ok: true, data: { changed: false, native: { active: true } } }) };
+    assert.equal(req.action, 'daemon-restart');
+    entered(); await held;
+    return { out: JSON.stringify({ ok: true, data: { restarted: true, verified: true, modelCount: 1 } }) };
+  };
+  try {
+    pending = request('/api/hosts/test-host/codex-daemon');
+    await waiting;
+    assert.equal(app.hostView(host).busy, true);
+    const before = children.length;
+    for (const route of ['codex-daemon', 'sync', 'native/restore', 'update', 'test', 'codex-repair']) {
+      assert.equal((await request('/api/hosts/test-host/' + route)).status, 409, route);
+    }
+    const all = await (await request('/api/sync/all')).json();
+    assert.ok(all.results[0].error);
+    assert.equal(children.length, before);
+    release();
+    const res = await pending;
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).verified, true);
+    assert.equal(app.hostView(host).busy, false);
+  } finally {
+    release(); if (pending) await pending;
+    global.fetch = previousFetch; remoteReply = null;
+    for (const key of Object.keys(host)) delete host[key]; Object.assign(host, original);
+    app.data().settings = settings;
+  }
 });
 
 test('HTTP clear-all route shares the host lock with repair and cleanup and releases it after failure', async () => {

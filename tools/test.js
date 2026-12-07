@@ -30,7 +30,7 @@ const [command, args] = python();
 run(command, [...args, '-B', '-c', "import ast, pathlib; files=list(pathlib.Path('tools').rglob('*.py'))+list(pathlib.Path('.').glob('*.py')); [ast.parse(p.read_text(encoding='utf-8-sig'),filename=str(p)) for p in files]; print('Python syntax passed')"]);
 if (!process.argv.includes('--check-only')) {
   if (!process.argv.includes('--python-only')) run(process.execPath, ['--test', '--test-reporter=spec', 'server.test.js']);
-  for (const file of ['native-cli.test.py', 'tools/config.test.py', 'tools/codex-history-repair/repair.test.py', 'tools/codex-history-repair/local.test.py', 'tools/codex-history-repair/backups.test.py']) {
+  for (const file of ['native-cli.test.py', 'tools/codex-daemon.test.py', 'tools/config.test.py', 'tools/codex-history-repair/repair.test.py', 'tools/codex-history-repair/local.test.py', 'tools/codex-history-repair/backups.test.py']) {
     console.log('\n' + file);
     run(command, [...args, '-S', '-B', file]);
   }

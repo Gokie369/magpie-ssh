@@ -86,10 +86,95 @@ name = "keep"
                 native.dispatch(dict(request, extra=[]), home)
                 self.assertEqual(json.loads(catalog.read_text())['models'], [])
                 Path(file).write_bytes(Path(file).read_bytes() + b'# user edit\n')
-                before = catalog.read_bytes()
+                before = Path(file).read_bytes()
+                self.assertTrue(native.dispatch(request, home)['changed'])
+                self.assertEqual(Path(file).read_bytes(), before)
+                self.assertTrue(native.dispatch({'action': 'status'}, home)['codex']['changed'])
                 with self.assertRaisesRegex(ValueError, 'changed after activation'):
+                    native.dispatch({'action': 'restore', 'tool': 'codex'}, home)
+
+    def test_catalog_preserves_model_edits_config_bytes_backups_and_restore_baseline(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as home:
+                custom = os.path.join(home, 'custom codex')
+                file = os.path.join(custom, 'config.toml')
+                native.atomic_write(file, b'model_provider="Original.Provider"\nmodel="original"\n')
+                proc = type('Result', (), {'stdout': json.dumps({'models': [{'slug': 'template'}]})})()
+                request = {'action': 'apply', 'tool': 'codex', 'model': 'old', 'port': 3425, 'codexHome': custom}
+                with patch.object(native.subprocess, 'run', return_value=proc):
                     native.dispatch(request, home)
+                    state = native.state_directory(home, 'codex', os.path.realpath(custom))
+                    record_file = os.path.join(state, 'codex.json')
+                    if legacy:
+                        record = native.load_json(native.read_bytes(record_file))
+                        record.pop('managedHash')
+                        native.atomic_write(record_file, json.dumps(record).encode())
+                    edited = native.toml.update(native.read_bytes(file).decode(), {
+                        ('model',): 'user-choice', ('model_reasoning_effort',): 'high',
+                        ('plugins', 'sample', 'enabled'): True})
+                    # Formatting and inline comments on managed fields must survive too.
+                    edited = edited.replace('name = "magpie"', "name = 'magpie' # keep comment")
+                    native.atomic_write(file, edited.encode())
+                    tracked = [file, record_file, os.path.join(state, 'codex.original.bak')]
+                    before = {p: (Path(p).read_bytes(), Path(p).stat().st_mtime_ns) for p in tracked}
+                    result = native.dispatch({'action': 'catalog', 'activeOnly': True, 'model': 'cached-model',
+                        'extra': ['new'], 'authoritative': True, 'codexHome': custom}, home)
+                    self.assertTrue(result['changed'])
+                    self.assertEqual(result['native']['model'], 'user-choice')
+                    self.assertTrue(result['native']['changed'])
+                    self.assertFalse(result['native']['canRestore'])
+                    self.assertEqual(before, {p: (Path(p).read_bytes(), Path(p).stat().st_mtime_ns) for p in tracked})
+                    self.assertFalse(Path(file + '.magpie-panel.bak').exists())
+                    self.assertEqual([m['slug'] for m in json.loads(Path(result['catalog']).read_text())['models']], ['new'])
+                    with self.assertRaisesRegex(ValueError, 'changed after activation'):
+                        native.dispatch({'action': 'restore', 'tool': 'codex', 'codexHome': custom}, home)
+
+    def test_catalog_rejects_managed_integration_edits_before_writing(self):
+        edits = [{('model_provider',): 'other'}, {('model_catalog_json',): '/other/catalog.json'},
+                 {('model_providers', 'OpenAI', 'base_url'): 'https://other.invalid'},
+                 {('model_providers', 'OpenAI', 'env_key'): 'OTHER_KEY'},
+                 {('model_providers', 'OpenAI', 'wire_api'): 'chat'},
+                 {('model_providers', 'OpenAI', 'requires_openai_auth'): True}]
+        for changes in edits:
+            with self.subTest(changes=changes), tempfile.TemporaryDirectory() as home:
+                proc = type('Result', (), {'stdout': json.dumps({'models': [{'slug': 'template'}]})})()
+                with patch.object(native.subprocess, 'run', return_value=proc):
+                    result = native.dispatch({'action': 'apply', 'tool': 'codex', 'model': 'old', 'port': 3425}, home)
+                file = Path(result['file'])
+                file.write_text(native.toml.update(file.read_text(), changes))
+                catalog = file.parent / 'magpie-models.json'
+                before = catalog.read_bytes()
+                with patch.object(native.subprocess, 'run', side_effect=AssertionError('must validate first')):
+                    with self.assertRaisesRegex(ValueError, 'changed after activation'):
+                        native.dispatch({'action': 'catalog', 'model': 'new'}, home)
                 self.assertEqual(catalog.read_bytes(), before)
+
+    def test_inactive_catalog_sync_does_not_create_a_catalog_or_require_a_model(self):
+        with tempfile.TemporaryDirectory() as home:
+            with patch.object(native.subprocess, 'run', side_effect=AssertionError('inactive')):
+                result = native.dispatch({'action': 'catalog', 'activeOnly': True}, home)
+            self.assertTrue(result['skipped'])
+            self.assertFalse(result['native']['active'])
+            self.assertFalse((Path(home) / '.codex').exists())
+
+    def test_legacy_catalog_conflict_guard_rejects_a_corrupt_original_backup(self):
+        with tempfile.TemporaryDirectory() as home:
+            file = Path(home) / '.codex/config.toml'
+            native.atomic_write(str(file), b'model="before"\n')
+            proc = type('Result', (), {'stdout': json.dumps({'models': [{'slug': 'template'}]})})()
+            with patch.object(native.subprocess, 'run', return_value=proc):
+                result = native.dispatch({'action': 'apply', 'tool': 'codex', 'model': 'first', 'port': 3425}, home)
+            record_file = Path(home) / '.config/magpie-panel/native/codex.json'
+            record = json.loads(record_file.read_text())
+            record.pop('managedHash')
+            record_file.write_text(json.dumps(record))
+            file.write_text(native.toml.update(file.read_text(), {('model',): 'user-choice'}))
+            Path(result['backup']).write_bytes(b'model="altered-original"\n')
+            before = {p: p.read_bytes() for p in [file, record_file, file.parent / 'magpie-models.json']}
+            with patch.object(native.subprocess, 'run', side_effect=AssertionError('must validate first')):
+                with self.assertRaisesRegex(ValueError, 'changed after activation'):
+                    native.dispatch({'action': 'catalog', 'model': 'new'}, home)
+            self.assertEqual(before, {p: p.read_bytes() for p in before})
 
     def test_invalid_toml_does_not_write_catalog_or_native_state(self):
         with tempfile.TemporaryDirectory() as home:

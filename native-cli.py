@@ -164,6 +164,36 @@ def codex_config(raw, port, model, catalog_path=None):
     return toml.update(text, changes).encode("utf-8")
 
 
+def codex_managed_hash(raw):
+    """Only integration fields, excluding the user's model and other CLI settings."""
+    parsed = toml.loads((raw or b"").decode("utf-8-sig"))
+    provider = parsed.get("model_provider")
+    settings = parsed.get("model_providers", {}).get(provider, {})
+    keys = ("name", "base_url", "wire_api", "requires_openai_auth", "experimental_bearer_token",
+            "env_key", "env_key_instructions", "http_headers", "env_http_headers")
+    managed = {"provider": provider, "catalog": parsed.get("model_catalog_json"),
+               "settings": {key: settings[key] for key in keys if key in settings}}
+    return digest(json.dumps(managed, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+
+
+def codex_catalog_compatible(raw, record, codex_home):
+    if digest(raw) == record.get("appliedHash"):
+        return True
+    expected = record.get("managedHash")
+    if not expected:
+        # Older activations saved only a whole-file hash. Reconstruct their
+        # managed fields from the verified original; never bless the user's edits
+        # as the new restore baseline just to let a catalog-only sync proceed.
+        if "originalExists" not in record or not record.get("port") or not record.get("model"):
+            return False
+        source = read_bytes(record["backup"]) if record["originalExists"] else None
+        if digest(source) != record.get("originalHash"):
+            return False
+        expected = codex_managed_hash(codex_config(source, record["port"], record["model"],
+                                                   os.path.join(codex_home, "magpie-models.json")))
+    return codex_managed_hash(raw) == expected
+
+
 def claude_config(raw, port, model, window=None, windows=None, bypass=False,
                   original_default_mode=None, restore_bypass=False):
     config = load_json(raw)
@@ -238,13 +268,16 @@ def status(home, tool, state_dir, codex_home=None):
     record_file = os.path.join(state_dir, tool + ".json")
     record = load_json(read_bytes(record_file))
     active = record.get("active", False)
+    model = record.get("model")
+    if active and tool == "codex":
+        model = toml.loads((raw or b"").decode("utf-8-sig")).get("model", model)
     return {
         "active": bool(active),
         "changed": bool(active and digest(raw) != record.get("appliedHash")),
         "canRestore": bool(active and digest(raw) == record.get("appliedHash")),
         "file": file,
         "port": record.get("port") if active else None,
-        "model": record.get("model") if active else None,
+        "model": model if active else None,
         "backup": record.get("backup") if active else None,
     }
 
@@ -273,34 +306,58 @@ def dispatch(request, home=None):
     home = home or os.path.expanduser("~")
     codex_home = os.path.realpath(os.path.expanduser(request.get("codexHome") or os.environ.get("CODEX_HOME") or os.path.join(home, ".codex")))
     action = request.get("action")
+    if action == "daemon-restart":
+        parsed = toml.loads((read_bytes(paths(home, "codex", codex_home)) or b"").decode("utf-8-sig"))
+        spec = importlib.util.spec_from_file_location("codex_daemon", os.path.join(os.path.dirname(__file__), "tools/codex-daemon.py"))
+        daemon = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(daemon)
+        return daemon.restart(codex_home, parsed, force=bool(request.get('force')))
     if action == "status":
         return {tool: status(home, tool, state_directory(home, tool, codex_home), codex_home) for tool in ("codex", "claude")}
     if action == "catalog":
         state_dir = state_directory(home, "codex", codex_home)
         model = request.get("model", "")
-        if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9._/:\[\]-]{1,128}", model):
-            raise ValueError("Invalid model")
         file = paths(home, "codex", codex_home)
         raw = read_bytes(file)
+        parsed = toml.loads((raw or b"").decode("utf-8-sig"))
         record_file = os.path.join(state_dir, "codex.json")
         record = load_json(read_bytes(record_file))
-        if record.get("active") and digest(raw) != record.get("appliedHash"):
+        # Sync checks live activation state, not the panel's cached host card.
+        if request.get("activeOnly") and not record.get("active"):
+            return {"skipped": True, "native": status(home, "codex", state_dir, codex_home)}
+        if record.get("active") and not codex_catalog_compatible(raw, record, codex_home):
             raise ValueError("Configuration changed after activation; refusing catalog update")
-        catalog = codex_catalog(home, model, request.get("extra"), request.get("metadata"), codex_home,
-                                request.get("authoritative", False))
+        model = parsed.get("model") or model
+        if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9._/:\[\]-]{1,128}", model):
+            raise ValueError("Invalid model")
+        catalog = os.path.join(codex_home, "magpie-models.json")
+        updated = raw
         if record.get("active"):
-            text = raw.decode("utf-8-sig")
-            provider = toml.loads(text).get("model_provider")
+            provider = parsed.get("model_provider")
             if not provider:
                 raise ValueError("Cannot identify active Codex provider")
-            text = toml.update(text, {("model_catalog_json",): catalog, ("model_providers", provider, "name"): "magpie"})
-            updated = text.encode("utf-8")
-            if updated != raw:
-                rolling_backup(file, raw)
-                atomic_write(file, updated)
-                record["appliedHash"] = digest(updated)
-                atomic_write(record_file, json.dumps(record).encode("utf-8"))
-        return {"catalog": catalog}
+            existing = parsed.get("model_catalog_json")
+            if existing and os.path.expanduser(existing) != catalog:
+                raise ValueError("Existing model_catalog_json needs manual merge")
+            if existing != catalog or parsed.get("model_providers", {}).get(provider, {}).get("name") != "magpie":
+                updated = toml.update(raw.decode("utf-8-sig"), {
+                    ("model_catalog_json",): catalog, ("model_providers", provider, "name"): "magpie"}).encode("utf-8")
+            if updated != raw and digest(raw) != record.get("appliedHash"):
+                raise ValueError("Configuration changed after activation; refusing config migration")
+        previous = read_bytes(catalog)
+        catalog = codex_catalog(home, model, request.get("extra"), request.get("metadata"), codex_home,
+                                request.get("authoritative", False))
+        if record.get("active") and updated != raw:
+            if read_bytes(file) != raw:
+                raise ValueError("Configuration changed after activation; refusing concurrent config migration")
+            rolling_backup(file, raw)
+            atomic_write(file, updated)
+            record["appliedHash"] = digest(updated)
+            record["managedHash"] = codex_managed_hash(updated)
+            atomic_write(record_file, json.dumps(record).encode("utf-8"))
+        return {"catalog": catalog, "changed": previous != read_bytes(catalog),
+                "count": len(load_json(read_bytes(catalog)).get("models", [])),
+                "native": status(home, "codex", state_dir, codex_home)}
     tool = request.get("tool")
     if tool not in ("codex", "claude") or action not in ("apply", "restore"):
         raise ValueError("Invalid native CLI action")
@@ -383,6 +440,8 @@ def dispatch(request, home=None):
         codex_catalog(home, model, request.get("extra"), request.get("metadata"), codex_home)
     record["bypassApplied"] = tool == "claude" and bypass
     record.update({"active": True, "appliedHash": digest(updated), "port": port, "model": model})
+    if tool == "codex":
+        record["managedHash"] = codex_managed_hash(updated)
     # Save recoverable metadata first; a failed config write is detected as a hash conflict.
     atomic_write(record_file, json.dumps(record).encode("utf-8"))
     atomic_write(file, updated)
@@ -397,5 +456,5 @@ if __name__ == "__main__":
         print(json.dumps({"ok": True, "data": dispatch(json.load(sys.stdin), home)}, ensure_ascii=False))
     except Exception as error:
         # Do not echo the full file or request (both can contain credentials).
-        print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False))
+        print(json.dumps({"ok": False, "error": str(error), "errorCode": getattr(error, "code", None)}, ensure_ascii=False))
         sys.exit(1)

@@ -21,7 +21,8 @@ def main():
         parser.error("Use a literal SSH alias")
     root = Path(__file__).resolve().parent.parent
     files = ["server.js", "server.test.js", "i18n.js", "index.html", "native-cli.py", "native-cli.test.py",
-             "package.json", ".gitignore", "tools/test.js", "tools/config.test.py", "tools/toml-config.py", "tools/sync-opencode.py"]
+             "package.json", ".gitignore", "tools/test.js", "tools/config.test.py", "tools/toml-config.py", "tools/sync-opencode.py",
+             "tools/codex-daemon.py", "tools/codex-daemon.test.py"]
     files += ["tools/codex-history-repair/" + name for name in [
         "repair.py", "repair.test.py", "backups.py", "backups.test.py", "local.py", "local.test.py",
         "codex_rpc.py", "windows_io.py", "discovery.py", "lineage.integration.py"]]

@@ -325,7 +325,7 @@ function hostCard(h) {
   const tText = tKey ? t(tKey) : tn.status;
   const on = tn.wanted == null ? tn.status !== 'stopped' : tn.wanted;
   const b = k => busy.has(h.alias + ':' + k);
-  const working = [...busy].some(k => k.startsWith(h.alias + ':'));
+  const working = !!h.busy || !!state.sync?.syncing || busy.has('syncAll') || [...busy].some(k => k.startsWith(h.alias + ':'));
   const c = h.lastCheck;
   const native = h.native || (c && c.native) || {};
   const checks = [];
@@ -342,6 +342,9 @@ function hostCard(h) {
   } else if (c && !c.ok) {
     checks.push(el('span', { class: 'badge err' }, t('checkFailed', { error: R(c.error) })));
   }
+  if (h.codexCatalogEmpty || h.codexCatalogPending) checks.push(el('span', { class: 'badge warn' }, t(h.codexCatalogEmpty ? 'catalogEmpty' : 'catalogRestartPending')));
+  if (h.codexDaemon) checks.push(el('span', { class: 'small muted' }, t('daemonVerified', {
+    version: h.codexDaemon.appServerVersion || '?', n: h.codexDaemon.modelCount, ago: ago(h.codexDaemon.at) })));
 
   const toggle = el('label', { class: 'switch', title: on ? t('tunnelOff') : t('tunnelOn') },
     el('input', { type: 'checkbox', checked: on, disabled: b('toggle') || busy.has('all'), 'aria-label': t('tunnelToggle', { alias: h.alias }), onchange: e => {
@@ -385,7 +388,8 @@ function hostCard(h) {
   const codexDaemonButton = (c && c.ok && c.tools && c.tools.codex) || (native.codex && native.codex.active)
     ? el('button', { disabled: working, onclick: () => {
       if (!confirm(t('daemonConfirm', { alias: h.alias }))) return;
-      act(h.alias + ':codex-daemon', () => api('POST', `/api/hosts/${enc(h.alias)}/codex-daemon`), t('daemonDone', { alias: h.alias }));
+      act(h.alias + ':codex-daemon', () => api('POST', `/api/hosts/${enc(h.alias)}/codex-daemon`, { force: true }),
+        r => t('daemonDone', { alias: h.alias, version: r.appServerVersion || '?', n: r.modelCount }));
     } }, t('daemonRestart'))
     : null;
 
@@ -464,7 +468,7 @@ function render() {
   $('saveSettings').disabled = busy.has('settings');
   $('hostHeading').textContent = t('hostHeading', { running: state.hosts.filter(h => h.tunnel.status === 'running').length, total: state.hosts.length });
   const sy = state.sync || {};
-  $('syncAll').disabled = busy.has('syncAll') || sy.syncing;
+  $('syncAll').disabled = busy.has('syncAll') || sy.syncing || state.hosts.some(h => h.busy || [...busy].some(k => k.startsWith(h.alias + ':')));
   $('syncAll').textContent = sy.syncing ? t('syncing') : t('syncAll');
   $('syncInfo').textContent = sy.changed ? t('syncPending')
     : sy.lastAt ? t('syncLast', { ago: ago(sy.lastAt), n: sy.modelCount }) : t('syncNever');
@@ -552,7 +556,8 @@ $('lang').onclick = () => {
 $('refresh').onclick = refresh;
 $('syncAll').onclick = () => act('syncAll', () => api('POST', '/api/sync/all'), r => {
   const ok = (r.results || []).filter(x => x.ok).length;
-  return t('syncToast', { ok, total: (r.results || []).length, n: r.modelCount });
+  const failures = (r.results || []).filter(x => !x.ok).map(x => x.alias + ': ' + x.error);
+  return t('syncToast', { ok, total: (r.results || []).length, n: r.modelCount }) + (failures.length ? '\n' + failures.join('\n') : '');
 });
 $('allStart').onclick = () => act('all', () => api('POST', '/api/all/start'));
 $('allStop').onclick = () => act('all', () => api('POST', '/api/all/stop'));

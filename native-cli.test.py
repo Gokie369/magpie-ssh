@@ -13,6 +13,17 @@ spec.loader.exec_module(native)
 
 
 class CatalogTests(unittest.TestCase):
+    def test_sync_batch_keeps_failures_isolated_between_agent_actions(self):
+        with tempfile.TemporaryDirectory() as home:
+            result = native.dispatch({'action': 'sync-batch', 'requests': [
+                {'action': 'unknown-sync-action'}, {'action': 'status'},
+            ]}, home)
+            self.assertEqual(len(result['results']), 2)
+            self.assertFalse(result['results'][0]['ok'])
+            self.assertEqual(result['results'][0]['action'], 'unknown-sync-action')
+            self.assertTrue(result['results'][1]['ok'])
+            self.assertIn('codex', result['results'][1]['data'])
+
     def test_codex_apply_reapply_and_restore_parse_toml_and_use_custom_home(self):
         with tempfile.TemporaryDirectory() as home:
             custom = os.path.join(home, 'custom codex')
@@ -50,6 +61,99 @@ name = "keep"
             self.assertEqual(native.read_bytes(file), original)
             self.assertTrue(result['applied'])
             self.assertFalse(os.path.exists(os.path.join(home, '.codex/config.toml')))
+
+    def test_forced_codex_restore_reverts_only_managed_fields(self):
+        with tempfile.TemporaryDirectory() as home:
+            file = Path(home) / '.codex/config.toml'
+            original = b'''model_provider = "Open.AI"
+model = "before"
+model_reasoning_effort = "low"
+[model_providers."Open.AI"]
+name = "original"
+base_url = "https://original.invalid"
+request_max_retries = 3
+[model_providers.Other]
+name = "keep"
+'''
+            native.atomic_write(str(file), original)
+            template = type('Result', (), {'stdout': json.dumps({'models': [{'slug': 'template'}]})})()
+            with patch.object(native.subprocess, 'run', return_value=template):
+                native.dispatch({'action': 'apply', 'tool': 'codex', 'port': 3425, 'model': 'magpie/model'}, home)
+            current = native.read_bytes(str(file)).decode()
+            current = native.toml.update(current, {
+                ('model',): 'user-selected-model', ('model_reasoning_effort',): 'high',
+                ('model_providers', 'Open.AI', 'name'): 'user-provider-name',
+                ('model_providers', 'Open.AI', 'request_max_retries'): 9,
+                ('profiles', 'work', 'model'): 'independent-model',
+            })
+            native.atomic_write(str(file), current.encode())
+            with self.assertRaisesRegex(ValueError, 'changed after activation'):
+                native.dispatch({'action': 'restore', 'tool': 'codex'}, home)
+            restored = native.dispatch({'action': 'restore', 'tool': 'codex', 'force': True}, home)
+            parsed = native.toml.loads(native.read_bytes(str(file)).decode())
+            self.assertTrue(restored['preservedUserChanges'])
+            self.assertEqual(parsed['model_provider'], 'Open.AI')
+            self.assertEqual(parsed['model'], 'before')
+            self.assertEqual(parsed['model_reasoning_effort'], 'high')
+            self.assertEqual(parsed['model_providers']['Open.AI']['name'], 'original')
+            self.assertEqual(parsed['model_providers']['Open.AI']['base_url'], 'https://original.invalid')
+            self.assertEqual(parsed['model_providers']['Open.AI']['request_max_retries'], 9)
+            self.assertEqual(parsed['model_providers']['Other']['name'], 'keep')
+            self.assertEqual(parsed['profiles']['work']['model'], 'independent-model')
+
+    def test_forced_codex_restore_keeps_comment_only_user_config(self):
+        with tempfile.TemporaryDirectory() as home:
+            file = Path(home) / '.codex/config.toml'
+            template = type('Result', (), {'stdout': json.dumps({'models': [{'slug': 'template'}]})})()
+            with patch.object(native.subprocess, 'run', return_value=template):
+                native.dispatch({'action': 'apply', 'tool': 'codex', 'port': 3425, 'model': 'magpie/model'}, home)
+            note = b'# Keep this local Codex note.\n'
+            native.atomic_write(str(file), note)
+
+            result = native.dispatch({'action': 'restore', 'tool': 'codex', 'force': True}, home)
+
+            self.assertTrue(result['preservedUserChanges'])
+            self.assertEqual(native.read_bytes(str(file)), note)
+
+    def test_forced_claude_restore_preserves_unmanaged_fields_and_restores_managed_values(self):
+        with tempfile.TemporaryDirectory() as home:
+            file = Path(home) / '.claude/settings.json'
+            original = {
+                'model': 'claude-user-choice',
+                'env': {'ANTHROPIC_API_KEY': 'original-key', 'USER_SETTING': 'before'},
+                'permissions': {'defaultMode': 'acceptEdits', 'allow': ['Read']},
+                'modelSettings': {
+                    'magpie/a': {'autoCompactWindow': 111111, 'effort': 'max'},
+                    'magpie/b': {'effort': 'low'},
+                    'native/model': {'autoCompactWindow': 555555, 'userValue': True},
+                },
+            }
+            native.atomic_write(str(file), json.dumps(original).encode())
+            request = {'action': 'apply', 'tool': 'claude', 'port': 3425, 'model': 'magpie/selected',
+                'windows': {'magpie/a': 300000, 'magpie/b': 400000}, 'contextWindow': 500000}
+            native.dispatch(request, home)
+            current = native.load_json(native.read_bytes(str(file)))
+            current['model'] = 'user-model-choice'
+            current['env']['USER_SETTING'] = 'keep-after-connection'
+            current['env']['ANTHROPIC_BASE_URL'] = 'https://user-edited.invalid'
+            current['permissions']['defaultMode'] = 'bypassPermissions'
+            current['permissions']['allow'].append('Write')
+            current['modelSettings']['magpie/a']['effort'] = 'medium'
+            current['modelSettings']['magpie/b']['custom'] = 'keep'
+            native.atomic_write(str(file), json.dumps(current).encode())
+            with self.assertRaisesRegex(ValueError, 'changed after activation'):
+                native.dispatch({'action': 'restore', 'tool': 'claude'}, home)
+            restored = native.dispatch({'action': 'restore', 'tool': 'claude', 'force': True}, home)
+            result = native.load_json(native.read_bytes(str(file)))
+            self.assertTrue(restored['preservedUserChanges'])
+            self.assertEqual(result['model'], 'claude-user-choice')
+            self.assertEqual(result['env']['ANTHROPIC_API_KEY'], 'original-key')
+            self.assertNotIn('ANTHROPIC_BASE_URL', result['env'])
+            self.assertEqual(result['env']['USER_SETTING'], 'keep-after-connection')
+            self.assertEqual(result['permissions'], {'defaultMode': 'acceptEdits', 'allow': ['Read', 'Write']})
+            self.assertEqual(result['modelSettings']['magpie/a'], {'autoCompactWindow': 111111, 'effort': 'medium'})
+            self.assertEqual(result['modelSettings']['magpie/b'], {'custom': 'keep', 'effort': 'low'})
+            self.assertEqual(result['modelSettings']['native/model'], original['modelSettings']['native/model'])
 
     def test_legacy_claude_permission_record_migrates_from_original_backup(self):
         with tempfile.TemporaryDirectory() as home:
@@ -286,7 +390,37 @@ name = "keep"
             self.assertEqual([x['effort'] for x in model['supported_reasoning_levels']], ['high'])
             self.assertNotIn('model_messages', model)
             self.assertNotIn('service_tiers', model)
-            self.assertEqual(native.read_bytes(config + '.magpie-panel.bak'), original)
+            self.assertFalse(Path(config + '.magpie-panel.bak').exists())
+
+    def test_claude_catalog_sync_updates_models_without_creating_bak(self):
+        with tempfile.TemporaryDirectory() as home:
+            native.dispatch({
+                'action': 'apply', 'tool': 'claude', 'port': 3425, 'model': 'claude-old',
+                'windows': {'claude-old': 200000},
+            }, home)
+            cfg = Path(home) / '.claude' / 'settings.json'
+            self.assertFalse(Path(str(cfg) + '.magpie-panel.bak').exists())
+            synced = native.dispatch({
+                'action': 'claude-catalog', 'model': 'claude-new',
+                'extra': ['claude-new'],
+                'windows': {'claude-new': 500000},
+                'metadata': {'claude-new': {'limit': {'context': 500000}}},
+            }, home)
+            self.assertTrue(synced['changed'])
+            self.assertEqual(synced['model'], 'claude-new')
+            data = json.loads(cfg.read_text(encoding='utf-8'))
+            self.assertEqual(data['model'], 'claude-new')
+            self.assertEqual(data['env']['ANTHROPIC_MODEL'], 'claude-new')
+            self.assertIn('claude-new', data['modelSettings'])
+            self.assertFalse(Path(str(cfg) + '.magpie-panel.bak').exists())
+            # No-op sync
+            noop = native.dispatch({
+                'action': 'claude-catalog', 'model': 'claude-new',
+                'extra': ['claude-new'],
+                'windows': {'claude-new': 500000},
+                'metadata': {'claude-new': {'limit': {'context': 500000}}},
+            }, home)
+            self.assertFalse(noop['changed'])
 
 
 if __name__ == '__main__':

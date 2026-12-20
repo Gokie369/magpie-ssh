@@ -1,0 +1,64 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { cacheMatches, isManagedProvider, normalizeModelIds, waitForAuthentication } from './sync-t3-antigravity.mjs';
+
+class FakeSocket extends EventTarget {
+  sent = [];
+  send(value) { this.sent.push(JSON.parse(value)); }
+  receive(value) { this.dispatchEvent(Object.assign(new Event('message'), { data: JSON.stringify(value) })); }
+}
+
+test('T3 streamed authentication completion is consumed after acknowledging each chunk', async () => {
+  const socket = new FakeSocket();
+  const done = waitForAuthentication(socket);
+  socket.dispatchEvent(new Event('open'));
+  socket.receive({ _tag: 'Exit', requestId: '1', exit: { _tag: 'Success', value: { phase: 'starting' } } });
+  socket.receive({ _tag: 'Ping' });
+  for (const phase of ['starting', 'verifying', 'succeeded']) {
+    socket.receive({ _tag: 'Chunk', requestId: '2', values: [{ phase }] });
+  }
+  await done;
+  assert.deepEqual(socket.sent.filter(m => m._tag === 'Request').map(m => m.tag), ['provider.auth.start', 'provider.auth.subscribe']);
+  assert.equal(socket.sent.filter(m => m._tag === 'Ack').length, 3);
+  assert.ok(socket.sent.some(m => m._tag === 'Pong'));
+});
+
+test('T3 streamed authentication failure rejects immediately', async () => {
+  const socket = new FakeSocket();
+  const done = waitForAuthentication(socket);
+  socket.receive({ _tag: 'Chunk', requestId: '2', values: [{ phase: 'failed', message: 'probe failed' }] });
+  await assert.rejects(done, /probe failed/);
+  assert.equal(socket.sent[0]._tag, 'Ack');
+});
+
+test('model IDs keep the original Magpie route and reject invalid or empty catalogs', () => {
+  assert.deepEqual(normalizeModelIds(['auto/deepseek-v4.1-flash', 'provider/model-a']), [
+    'magpie/auto/deepseek-v4.1-flash', 'magpie/provider/model-a',
+  ]);
+  assert.deepEqual(normalizeModelIds(['provider/model-a', 'provider/model-a']), ['magpie/provider/model-a']);
+  assert.throws(() => normalizeModelIds([]), /no models/);
+  assert.throws(() => normalizeModelIds(['bad model']), /invalid model ID/);
+});
+
+test('catalog verification requires an exact Magpie ID set and ignores native Antigravity models', () => {
+  const expected = ['magpie/provider/model-a', 'magpie/provider/model-b'];
+  assert.equal(cacheMatches({ models: [
+    { slug: 'gemini-4-neon' }, { slug: expected[1] }, { slug: expected[0] },
+  ] }, expected), true);
+  assert.equal(cacheMatches({ models: [{ slug: expected[0] }] }, expected), false);
+  assert.equal(cacheMatches({ models: [...expected.map(slug => ({ slug })), { slug: 'magpie/provider/stale' }] }, expected), false);
+});
+
+test('only the T3 provider configured with this Magpie ACP launcher is refreshed', () => {
+  const home = '/home/tester';
+  const settings = { providerInstances: { antigravity: {
+    driver: 'antigravity', enabled: true,
+    config: { binaryPath: path.join(home, '.t3/tools/antigravity-magpie/bin/agy') },
+  } } };
+  assert.equal(isManagedProvider(settings, home), true);
+  assert.equal(isManagedProvider({ providers: settings.providerInstances }, home), true);
+  assert.equal(isManagedProvider({ ...settings, providerInstances: { antigravity: { ...settings.providerInstances.antigravity, enabled: false } } }, home), false);
+  assert.equal(isManagedProvider({ ...settings, providerInstances: { antigravity: { ...settings.providerInstances.antigravity,
+    config: { binaryPath: path.join(home, '.local/bin/agy') } } } }, home), false);
+});

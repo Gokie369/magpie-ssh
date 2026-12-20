@@ -22,7 +22,9 @@ def main():
     root = Path(__file__).resolve().parent.parent
     files = ["server.js", "server.test.js", "i18n.js", "index.html", "native-cli.py", "native-cli.test.py",
              "package.json", ".gitignore", "tools/test.js", "tools/config.test.py", "tools/toml-config.py", "tools/sync-opencode.py",
-             "tools/codex-daemon.py", "tools/codex-daemon.test.py"]
+             "tools/codex-daemon.py", "tools/codex-daemon.test.py", "tools/agy-config.py", "tools/agy-config.test.py",
+             "tools/agy-gateway.py", "tools/agy-gateway.test.py", "tools/agy-magpie-acp.mjs", "tools/agy-magpie-acp.test.mjs",
+             "tools/sync-t3-antigravity.mjs", "tools/sync-t3-antigravity.test.mjs"]
     files += ["tools/codex-history-repair/" + name for name in [
         "repair.py", "repair.test.py", "backups.py", "backups.test.py", "local.py", "local.test.py",
         "codex_rpc.py", "windows_io.py", "discovery.py", "lineage.integration.py"]]

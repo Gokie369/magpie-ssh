@@ -180,6 +180,42 @@ class DaemonTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'repeated a cursor'):
             daemon.model_ids(self.rpc)
 
+    def test_active_threads_identifies_loaded_threads_that_are_in_progress(self):
+        self.rpc.call.reset_mock()
+        self.rpc.call.side_effect = [
+            {'data': ['thread-active', 'thread-idle']},
+            {'data': [
+                {'id': 'thread-active', 'status': {'type': 'active', 'activeFlags': []}},
+                {'id': 'thread-idle', 'status': {'type': 'idle'}},
+            ]},
+        ]
+        with patch.object(daemon, 'CodexRpc', return_value=self.rpc):
+            self.assertEqual(daemon.active_threads(self.home), ['thread-active'])
+        self.assertEqual(self.rpc.call.call_args_list[0][0], ('thread/loaded/list', {'limit': 1000}))
+        self.assertEqual(self.rpc.call.call_args_list[1][0], ('thread/list', {
+            'includedThreadIds': ['thread-active', 'thread-idle'], 'limit': 2,
+        }))
+
+    def test_active_threads_supports_loaded_thread_pagination(self):
+        self.rpc.call.reset_mock()
+        self.rpc.call.side_effect = [
+            {'data': ['thread-active'], 'nextCursor': 'next-page'},
+            {'data': ['thread-idle']},
+            {'data': [
+                {'id': 'thread-active', 'status': {'type': 'active', 'activeFlags': []}},
+                {'id': 'thread-idle', 'status': {'type': 'idle'}},
+            ]},
+        ]
+        with patch.object(daemon, 'CodexRpc', return_value=self.rpc):
+            self.assertEqual(daemon.active_threads(self.home), ['thread-active'])
+        self.assertEqual(self.rpc.call.call_args_list[1][0], ('thread/loaded/list', {
+            'limit': 1000, 'cursor': 'next-page',
+        }))
+
+    def test_active_threads_returns_none_when_the_rpc_is_unavailable(self):
+        with patch.object(daemon, 'CodexRpc', side_effect=OSError('socket unavailable')):
+            self.assertIsNone(daemon.active_threads(self.home))
+
     def test_missing_daemon_command_is_distinguished_from_execution_failure(self):
         self.cli.side_effect = [result(code=2, err="unrecognized subcommand 'daemon'")]
         with self.assertRaises(daemon.Unsupported):
@@ -249,6 +285,28 @@ class DaemonTests(unittest.TestCase):
         stop.assert_not_called()
         self.assertTrue(checked['started'])
         self.assertFalse(checked['forced'])
+
+    def test_force_restart_stops_before_cli_when_running_server_is_not_verifiably_managed(self):
+        self.cli.side_effect = [result('  restart   Restart\n'), result(json.dumps(self.version))]
+        with patch.object(daemon, 'managed_process', return_value=None):
+            with self.assertRaises(daemon.UnmanagedAppServer) as failure:
+                self.restart(ids=(None, None), force=True)
+        self.assertEqual(failure.exception.code, 'daemon-unmanaged')
+        self.assertIn('will not terminate an unmanaged', str(failure.exception))
+        self.assertEqual(self.cli.call_count, 2, 'do not invoke daemon restart against an unidentified server')
+        self.rpc.call.assert_not_called()
+
+    def test_codex_unmanaged_server_error_becomes_actionable_without_signalling(self):
+        message = 'Error: app server is running but is not managed by codex app-server daemon'
+        self.cli.side_effect = [result('  restart   Restart\n'), result(code=1, err=message)]
+        with patch.object(daemon, 'managed_process', return_value=None):
+            with self.assertRaises(daemon.UnmanagedAppServer) as failure:
+                self.restart(ids=(None, None), force=False)
+        self.assertEqual(failure.exception.code, 'daemon-unmanaged')
+        self.assertIn('close the Codex session or editor', str(failure.exception))
+        self.assertIn('fully disconnect that remote Codex session', str(failure.exception))
+        self.assertEqual(self.cli.call_count, 2)
+        self.rpc.call.assert_not_called()
 
 
 class ForceStopTests(unittest.TestCase):

@@ -30,6 +30,25 @@ class DaemonUnavailable(RuntimeError):
     """The selected managed daemon has no reachable control socket yet."""
 
 
+class UnmanagedAppServer(RuntimeError):
+    """Codex sees a server process, but its identity cannot be safely managed."""
+    code = "daemon-unmanaged"
+
+
+UNMANAGED_APP_SERVER = "app server is running but is not managed by codex app-server daemon"
+UNMANAGED_APP_SERVER_HELP = (
+    "An app-server is running, but its managed-daemon identity cannot be verified in the selected CODEX_HOME. "
+    "The panel will not terminate an unmanaged Codex TUI, VS Code, or --no-daemon process. "
+    "If you use Codex Desktop or an IDE over SSH, fully disconnect that remote Codex session first; its SSH bootstrap "
+    "may respawn the app-server while connected. Otherwise close the Codex session or editor that owns it, then retry. "
+    "If no client is open, wait for the process to exit."
+)
+
+
+def unmanaged_app_server_error(text):
+    return UNMANAGED_APP_SERVER in text.lower()
+
+
 def cli(home, *args, timeout=20):
     return subprocess.run(["bash", "-lic", 'export CODEX_HOME="$1"; shift; exec codex "$@"',
                            "--", str(home), *args], capture_output=True, text=True,
@@ -200,6 +219,51 @@ def model_ids(rpc):
     raise RuntimeError("Daemon model pagination exceeded the verification limit")
 
 
+def active_threads(home, timeout=5):
+    """Return loaded Codex threads that are executing a turn.
+
+    The check is advisory. A missing daemon or an older protocol returns None so
+    callers can use the normal daemon command and let Codex handle compatibility.
+    """
+    try:
+        with CodexRpc(home, timeout=timeout) as rpc:
+            ids = []
+            cursor = None
+            for _ in range(100):
+                params = {"limit": 1000}
+                if cursor:
+                    params["cursor"] = cursor
+                loaded = rpc.call("thread/loaded/list", params)
+                page = loaded.get("data") if isinstance(loaded, dict) else None
+                if not isinstance(page, list) or any(not isinstance(value, str) for value in page):
+                    return None
+                ids.extend(page)
+                next_cursor = loaded.get("nextCursor")
+                if not next_cursor:
+                    break
+                if not isinstance(next_cursor, str) or next_cursor == cursor:
+                    return None
+                cursor = next_cursor
+            else:
+                return None
+            active = []
+            for start in range(0, len(ids), 100):
+                chunk = [value for value in ids[start:start + 100] if isinstance(value, str)]
+                if not chunk:
+                    continue
+                result = rpc.call("thread/list", {"includedThreadIds": chunk, "limit": len(chunk)})
+                threads = result.get("data") if isinstance(result, dict) else None
+                if not isinstance(threads, list):
+                    return None
+                for thread in threads:
+                    status = thread.get("status") if isinstance(thread, dict) else None
+                    if isinstance(status, dict) and status.get("type") == "active":
+                        active.append(thread.get("id"))
+            return active
+    except (OSError, ConnectionError, TimeoutError, rpc_module.RpcError, ValueError):
+        return None
+
+
 def catalog_ids(home, parsed):
     expected_path = parsed.get("model_catalog_json")
     if not expected_path:
@@ -248,15 +312,26 @@ def restart(codex_home, parsed, ready_timeout=15, force=False):
         before = version(home, timeout=5 if force else 20)
     except DaemonUnavailable:
         before = {"status": "running" if target else "stopped"}
+    except RuntimeError as error:
+        if unmanaged_app_server_error(str(error)):
+            raise UnmanagedAppServer(UNMANAGED_APP_SERVER_HELP) from None
+        raise
     except subprocess.TimeoutExpired:
         if not target:
             raise
         before = {"status": "running"}
+    if force and target is None and before.get("status") == "running":
+        # A forced restart may signal only the daemon whose identity was
+        # verified above. Do not let the CLI turn an unrelated app-server
+        # process into an opaque "not managed" failure (or kill it ourselves).
+        raise UnmanagedAppServer(UNMANAGED_APP_SERVER_HELP)
     before_id = identity(home)
     kill_used = force_stop(home, target) if target else False
     action = "start" if target or before.get("status") != "running" else "restart"
     result = cli(home, "app-server", "daemon", action, timeout=45)
     if result.returncode:
+        if unmanaged_app_server_error(result.stderr + "\n" + result.stdout):
+            raise UnmanagedAppServer(UNMANAGED_APP_SERVER_HELP)
         raise RuntimeError("Daemon %s failed: " % action + command_error(result))
     deadline = time.monotonic() + ready_timeout
     while True:

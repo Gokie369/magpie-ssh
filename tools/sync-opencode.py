@@ -45,10 +45,12 @@ def sync(file, section, provider, authoritative=True):
     directory = os.path.dirname(file)
     os.makedirs(directory, mode=0o700, exist_ok=True)
     raw = (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    if shutil.disk_usage(directory).free < len(raw) + len(original or b"") + 1024 * 1024:
-        raise RuntimeError("Insufficient free disk space for configuration and backup")
-    if original is not None:
-        atomic_write(file + ".magpie-panel.bak", original)
+    if shutil.disk_usage(directory).free < len(raw) + 1024 * 1024:
+        raise RuntimeError("Insufficient free disk space for configuration")
+    try:
+        os.unlink(file + ".magpie-panel.bak")
+    except FileNotFoundError:
+        pass
     atomic_write(file, raw)
     return dict(result, changed=True)
 

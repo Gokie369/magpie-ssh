@@ -24,6 +24,8 @@ panel-stop.log
 .ssh/
 .codex/
 .claude/
+.gemini/
+.antigravity/
 .env
 .env.*
 *.pem

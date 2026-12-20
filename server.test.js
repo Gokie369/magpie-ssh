@@ -26,7 +26,7 @@ fs.copyFileSync(path.join(__dirname, 'i18n.js'), path.join(dir, 'i18n.js'));
 fs.mkdirSync(path.join(dir, 'tools/codex-history-repair'), { recursive: true });
 for (const file of ['repair.py', 'codex_rpc.py', 'backups.py', 'local.py', 'windows_io.py']) fs.copyFileSync(path.join(__dirname, 'tools/codex-history-repair', file), path.join(dir, 'tools/codex-history-repair', file));
 fs.copyFileSync(path.join(__dirname, 'tools/codex-history-repair/discovery.py'), path.join(dir, 'tools/codex-history-repair/discovery.py'));
-for (const file of ['toml-config.py', 'sync-opencode.py', 'codex-daemon.py']) fs.copyFileSync(path.join(__dirname, 'tools', file), path.join(dir, 'tools', file));
+for (const file of ['toml-config.py', 'sync-opencode.py', 'codex-daemon.py', 'agy-config.py', 'agy-gateway.py', 'sync-t3-antigravity.mjs']) fs.copyFileSync(path.join(__dirname, 'tools', file), path.join(dir, 'tools', file));
 fs.mkdirSync(path.join(dir, 'tools/vendor/tomli'), { recursive: true });
 for (const file of ['__init__.py', '_parser.py', '_re.py', '_types.py', 'LICENSE']) fs.copyFileSync(path.join(__dirname, 'tools/vendor/tomli', file), path.join(dir, 'tools/vendor/tomli', file));
 fs.copyFileSync(path.join(__dirname, 'native-cli.py'), path.join(dir, 'native-cli.py'));
@@ -34,8 +34,30 @@ fs.writeFileSync(path.join(dir, 'hosts.json'), JSON.stringify({ settings: { loca
 const originalSpawn = cp.spawn;
 const children = [];
 let remoteReply = null;
+let t3Reply = null;
 let loginReply = null;
 let localReply = null;
+let nativeBatchCalls = 0;
+async function runNativeScript(script) {
+  const match = script.match(/echo '([A-Za-z0-9+/=]+)' \| base64 -d > "\$d\/request"/);
+  if (!match) return remoteReply(script);
+  const request = JSON.parse(Buffer.from(match[1], 'base64').toString());
+  if (request.action !== 'sync-batch') return remoteReply(script);
+  nativeBatchCalls++;
+  const results = [];
+  for (const item of request.requests) {
+    const encoded = Buffer.from(JSON.stringify(item)).toString('base64');
+    const nestedScript = script.replace(match[1], encoded);
+    const response = await remoteReply(nestedScript);
+    const line = (response.out || '').split(/\r?\n/).find(value => value.startsWith('{'));
+    let parsed;
+    try { parsed = JSON.parse(line || '{}'); } catch { parsed = {}; }
+    results.push(parsed.ok
+      ? { ok: true, action: item.action, data: parsed.data }
+      : { ok: false, action: item.action, error: parsed.error || 'native helper failed', errorCode: parsed.errorCode || null });
+  }
+  return { out: JSON.stringify({ ok: true, data: { results } }) };
+}
 cp.spawn = (cmd, args, options) => {
   assert.ok(['ssh', 'python', path.join(dir, 'synthetic-magpie.exe')].includes(cmd));
   const p = new EventEmitter();
@@ -58,8 +80,14 @@ cp.spawn = (cmd, args, options) => {
     p.stdout.end(result.out || ''); p.stderr.end(result.err || ''); p.emit('close', result.code || 0);
   });
   if (args.at(-1) === 'sh -s') process.nextTick(async () => {
-    const result = remoteReply ? await remoteReply(p.input) : { out: 'MAGPIE_CLEANUP_UNSAFE\n', code: 0 };
-    p.stdout.end(result.out || ''); p.stderr.end(result.err || ''); p.emit('close', result.code || 0);
+    try {
+      const isT3Catalog = p.input.includes('# MAGPIE_T3_CATALOG_SYNC');
+      const result = isT3Catalog ? (t3Reply ? await t3Reply(p.input) : { out: '{"status":"skipped"}\n', code: 0 })
+        : remoteReply ? await runNativeScript(p.input) : { out: 'MAGPIE_CLEANUP_UNSAFE\n', code: 0 };
+      p.stdout.end(result.out || ''); p.stderr.end(result.err || ''); p.emit('close', result.code || 0);
+    } catch (error) {
+      p.stdout.end(''); p.stderr.end(error.stack || error.message); p.emit('close', 1);
+    }
   });
   return p;
 };
@@ -188,6 +216,16 @@ test('model metadata sent to native helpers is reduced to reasoning and context 
   });
 });
 
+test('Magpie fingerprint changes when Antigravity model metadata changes without an ID change', async () => {
+  const firstCatalog = app.normalizedMagpieCatalog([{ id: 'provider/model-a', display_name: 'Model A', reasoning_levels: ['low'], max_output_tokens: 1000 }]);
+  const nextCatalog = app.normalizedMagpieCatalog([{ id: 'provider/model-a', display_name: 'Model A v2', reasoning_levels: ['high'], max_output_tokens: 2000 }]);
+  assert.notDeepEqual(firstCatalog, nextCatalog);
+  const first = await app.magpieFingerprint({ up: true, models: ['provider/model-a'], catalogHash: JSON.stringify(firstCatalog) });
+  const next = await app.magpieFingerprint({ up: true, models: ['provider/model-a'], catalogHash: JSON.stringify(nextCatalog) });
+  assert.notEqual(first.hash, next.hash);
+  assert.notEqual(first.catalogHash, next.catalogHash);
+});
+
 test('provider allowlist drops unknown nested payloads, file expansions and custom runtime paths', () => {
   const provider = app.sanitizeOpencodeProvider({
     name: 'magpie', package: 'file:///private/runtime.js', customCredential: 'PRIVATE',
@@ -237,13 +275,13 @@ test('remote native staging carries the complete parser and works without site p
       const files = new Set();
       for (const match of script.matchAll(/(?:echo|printf '%s') '([A-Za-z0-9+/=]+)' \| base64 -d > "\$d\/([^"\n]+)"/g)) {
         const name = match[2];
-        assert.ok(['native.py', 'tools/toml-config.py', 'request', ...['__init__.py', '_parser.py', '_re.py', '_types.py', 'LICENSE'].map(file => 'tools/vendor/tomli/' + file)].includes(name));
+        assert.ok(['native.py', 'tools/toml-config.py', 'tools/agy-config.py', 'tools/agy-gateway.py', 'tools/sync-opencode.py', 'request', ...['__init__.py', '_parser.py', '_re.py', '_types.py', 'LICENSE'].map(file => 'tools/vendor/tomli/' + file)].includes(name));
         const target = path.join(stage, name);
         fs.mkdirSync(path.dirname(target), { recursive: true });
         fs.writeFileSync(target, Buffer.from(match[1], 'base64'));
         files.add(name);
       }
-      assert.equal(files.size, 8);
+      assert.equal(files.size, 11);
       const code = String.raw`import builtins, importlib.util, json, os, pathlib, sys
 original_import = builtins.__import__
 def isolated_import(name, *args, **kwargs):
@@ -280,7 +318,7 @@ test('turning off automatic sync cancels a queued configuration write', async ()
   let queued, cancelled = false;
   const timer = {};
   global.fetch = async () => ({ ok: true, json: async () => ({ data: [{ id: 'synthetic-new-model' }] }) });
-  global.setTimeout = (callback, delay, ...args) => delay === 3000 ? (queued = callback, timer) : previousSetTimeout(callback, delay, ...args);
+  global.setTimeout = (callback, delay, ...args) => delay === 1000 ? (queued = callback, timer) : previousSetTimeout(callback, delay, ...args);
   global.clearTimeout = value => { if (value === timer) cancelled = true; else previousClearTimeout(value); };
   try {
     app.data().settings.autoSyncMagpie = true;
@@ -297,6 +335,33 @@ test('turning off automatic sync cancels a queued configuration write', async ()
     global.fetch = previousFetch; global.setTimeout = previousSetTimeout; global.clearTimeout = previousClearTimeout;
     app.data().settings = settings;
     app.updateSettings({});
+  }
+});
+
+test('initial automatic sync is scheduled once while overlapping model polls are ignored', async () => {
+  const previousFetch = global.fetch, previousSetTimeout = global.setTimeout, previousClearTimeout = global.clearTimeout;
+  const settings = { ...app.data().settings };
+  let release, queued, fetches = 0;
+  global.fetch = () => {
+    fetches++;
+    return new Promise(resolve => { release = () => resolve({ ok: true, json: async () => ({ data: [{ id: 'initial-live-model' }] }) }); });
+  };
+  global.setTimeout = (callback, delay, ...args) => delay === 1000 ? (queued = callback, {}) : previousSetTimeout(callback, delay, ...args);
+  global.clearTimeout = value => { if (typeof value !== 'object') previousClearTimeout(value); };
+  try {
+    app.data().settings.autoSyncMagpie = true;
+    app.data().settings.lastMagpieHash = '';
+    const first = app.pollMagpieConfig();
+    await tick();
+    await app.pollMagpieConfig();
+    assert.equal(fetches, 1);
+    release();
+    await first;
+    assert.equal(typeof queued, 'function');
+  } finally {
+    app.updateSettings({ autoSyncMagpie: false });
+    global.fetch = previousFetch; global.setTimeout = previousSetTimeout; global.clearTimeout = previousClearTimeout;
+    app.data().settings = settings;
   }
 });
 
@@ -346,22 +411,20 @@ test('OpenCode sync uses the successful live inventory even when it is empty', a
   try {
     global.fetch = async () => ({ ok: true, json: async () => ({ data: [] }) });
     remoteReply = script => {
-      const encoded = script.match(/printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d > "\$d\/request"/)[1];
-      const request = JSON.parse(Buffer.from(encoded, 'base64').toString());
+      const request = nativeRequest(script);
       assert.deepEqual(request.provider.models, {});
       assert.equal(request.authoritative, true);
       assert.equal(request.provider.settings.apiKey, 'magpie');
       assert.equal(request.provider.settings.baseURL, 'http://127.0.0.1:3425/v1');
-      return { out: JSON.stringify({ changed: false, count: 0, added: 0, removed: 0 }) };
+      return { out: JSON.stringify({ ok: true, data: { changed: false, count: 0, added: 0, removed: 0 } }) };
     };
     assert.equal((await app.syncOpencode('test-host')).changed, false);
     for (const reply of [{ ok: false, status: 503 }, { ok: true, json: async () => ({ error: 'invalid inventory' }) }]) {
       global.fetch = async () => reply;
       remoteReply = script => {
-        const encoded = script.match(/printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d > "\$d\/request"/)[1];
-        const request = JSON.parse(Buffer.from(encoded, 'base64').toString());
+        const request = nativeRequest(script);
         assert.equal(request.authoritative, false);
-        return { out: JSON.stringify({ changed: false, count: 1, added: 0, removed: 0 }) };
+        return { out: JSON.stringify({ ok: true, data: { changed: false, count: 1, added: 0, removed: 0 } }) };
       };
       assert.equal((await app.syncOpencode('test-host')).changed, false);
     }
@@ -374,11 +437,13 @@ function nativeRequest(script) {
 
 test('catalog sync trusts remote activation, refreshes selected models and exposes its operation lock', async () => {
   const host = app.getHost('test-host'), original = { ...host }, settings = { ...app.data().settings }, previousFetch = global.fetch;
+  const batchBefore = nativeBatchCalls;
   global.fetch = async () => ({ ok: true, json: async () => ({ data: [{ id: 'live-model' }] }) });
   try {
     host.native = { codex: { active: false, model: 'stale' } };
     remoteReply = script => {
       const request = nativeRequest(script);
+      if (['agy-catalog', 'agy-gateway-catalog', 'claude-catalog'].includes(request.action)) return { out: JSON.stringify({ ok: true, data: { skipped: true, native: { active: false } } }) };
       assert.equal(request.action, 'catalog');
       assert.equal(request.activeOnly, true);
       assert.equal(request.authoritative, true);
@@ -388,16 +453,88 @@ test('catalog sync trusts remote activation, refreshes selected models and expos
         native: { active: true, model: 'user-choice', changed: true, canRestore: false } } }) };
     };
     let result = await app.syncAllMagpie();
+    assert.equal(nativeBatchCalls, batchBefore + 1, 'all native agents share one remote helper call');
     assert.equal(result.results[0].ok, true);
     assert.equal(host.native.codex.model, 'user-choice');
     assert.equal(host.native.codex.canRestore, false);
     assert.equal(host.codexCatalogPending, true);
     assert.equal(app.hostView(host).busy, false);
+    result = await app.syncAllMagpie('auto');
+    assert.equal(result.results[0].ok, true);
+    assert.equal(nativeBatchCalls, batchBefore + 1, 'successful targets are skipped for the same fingerprint');
     remoteReply = () => ({ out: JSON.stringify({ ok: true, data: { skipped: true, native: { active: false } } }) });
     result = await app.syncAllMagpie();
+    assert.equal(nativeBatchCalls, batchBefore + 2, 'a manual sync checks every native agent again');
     assert.equal(result.results[0].ok, true);
     assert.equal(result.results[0].codexCatalog, false);
     assert.equal(host.native.codex.active, false);
+  } finally {
+    for (const key of Object.keys(host)) delete host[key]; Object.assign(host, original);
+    app.data().settings = settings; global.fetch = previousFetch; remoteReply = null;
+  }
+});
+
+test('Magpie sync refreshes the managed T3 Antigravity catalog with the full local ID list', async () => {
+  const host = app.getHost('test-host'), original = { ...host }, settings = { ...app.data().settings }, previousFetch = global.fetch;
+  const models = [{ id: 'auto/deepseek-v4.1-flash', reasoning_levels: ['low', 'high'] }, { id: 'agr-gemini/gemini-4-neon' }];
+  global.fetch = async () => ({ ok: true, json: async () => ({ data: models }) });
+  try {
+    remoteReply = () => ({ out: JSON.stringify({ ok: true, data: { skipped: true, native: { active: false } } }) });
+    t3Reply = script => {
+      const encoded = script.match(/printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d > "\$d\/request\.json"/)[1];
+      const request = JSON.parse(Buffer.from(encoded, 'base64').toString());
+      assert.deepEqual(request.modelIds, models.map(model => model.id).sort());
+      assert.match(request.catalogHash, /^[a-f0-9]{64}$/);
+      assert.equal(app.hostView(host).busy, true);
+      return { out: JSON.stringify({ status: 'refreshed', modelCount: request.modelIds.length }) + '\n' };
+    };
+    const result = await app.syncAllMagpie();
+    assert.equal(result.results[0].ok, true);
+    assert.equal(result.results[0].t3AntigravityCatalog, true);
+    assert.equal(result.results[0].t3AntigravityCatalogChanged, true);
+  } finally {
+    for (const key of Object.keys(host)) delete host[key]; Object.assign(host, original);
+    app.data().settings = settings; global.fetch = previousFetch; remoteReply = null; t3Reply = null;
+  }
+});
+
+test('empty catalogs skip unmanaged T3 hosts and report an error for a managed bridge', async () => {
+  const fingerprint = { models: [], catalogHash: 'a'.repeat(64) };
+  try {
+    t3Reply = () => ({ out: JSON.stringify({ status: 'skipped' }) + '\n' });
+    assert.equal((await app.syncT3AntigravityCatalog('test-host', fingerprint)).skipped, true);
+    t3Reply = () => ({ out: JSON.stringify({ status: 'failed', error: 'Magpie returned no models.' }) + '\n', code: 1 });
+    await assert.rejects(app.syncT3AntigravityCatalog('test-host', fingerprint), error => error.msg?.key === 't3CatalogEmpty');
+  } finally { t3Reply = null; }
+});
+
+test('Antigravity CLI apply, restore and catalog sync use the same isolated native helper', async () => {
+  const host = app.getHost('test-host'), original = { ...host }, settings = { ...app.data().settings }, previousFetch = global.fetch;
+  const requests = [];
+  global.fetch = async () => ({ ok: true, json: async () => ({ data: [{ id: 'gateway/gemini' }, { id: 'gateway/other' }] }) });
+  try {
+    remoteReply = script => {
+      assert.match(script, / > "\$d\/tools\/agy-config\.py"/);
+      const request = nativeRequest(script); requests.push(request);
+      const data = request.action === 'apply' ? { applied: true, model: request.model, port: request.port,
+        native: { active: true, changed: false, model: request.model, port: request.port, profiles: ['.bashrc'] } }
+        : request.action === 'agy-catalog' ? { changed: true, count: 2, native: { active: true, model: 'gateway/other', port: 3425 } }
+        : ['catalog', 'claude-catalog', 'agy-gateway-catalog'].includes(request.action) ? { skipped: true, native: { active: false } }
+        : { restored: true };
+      return { out: JSON.stringify({ ok: true, data }) };
+    };
+    await app.nativeApply(host.alias, 'agy', true);
+    assert.equal(requests[0].model, 'gateway/gemini');
+    assert.deepEqual(requests[0].extra, ['gateway/gemini', 'gateway/other']);
+    assert.equal(host.native.agy.active, true);
+    assert.deepEqual(host.native.agy.profiles, ['.bashrc']);
+    const sync = await app.syncAllMagpie();
+    assert.equal(sync.results[0].agyCatalog, true);
+    assert.equal(host.native.agy.model, 'gateway/other');
+    await app.nativeRestore(host.alias, 'agy', true);
+    assert.equal(host.native.agy.active, false);
+    assert.equal(requests.at(-1).tool, 'agy');
+    assert.ok(!requests.some(r => r.action === 'daemon-restart'));
   } finally {
     for (const key of Object.keys(host)) delete host[key]; Object.assign(host, original);
     app.data().settings = settings; global.fetch = previousFetch; remoteReply = null;
@@ -408,24 +545,70 @@ test('managed-field sync conflicts refresh stale status without force or a succe
   const host = app.getHost('test-host'), original = { ...host }, settings = { ...app.data().settings }, previousFetch = global.fetch;
   global.fetch = async () => ({ ok: true, json: async () => ({ data: [{ id: 'live-model' }] }) });
   const actions = [];
+  let failCodex = true;
   try {
     app.data().settings.lastMagpieHash = 'unchanged-on-failure';
     remoteReply = script => {
       const request = nativeRequest(script);
       actions.push(request.action);
       assert.equal(request.force, undefined);
-      return { out: JSON.stringify(request.action === 'catalog'
+      return { out: JSON.stringify(request.action === 'catalog' && failCodex
         ? { ok: false, error: 'Configuration changed after activation; refusing catalog update' }
-        : { ok: true, data: { codex: { active: true, changed: true, canRestore: false } } }) };
+        : request.action === 'status'
+          ? { ok: true, data: { codex: { active: true, changed: true, canRestore: false } } }
+          : { ok: true, data: { skipped: true, native: { active: false } } }) };
     };
     const result = await app.syncAllMagpie();
     assert.equal(result.results[0].ok, undefined);
-    assert.deepEqual(actions, ['catalog', 'status']);
+    assert.deepEqual(actions, ['catalog', 'claude-catalog', 'agy-catalog', 'agy-gateway-catalog', 'status']);
     assert.equal(host.native.codex.changed, true);
     assert.equal(app.data().settings.lastMagpieHash, 'unchanged-on-failure');
     assert.equal(app.hostView(host).busy, false);
+    assert.equal(host.magpieSync.targets.codex.status, 'failed');
+    assert.equal(host.magpieSync.targets.claude.status, 'skipped');
+    actions.length = 0;
+    failCodex = false;
+    const retry = await app.syncAllMagpie('auto');
+    assert.equal(retry.results[0].ok, true);
+    assert.deepEqual(actions, ['catalog'], 'automatic retry runs only the failed target');
   } finally {
     for (const key of Object.keys(host)) delete host[key]; Object.assign(host, original);
+    app.data().settings = settings; global.fetch = previousFetch; remoteReply = null;
+  }
+});
+
+test('manual retry refreshes only the chosen Agent and preserves full-sync status', async () => {
+  const host = app.getHost('test-host'), original = { ...host }, previousFetch = global.fetch;
+  const settings = { ...app.data().settings };
+  const previousSync = host.magpieSync;
+  const previousRecords = {
+    codex: { fingerprint: 'old', status: 'failed', ok: false, at: 1, code: 'syncTargetFailed' },
+    claude: { fingerprint: 'old', status: 'done', ok: true, at: 2 },
+  };
+  const lastHash = 'keep-full-sync-hash', lastAt = 123456;
+  app.data().settings.lastMagpieHash = lastHash;
+  app.data().settings.lastMagpieSyncAt = lastAt;
+  host.magpieSync = { fingerprint: 'old', syncing: false, completedAt: 2, targets: structuredClone(previousRecords) };
+  const actions = [];
+  global.fetch = async () => ({ ok: true, json: async () => ({ data: [{ id: 'live-model' }] }) });
+  try {
+    remoteReply = script => {
+      const request = nativeRequest(script);
+      actions.push(request.action);
+      assert.equal(request.action, 'catalog');
+      return { out: JSON.stringify({ ok: true, data: { changed: true, count: 1, native: { active: true } } }) };
+    };
+    const result = await app.syncAllMagpie('manual', { alias: host.alias, target: 'codex' });
+    assert.equal(result.results.length, 1);
+    assert.equal(result.results[0].ok, true, JSON.stringify(result));
+    assert.deepEqual(actions, ['catalog']);
+    assert.equal(host.magpieSync.targets.codex.status, 'done');
+    assert.deepEqual(host.magpieSync.targets.claude, previousRecords.claude);
+    assert.equal(app.data().settings.lastMagpieHash, lastHash);
+    assert.equal(app.data().settings.lastMagpieSyncAt, lastAt);
+  } finally {
+    for (const key of Object.keys(host)) delete host[key]; Object.assign(host, original);
+    host.magpieSync = previousSync;
     app.data().settings = settings; global.fetch = previousFetch; remoteReply = null;
   }
 });
@@ -458,6 +641,29 @@ test('restart syncs first and returns verified daemon metadata instead of accept
   } finally {
     for (const key of Object.keys(host)) delete host[key]; Object.assign(host, original);
     global.fetch = previousFetch; remoteReply = null;
+  }
+});
+
+test('automatic Codex refresh passes the non-forced flag and preserves pending state when a turn is active', async () => {
+  const host = app.getHost('test-host'), original = { ...host };
+  host.native = { codex: { active: true } };
+  host.codexCatalogPending = true;
+  host.codexCatalogRefreshDeferred = false;
+  try {
+    remoteReply = script => {
+      const request = nativeRequest(script);
+      assert.equal(request.action, 'daemon-restart');
+      assert.equal(request.automatic, true);
+      assert.equal(request.force, false);
+      return { out: JSON.stringify({ ok: true, data: { deferred: true, activeThreads: 1 } }) };
+    };
+    const result = await app.restartCodexDaemon(host.alias, false, false, true);
+    assert.deepEqual(result, { deferred: true, activeThreads: 1 });
+    assert.equal(host.codexCatalogPending, true);
+    assert.equal(host.codexCatalogRefreshDeferred, false);
+  } finally {
+    for (const key of Object.keys(host)) delete host[key]; Object.assign(host, original);
+    remoteReply = null;
   }
 });
 
@@ -1150,7 +1356,7 @@ test('authentication UI clears password fields, sends one local request and neve
   assert.equal(context.authPending, false);
   assert.doesNotMatch(source, /localStorage|sessionStorage/);
   const storage = [...html.matchAll(/(?:localStorage|sessionStorage)\.setItem\([^\n]+/g)].map(match => match[0]);
-  assert.ok(storage.every(statement => statement.includes('LANG_KEY')));
+  assert.ok(storage.every(statement => statement.includes('LANG_KEY') || statement.includes('THEME_KEY')));
 });
 
 test('settings validation is atomic and leaves file unchanged on failure', () => {
@@ -1161,6 +1367,31 @@ test('settings validation is atomic and leaves file unchanged on failure', () =>
   assert.throws(() => app.updateSettings({ localPort: app.PANEL_PORT }), e => e.status === 400);
   assert.equal(app.data().settings.localPort, 3425);
   assert.equal(fs.readFileSync(dataFile, 'utf8'), before);
+});
+
+test('sync modes validate their interval and quiet hours pause the automatic schedule', () => {
+  const original = { ...app.data().settings };
+  try {
+    const daytime = new Date(2026, 0, 1, 12, 0, 0);
+    const morning = new Date(2026, 0, 1, 8, 30, 0);
+    const late = new Date(2026, 0, 1, 23, 30, 0);
+    assert.equal(app.isMagpieQuietHours(daytime), false);
+    assert.equal(app.isMagpieQuietHours(morning), true);
+    assert.equal(app.isMagpieQuietHours(late), true);
+    assert.equal(app.magpiePollDelay(daytime), 60000);
+    assert.equal(app.magpiePollDelay(morning), 30 * 60000);
+    assert.equal(app.magpiePollDelay(late), 9.5 * 60 * 60000);
+
+    app.updateSettings({ magpieSyncMode: 'interval', magpiePollIntervalSeconds: 90 });
+    assert.equal(app.data().settings.magpieSyncMode, 'interval');
+    assert.equal(app.data().settings.magpiePollIntervalSeconds, 90);
+    assert.equal(app.magpiePollDelay(daytime), 90000);
+    assert.throws(() => app.updateSettings({ magpieSyncMode: 'unknown' }), e => e.status === 400);
+    assert.throws(() => app.updateSettings({ magpiePollIntervalSeconds: 14 }), e => e.status === 400);
+    assert.equal(app.data().settings.magpiePollIntervalSeconds, 90);
+  } finally {
+    app.updateSettings({ magpieSyncMode: original.magpieSyncMode, magpiePollIntervalSeconds: original.magpiePollIntervalSeconds });
+  }
 });
 
 test('host validation is atomic and does not partially change autoStart', () => {
@@ -1356,6 +1587,9 @@ test('HTTP daemon restart locks sync, restore and host edits until verified comp
     for (const route of ['codex-daemon', 'sync', 'native/restore', 'update', 'test', 'codex-repair']) {
       assert.equal((await request('/api/hosts/test-host/' + route)).status, 409, route);
     }
+    const targetRetry = await fetch(base + '/api/hosts/test-host/sync-target', { method: 'POST', headers, body: JSON.stringify({ target: 'codex' }) });
+    assert.equal(targetRetry.status, 200);
+    assert.ok((await targetRetry.json()).results[0].error, 'a target retry reports the host lock without starting a second SSH operation');
     const all = await (await request('/api/sync/all')).json();
     assert.ok(all.results[0].error);
     assert.equal(children.length, before);

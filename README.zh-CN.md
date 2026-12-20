@@ -69,13 +69,14 @@ wscript start-hidden.vbs
 
 本地 SSH 文件、私钥和密码不会作为配置同步内容发送到远程或仓库。扫描结果仅供本机回环面板使用。运行配置、密码助手和新日志写入仓库外的用户数据目录；仓库还忽略 `hosts*.json`、`.ssh/`、环境变量文件、私钥文件、日志、数据库备份和本地导出。代码和测试使用虚构服务器与会话示例。
 
-## 原生接入 Codex 和 Claude Code
+## 原生接入 Codex、Claude Code 和 Antigravity CLI
 
-每张服务器卡片都有“原生接入 Codex”和“原生接入 Claude”按钮。它们修改服务器上当前用户的正常 CLI 配置，之后仍然直接运行原命令：
+服务器卡片提供 Codex、Claude Code 和 Antigravity CLI 的接入/恢复按钮。Antigravity CLI 需先在服务器安装 `agy`（支持 `--settings`）；点击“检查”会检测安装情况，未安装时不会自动下载。接入后仍然使用原生命令：
 
 ```bash
 codex
 claude
+agy   # agy 接入后新开终端，或先执行 source ~/.bashrc
 codex -m <magpie-model-id>
 claude --model <magpie-model-id>
 ```
@@ -88,7 +89,7 @@ claude --model <magpie-model-id>
 - 把该 provider 指向 `http://127.0.0.1:<远程端口>/v1`，使用 Responses API 和本地占位 bearer token。真实上游凭据仍保留在 Windows 本机的 magpie 中。
 - 写入 `~/.codex/magpie-models.json`，通过 `model_catalog_json` 注册实时 magpie 模型和可用的思考程度，之后可以在 `/model` 中选择。
 - 目录同步允许正常切换模型、思考程度及其他无关设置，保留当前 `config.toml` 字节、原始备份和恢复冲突基准；provider、端点、认证或目录路径被修改时仍拒绝同步。面板会刷新真实的当前模型和配置变更状态。
-- 手动点击“重启 Codex 后台”会强制重启，不等待正在进行的对话结束。网关可用时先同步最新目录；在 Linux 上核对选定 `CODEX_HOME`、用户、启动标识、进程启动时刻及托管可执行文件后，向该后台发送 TERM，3 秒仍未退出则只向同一进程发送 KILL，再执行 `codex app-server daemon start`。后台未运行时直接启动，不按进程名称批量结束，也不删除历史记录。恢复配置后的自动重启仍使用普通 CLI 重启，不自动强杀。
+- 自动同步或面板中的同步操作发现 Codex 目录变化后，会自动刷新远端托管后台并验证实际模型目录，不需要再手动点击重启。检测到 Codex 正在执行任务时会等待任务结束，之后自动重试。刷新失败也会按退避间隔重试。手动重启按钮仍保留，适合需要立即强制刷新的场景。
 - 启动后通过 `daemon version`、进程身份及只读 `config/read`、分页 `model/list` 检查实际加载结果，显示后台版本和模型数。失败会显示诊断，不再仅凭命令退出成功判定完成。整个检查不调用模型。
 - 重启可能中断使用该托管后台的任务。VS Code 扩展及 `codex --no-daemon` 运行的是独立进程，需要重新加载 VS Code 窗口或重开 CLI；后台重启也不会自动升级独立安装的后台包。已有 CLI 界面仍缓存旧列表时，可重开后检查 `/model`。
 
@@ -102,7 +103,18 @@ Codex 配置通过完整 TOML 解析器读取，写入前校验编辑后的语�
 - 新安装默认关闭 `bypassPermissions`。只有在确认服务器和项目可信时，才在“设置”里开启；它会跳过 Claude Code 的权限确认，安全风险较高。
 - 如果本机 OpenCode 元数据提供了模型窗口，面板会写入每个模型对应的压缩窗口设置。
 
-两种接入都会先按字节保存原始文件。点击“恢复 Codex”或“恢复 Claude”即可还原接入前的配置。恢复 Codex 时，面板还会重启它的后台 app-server，因为即使配置已不再引用 magpie，这个常驻进程仍会继续提供缓存的模型目录。重启会中断正在运行的 Codex 任务；之后请退出并重新打开 Codex TUI，VS Code 里的 Codex 窗口也要重新加载，列表才会更新。面板只保留当前文件的一份滚动 `*.magpie-panel.bak`，不会不断生成带时间戳的备份。如果文件在接入后被手动修改，重新接入或恢复前会显示警告。
+### Antigravity CLI（agy）
+
+- 使用 Gemini 协议：`GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:<远程端口>`（不加 `/v1`），以及本地占位 `GEMINI_API_KEY=magpie`，真实上游凭据仍在 Windows 的 magpie。magpie 必须支持 Gemini `/v1beta` 接口。
+- 写入独立的 `~/.gemini/antigravity-cli/magpie-ssh-settings.json`，包含 `modelProvider=gemini`、默认模型和 `customModelsConfig.customModels`。不把 API-key 模式永久写进用户的 `settings.json`，不修改 Google 登录、会话历史或 Antigravity 桌面版共享网关。
+- 在 `.bashrc`、当前 Bash 登录启动文件（`.bash_profile` / `.bash_login` / `.profile` 中实际生效的一份）以及已有 `.zshrc` 中加入 `magpie-ssh agy` 标记块。该函数只给原始 `agy` 进程传递会话配置和环境，不安装另一套 CLI，不污染父 shell 的环境变量。新终端直接输入 `agy` 即可；旧 Bash 执行 `source ~/.bashrc`，旧 Zsh 执行 `source ~/.zshrc`。
+- `/model` 中选择 `magpie/<供应商>/<模型>`；可用的 `low/medium/high/xhigh/max` 思考程度按元数据加入独立模型项。也可用 `agy --model magpie/<模型 ID>`，命令行选择优先于默认值。模型目录随“同步 magpie 配置”更新；已有 ACP 会话会收到目录变更通知。当前选择的模型若被移除，该会话会明确拒绝后续请求并要求重新选择。
+- `agy remote-control`、`--remote-control`、`usage`、安装更新、帮助以及显式 `--settings` 命令绕过面板函数的网关参数，保留原始账号行为。若原本已启用其他 `AGY_LLM_GATEWAY_URL`、桌面共享 gateway 或第三方 agy 函数，面板会拒绝覆盖；请先解除冲突。
+- 点击“恢复 Antigravity CLI”移除面板函数并恢复独立配置。已有 shell 的函数在重开终端后移除；如果启动文件有其他修改，只删除面板标记块，保留其他修改。面板保留本次接入前的固定原始备份，不创建滚动备份。agy 自己通过 `/model` 写入用户配置的面板模型项会恢复到原选择，其他用户设置保留。
+
+此接入是让 **agy 使用 magpie**，不是把 Google 账号登录令牌同步到服务器，也不是安装 magpie 的 `agy-cli` 上游 provider 插件。
+
+Codex/Claude 接入都会先按字节保存一份固定原始快照，不会反复追加备份。点击“恢复 Codex”或“恢复 Claude”即可恢复接入前由面板管理的配置。若配置已被修改，恢复前会要求确认，并只还原面板管理的字段，保留其他当前设置；被修改过的管理字段会被覆盖，不会另建当前文件备份。配置未发生冲突时，恢复会写回原始快照。恢复 Codex 时，面板还会重启它的后台 app-server，以清除缓存的模型目录。重启会中断正在运行的 Codex 任务；之后请退出并重新打开 Codex TUI，VS Code 里的 Codex 窗口也要重新加载，列表才会更新。
 
 ## OpenCode 和自动同步
 
@@ -115,7 +127,13 @@ Codex 配置通过完整 TOML 解析器读取，写入前校验编辑后的语�
 - `~/.config/opencode/opencode.json`
 - magpie 实际返回的 `/v1/models` 列表
 
-开启自动同步后，检测到变化会等待片刻，再同步到所有已配置服务器。成功取得的实时列表具有最终效力，空列表也会清除面板所管理 provider 和已接入 Codex 目录中的旧模型。网关不可用或返回无效列表时，OpenCode 同步保留服务器原有模型列表，自动目录同步等待恢复。内容相同时不重写配置、模型目录或备份；有变化时保留一份滚动 `*.magpie-panel.bak`，其他 provider 和设置不受影响。已有 `opencode.jsonc` 时，不会静默创建 `opencode.json` 将其遮蔽。
+开启自动同步后，检测到变化会等待片刻，再同步到所有已配置服务器。成功取得的实时列表具有最终效力，空列表也会清除面板所管理 provider 和已接入 Codex 目录中的旧模型。网关不可用或返回无效列表时，OpenCode 同步保留服务器原有模型列表，自动目录同步等待恢复。OpenCode 配置和 Codex 目录内容相同时跳过写入；同步保留其他 provider 和设置，不创建滚动备份。已有 `opencode.jsonc` 时，不会静默创建 `opencode.json` 将其遮蔽。
+
+如果服务器的 T3 Antigravity provider 已配置本项目的 `antigravity-magpie` ACP 启动器，同一轮自动同步也会刷新 T3 的 Antigravity 模型缓存。面板经 SSH 发送模型 ID 和目录指纹，在远端触发 provider 目录更新，并核对 T3 缓存中的 `magpie/` 模型 ID 与本机列表完全相同。目录或思考等级、输出上限等元数据变化时会重新刷新；目录未变且缓存一致时跳过探测。没有配置该启动器的服务器会跳过。
+
+保持本机面板和 Magpie 运行，并开启“自动同步”。设置中的“触发机制”是默认模式，面板监听 `~/.config/magpie/providers.json`、`settings.json` 和 OpenCode 配置文件，文件发生变化后等待 1 秒再开始同步。设置中的“检查模式”按自定义间隔检查，默认 60 秒，允许填写 15 到 86400 秒。23:00 到次日 09:00 两种自动模式都会暂停，早上 09:00 自动恢复；失败后最早间隔 30 秒重试，Codex 后台刷新也会单独重试。直接由运行中的网关返回变化、但没有更新本地配置文件时，请点击“同步 magpie 配置”手动触发，或使用检查模式。实际完成时间取决于各服务器的 SSH 和同步耗时。远端需要 Node.js 22（内置 WebSocket）和正在运行的 T3 服务。同步助手创建有效期 5 分钟的临时 T3 会话，刷新完成后立即撤销。手动同步同样会自动刷新 Codex 后台。
+
+刷新后，新建和恢复的 ACP 会话使用新目录，已有会话也会收到模型选项更新通知。已开始的一轮继续使用开始时的目录快照；当前模型被删除后，后续新一轮请求会被阻止，直到用户重新选择模型。运行中的 Bridge 遇到空目录会清除 Magpie 模型选项，不会遗留看似可用的旧模型；恢复模型后会自动重新同步。Bridge 初次启动仍要求至少有一个模型。
 
 当前 Codex 不接受空的自定义模型目录。网关返回空列表时，面板如实清空磁盘目录并提示先恢复模型；重启前会检查并停止操作，避免把仍正常运行的后台停掉。恢复网关模型后重新同步，再执行重启。
 
@@ -217,7 +235,7 @@ codex app-server daemon restart
 
 ### CLI 配置在接入后被修改
 
-面板会标记配置已变化。“重新接入”会先备份当前文件，再保留其他设置并重新写入 magpie 配置；“恢复”会先备份当前文件，再写回接入前的原始字节。
+面板会标记配置已变化。重新接入或恢复时会先要求确认。Codex 和 Claude 恢复只还原面板管理的字段，保留其他现有设置；这些管理字段若有手动修改会被覆盖。冲突恢复不会另建滚动备份，接入前固定原始快照仍保留。
 
 ### 面板无法启动
 
@@ -229,8 +247,11 @@ codex app-server daemon restart
 - `index.html`：网页界面。
 - `i18n.js`：中英文消息表。
 - `native-cli.py`：远程原生 CLI 配置及按字节备份/恢复助手。
+- `tools/agy-config.py`、`tools/agy-gateway.py`：Antigravity CLI 与共享网关的配置助手。
+- `tools/agy-magpie-acp.mjs`：在原生 Antigravity ACP 会话中提供 Magpie 模型和路由；使用说明见 `tools/agy-magpie-acp.md`。
+- `tools/sync-t3-antigravity.mjs`：刷新远端 T3 Antigravity 目录并验证模型 ID。
 - `tools/toml-config.py`、`tools/vendor/tomli/`：校验后的 TOML 编辑、旧 Python 使用的解析器及许可证。
-- `tools/sync-opencode.py`：provider 目录同步、相同内容跳过写入及滚动备份。
+- `tools/sync-opencode.py`：provider 目录同步、相同内容跳过写入及原子替换。
 - `tools/codex-history-repair/`：Codex 三类历史兼容问题合并修复、单份备份替换及隔离回放测试；CLI 默认只检查。
 - `start.bat` / `stop.bat`：带控制台的 Windows 启动和关闭脚本。
 - `start-hidden.vbs` / `stop-hidden.vbs`：无窗口启动和关闭；输出写入 `panel.log`。

@@ -69,13 +69,14 @@ The first SSH connection uses OpenSSH `StrictHostKeyChecking=accept-new`: a new 
 
 Local SSH files, private keys and passwords are never included in configuration sync to servers or in repository content. Discovery results are served only by the loopback panel. Runtime configuration, the password helper and new logs live in the user data directory outside the checkout. Git also ignores `hosts*.json`, `.ssh/`, environment files, private key files, logs, database snapshots and local exports. Source and tests use fictional server and conversation examples.
 
-## Native Codex and Claude Code
+## Native Codex, Claude Code and Antigravity CLI
 
-Each server card has **Connect Codex** and **Connect Claude** buttons. They edit the normal per-user CLI configuration on the server, so you keep running the original commands:
+Server cards provide connect/restore buttons for Codex, Claude Code and Antigravity CLI. Install `agy` with `--settings` support on the server first; **Check** detects it and the panel never downloads a CLI automatically. After connecting, use the original commands:
 
 ```bash
 codex
 claude
+agy   # open a new terminal after connecting, or source ~/.bashrc first
 codex -m <magpie-model-id>
 claude --model <magpie-model-id>
 ```
@@ -88,7 +89,7 @@ No `codex-magpie` or `claude-magpie` wrapper is installed.
 - It redirects that provider to `http://127.0.0.1:<remote-port>/v1`, uses the Responses API, and uses a local placeholder bearer token. Real upstream credentials stay on the Windows magpie instance.
 - It writes `~/.codex/magpie-models.json` and registers it through `model_catalog_json`, allowing `/model` to list the live magpie models and their available reasoning levels.
 - Catalog sync allows normal model, reasoning-effort and unrelated settings changes while preserving the current config bytes, original backup and restore-conflict baseline. Changes to the provider, endpoint, authentication or catalog path still block sync. The panel refreshes the actual selected model and configuration-change status.
-- **Restart Codex server** is an explicit forced restart and does not wait for active conversations to finish. It first syncs the latest catalog when the gateway is available. On Linux, a running managed daemon is matched to the selected `CODEX_HOME`, user, boot ID, process start ticks and packaged executable before sending TERM; if it has not exited after 3 seconds, KILL is sent to that same process. It then runs `codex app-server daemon start`. A daemon that is not running is started directly; no broad process-name kill or history deletion is used. Automatic restart after configuration restore retains the ordinary CLI restart path rather than force-killing a daemon.
+- When automatic sync or a panel sync finds a changed Codex catalog, the panel refreshes and verifies the managed remote daemon automatically. No manual restart is needed. If Codex has an active turn, the refresh waits and retries after the turn finishes. Failed refreshes retry with backoff. The manual restart button remains available when an immediate forced refresh is needed.
 - After startup it checks `daemon version`, process identity and read-only `config/read` and paginated `model/list` RPCs, reporting the running version and model count. Diagnostics are returned on failure instead of trusting only the command exit code. Verification makes no model calls.
 - Restarting may interrupt tasks using that managed daemon. VS Code extensions and `codex --no-daemon` use independent processes: reload the VS Code window or reopen the CLI to refresh those. Restart does not upgrade the separately installed daemon package. Reopen an existing CLI if its picker still caches the old list.
 
@@ -102,7 +103,18 @@ Codex configuration uses a complete TOML parser and validates the edited documen
 - The **bypassPermissions** option is off by default in a fresh installation. Enable it in Settings only for servers and projects you trust; it skips Claude Code permission prompts and is a significant security tradeoff.
 - The panel records per-model compaction windows when the local OpenCode metadata provides them. It sets a 320k auto-compaction threshold for 400k models and caps the output budget at 32768 tokens, leaving room for generation and context growth before the upstream limit.
 
-Both integrations save the original bytes before changing a file. Use **Restore Codex** or **Restore Claude** to restore the original configuration. Restoring Codex also restarts its background app-server, because that process keeps serving the cached magpie catalog even after the config no longer references it. This interrupts running Codex tasks; close and reopen any Codex TUI, and reload the Codex window in VS Code, to pick up the restored list. The panel keeps one rolling `*.magpie-panel.bak` for the current file and does not create an ever-growing series of timestamped backups. If a file was edited after connection, the UI warns before reconnecting or restoring.
+### Antigravity CLI (agy)
+
+- Uses the Gemini protocol: `GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:<remote-port>` (no `/v1`) and placeholder `GEMINI_API_KEY=magpie`. Upstream credentials stay on Windows. Your magpie gateway must support Gemini `/v1beta`.
+- Writes separate `~/.gemini/antigravity-cli/magpie-ssh-settings.json` with `modelProvider=gemini`, the default model and `customModelsConfig.customModels`. It does not permanently switch the user's `settings.json` into API-key mode or edit Google login, saved conversations or the desktop shared gateway.
+- Adds a marked `magpie-ssh agy` function to `.bashrc`, the effective Bash login file (the first existing `.bash_profile`, `.bash_login` or `.profile`), and an existing `.zshrc`. The function launches the original agy with session-only settings and environment, without another CLI installation or parent-shell environment changes. Type `agy` in a new terminal; in an existing Bash run `source ~/.bashrc`, or `source ~/.zshrc` in Zsh.
+- Pick `magpie/<provider>/<model>` in `/model`. Supported `low/medium/high/xhigh/max` reasoning levels appear as extra entries when metadata provides them. `agy --model magpie/<model-id>` overrides the default. **Sync magpie config** refreshes this catalog, and active ACP sessions receive catalog update notifications. If a session's selected model is removed, its next request is rejected clearly until another model is selected.
+- `agy remote-control`, `--remote-control`, `usage`, maintenance/help and explicit `--settings` commands bypass the function's gateway parameters, preserving original account behavior. A conflicting `AGY_LLM_GATEWAY_URL`, shared desktop gateway or third-party agy function blocks activation rather than being overwritten.
+- **Restore Antigravity CLI** removes the panel function and restores the separate settings. Reopen existing shells to unload the already defined function. If startup files have unrelated edits, only the panel marker block is removed. The panel keeps a fixed pre-activation snapshot and does not create rolling backups. A panel model written by agy's `/model` into user settings is reset to the original selection without discarding unrelated settings.
+
+This connects **agy as a client of magpie**. It does not copy Google login tokens to a server or install magpie's separate upstream `agy-cli` provider plugin.
+
+Codex and Claude integrations save one fixed snapshot of the original bytes before changing a file, without accumulating repeated backups. Use **Restore Codex** or **Restore Claude** to restore the panel-managed settings from before connecting. If the config changed, restore asks for confirmation and resets only the fields managed by the panel, preserving other current settings. Edited managed fields are replaced, and no extra current-file backup is created. Without a conflict, restore writes back the original snapshot. Restoring Codex also restarts its background app-server to clear the cached catalog. This interrupts running Codex tasks; close and reopen any Codex TUI, and reload the Codex window in VS Code, to pick up the restored list.
 
 ## OpenCode and automatic synchronization
 
@@ -115,7 +127,13 @@ The panel watches these local sources:
 - `~/.config/opencode/opencode.json`
 - the live magpie `/v1/models` response
 
-When automatic sync is enabled, a change waits briefly and then syncs all configured servers. A successful live inventory is authoritative, including an empty list: removed models disappear from the panel-owned provider and active Codex catalogs. If the gateway is unavailable or returns an invalid inventory, OpenCode synchronization preserves the remote model list and automatic catalog synchronization waits for recovery. Equal content does not rewrite configuration, catalogs or backups. Changes keep one rolling `*.magpie-panel.bak`; unrelated providers and settings remain intact. An existing `opencode.jsonc` is never silently shadowed by creating a new `opencode.json`.
+When automatic sync is enabled, a change waits briefly and then syncs all configured servers. A successful live inventory is authoritative, including an empty list: removed models disappear from the panel-owned provider and active Codex catalogs. If the gateway is unavailable or returns an invalid inventory, OpenCode synchronization preserves the remote model list and automatic catalog synchronization waits for recovery. Equal OpenCode configuration and Codex catalogs skip writes. Synchronization preserves unrelated providers and settings and does not create rolling backups. An existing `opencode.jsonc` is never silently shadowed by creating a new `opencode.json`.
+
+If a server's T3 Antigravity provider uses this project's `antigravity-magpie` ACP launcher, the same sync also refreshes T3's Antigravity model cache. Over SSH, the panel sends the model IDs and catalog fingerprint, triggers a provider catalog refresh on the remote T3 service, and verifies that the cached `magpie/` IDs exactly match the local list. Changes to the catalog, reasoning levels or output limits trigger a refresh; an unchanged catalog with a matching cache skips the probe. Servers without the launcher are skipped.
+
+Keep the local panel and Magpie running with automatic sync enabled. **Trigger mode** is the default. It watches `~/.config/magpie/providers.json`, `settings.json` and the OpenCode configuration, then syncs one second after a file change. **Check mode** polls at a custom interval, with 60 seconds as the default and a range of 15 to 86400 seconds. Both automatic modes pause from 23:00 to 09:00 and resume at 09:00. Failed syncs retry after at least 30 seconds, and Codex daemon refreshes have their own retry schedule. If the running gateway changes its inventory without changing a watched local file, use **Sync magpie config** or choose Check mode. Completion time depends on SSH and the other server synchronization steps. The remote host needs Node.js 22 (built-in WebSocket support) and a running T3 service. The helper creates a temporary T3 session with a 5-minute lifetime and revokes it after the refresh. Manual sync also refreshes the Codex daemon automatically.
+
+New and restored ACP sessions use the refreshed catalog, and existing sessions receive model-option notifications. A turn already in progress keeps the catalog snapshot it started with. If its selected model is removed, the next turn is blocked until another model is selected. A running bridge clears Magpie options for an empty catalog instead of leaving stale models visible; synchronization resumes when models return. A fresh bridge still requires at least one model at startup.
 
 Current Codex versions reject an empty custom model catalog. When the gateway returns no models, the panel keeps the disk inventory accurate and asks you to restore models first. Restart preflight blocks the operation before stopping a healthy daemon. Restore gateway models, sync again, then restart.
 
@@ -213,7 +231,7 @@ This may interrupt active Codex work. For a temporary diagnostic, run `codex --n
 
 ### A CLI configuration changed after connection
 
-The panel marks it as changed. **Reconnect** backs up the current file and reapplies the magpie settings; **Restore** backs up the current file and writes back the original pre-connection bytes.
+The panel marks the config as changed. **Reconnect** or **Restore** asks for confirmation. Codex and Claude restore resets only panel-managed fields while preserving other current settings. Any manual edits to those managed fields are replaced. Conflict recovery does not create another rolling backup, and the fixed pre-connection snapshot remains available.
 
 ### The panel will not start
 
@@ -225,8 +243,11 @@ Check that Node.js is version 18 or newer, that port `3480` is available, and th
 - `index.html` — browser UI.
 - `i18n.js` — shared Chinese/English message tables.
 - `native-cli.py` — remote native CLI configuration and byte-preserving backup/restore helper.
+- `tools/agy-config.py`, `tools/agy-gateway.py` — Antigravity CLI and shared gateway configuration helpers.
+- `tools/agy-magpie-acp.mjs` — Magpie model discovery and routing for native Antigravity ACP sessions; see `tools/agy-magpie-acp.md` for usage.
+- `tools/sync-t3-antigravity.mjs` — remote T3 Antigravity catalog refresh and model ID verification.
 - `tools/toml-config.py`, `tools/vendor/tomli/` — validated TOML edits and the bundled parser/license for older Python.
-- `tools/sync-opencode.py` — authoritative provider synchronization, no-op detection and rolling backups.
+- `tools/sync-opencode.py` — authoritative provider synchronization, no-op detection and atomic replacement.
 - `tools/codex-history-repair/` — combined repair for three Codex history errors, single backup rotation and isolated replay tests; the CLI checks by default.
 - `start.bat` / `stop.bat` — Windows launch and shutdown scripts with a console.
 - `start-hidden.vbs` / `stop-hidden.vbs` — windowless launch and shutdown; output goes to `panel.log`.

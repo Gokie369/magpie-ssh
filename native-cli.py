@@ -176,6 +176,98 @@ def codex_managed_hash(raw):
     return digest(json.dumps(managed, sort_keys=True, ensure_ascii=False).encode("utf-8"))
 
 
+CODEX_PROVIDER_FIELDS = ("name", "base_url", "wire_api", "requires_openai_auth", "experimental_bearer_token",
+                        "env_key", "env_key_instructions", "http_headers", "env_http_headers")
+CLAUDE_ENV_FIELDS = ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL",
+                     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
+                     "CLAUDE_CODE_MAX_OUTPUT_TOKENS")
+
+
+def restore_codex_managed_fields(current, original, record):
+    current_text = (current or b"").decode("utf-8-sig")
+    current_parsed = toml.loads(current_text)
+    baseline = toml.loads((original or b"").decode("utf-8-sig"))
+    provider = record.get("managedProvider") or baseline.get("model_provider") or "OpenAI"
+    current_providers = current_parsed.get("model_providers", {})
+    original_providers = baseline.get("model_providers", {})
+    current_provider = current_providers.get(provider, {}) if isinstance(current_providers, dict) else {}
+    original_provider = original_providers.get(provider, {}) if isinstance(original_providers, dict) else {}
+    if not isinstance(current_provider, dict):
+        current_provider = {}
+    if not isinstance(original_provider, dict):
+        original_provider = {}
+    changes = {
+        ("model_provider",): baseline.get("model_provider"),
+        ("model",): baseline.get("model"),
+        ("model_catalog_json",): baseline.get("model_catalog_json"),
+    }
+    changes.update({("model_providers", provider, key): original_provider.get(key) for key in CODEX_PROVIDER_FIELDS
+                    if key in current_provider or key in original_provider})
+    return toml.update(current_text, changes).encode("utf-8")
+
+
+def restore_claude_managed_fields(current, original, record):
+    config = load_json(current)
+    baseline = load_json(original) if original is not None else {}
+    current_env = config.setdefault("env", {})
+    original_env = baseline.get("env", {})
+    if not isinstance(current_env, dict) or not isinstance(original_env, dict):
+        raise ValueError("Claude env must be an object for safe field-level restore")
+    for key in CLAUDE_ENV_FIELDS:
+        if key in original_env:
+            current_env[key] = original_env[key]
+        else:
+            current_env.pop(key, None)
+    if not baseline.get("env") and not current_env:
+        config.pop("env", None)
+
+    if "model" in baseline:
+        config["model"] = baseline["model"]
+    else:
+        config.pop("model", None)
+
+    permissions = config.get("permissions")
+    original_permissions = baseline.get("permissions")
+    if permissions is not None and not isinstance(permissions, dict):
+        raise ValueError("Claude permissions must be an object for safe field-level restore")
+    if isinstance(permissions, dict):
+        if isinstance(original_permissions, dict) and "defaultMode" in original_permissions:
+            permissions["defaultMode"] = original_permissions["defaultMode"]
+        else:
+            permissions.pop("defaultMode", None)
+        if not permissions and not isinstance(original_permissions, dict):
+            config.pop("permissions", None)
+
+    current_settings = config.get("modelSettings")
+    original_settings = baseline.get("modelSettings")
+    if current_settings is not None and not isinstance(current_settings, dict):
+        raise ValueError("Claude modelSettings must be an object for safe field-level restore")
+    if original_settings is not None and not isinstance(original_settings, dict):
+        raise ValueError("Original Claude modelSettings is not an object")
+    model_names = record.get("managedModels") or ([record.get("model")] if record.get("model") else [])
+    if current_settings is None and isinstance(original_settings, dict) and model_names:
+        current_settings = config.setdefault("modelSettings", {})
+    if current_settings is not None:
+        for model in model_names:
+            if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9._/:\[\]-]{1,128}", model):
+                continue
+            entry = current_settings.get(model)
+            if entry is not None and not isinstance(entry, dict):
+                raise ValueError("Claude modelSettings entry must be an object for safe field-level restore")
+            original_entry = original_settings.get(model, {}) if isinstance(original_settings, dict) else {}
+            if not isinstance(original_entry, dict):
+                original_entry = {}
+            if "autoCompactWindow" in original_entry:
+                current_settings.setdefault(model, {})["autoCompactWindow"] = original_entry["autoCompactWindow"]
+            elif isinstance(entry, dict):
+                entry.pop("autoCompactWindow", None)
+                if not entry and (not isinstance(original_settings, dict) or model not in original_settings):
+                    current_settings.pop(model, None)
+        if not current_settings and not isinstance(original_settings, dict):
+            config.pop("modelSettings", None)
+    return (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
 def codex_catalog_compatible(raw, record, codex_home):
     if digest(raw) == record.get("appliedHash"):
         return True
@@ -283,37 +375,110 @@ def status(home, tool, state_dir, codex_home=None):
 
 
 def rolling_backup(file, raw):
-    """Keep one rolling pre-change backup; remove old timestamped panel backups."""
-    if raw is None:
-        return None
-    target = file + ".magpie-panel.bak"
-    atomic_write(target, raw)
+    """Remove any legacy rolling or timestamped panel backups without creating new ones."""
     base = os.path.basename(file) + ".magpie-panel."
     directory = os.path.dirname(file)
     try:
         for name in os.listdir(directory):
-            if name.startswith(base) and name.endswith(".bak") and name != base + "bak" and re.search(r"\.before-(?:restore|update)\.\d+\.bak$", name):
+            if name == os.path.basename(file) + ".magpie-panel.bak" or (
+                name.startswith(base) and name.endswith(".bak") and re.search(r"\.before-(?:restore|update)\.\d+\.bak$", name)
+            ):
                 try:
                     os.unlink(os.path.join(directory, name))
                 except OSError:
                     pass
     except OSError:
         pass
-    return target
+    return None
 
 
 def dispatch(request, home=None):
     home = home or os.path.expanduser("~")
     codex_home = os.path.realpath(os.path.expanduser(request.get("codexHome") or os.environ.get("CODEX_HOME") or os.path.join(home, ".codex")))
     action = request.get("action")
+    if action == "sync-batch":
+        requests = request.get("requests")
+        if not isinstance(requests, list) or len(requests) > 16:
+            raise ValueError("Invalid native sync batch")
+        results = []
+        for item in requests:
+            if not isinstance(item, dict):
+                results.append({"ok": False, "action": "", "error": "Invalid sync action"})
+                continue
+            try:
+                results.append({"ok": True, "action": item.get("action", ""), "data": dispatch(item, home)})
+            except Exception as error:
+                results.append({"ok": False, "action": item.get("action", ""), "error": str(error),
+                                "errorCode": getattr(error, "code", None)})
+        return {"results": results}
+    agy_spec = importlib.util.spec_from_file_location('magpie_agy', os.path.join(os.path.dirname(__file__), 'tools/agy-config.py'))
+    agy = importlib.util.module_from_spec(agy_spec)
+    agy_spec.loader.exec_module(agy)
+    agygw_spec = importlib.util.spec_from_file_location('magpie_agygw', os.path.join(os.path.dirname(__file__), 'tools/agy-gateway.py'))
+    agygw = importlib.util.module_from_spec(agygw_spec)
+    agygw_spec.loader.exec_module(agygw)
+    if request.get('tool') == 'agy' or action == 'agy-catalog':
+        return agy.dispatch(request, home)
+    if request.get('tool') == 'agy-gateway' or action == 'agy-gateway-catalog':
+        return agygw.dispatch(request, home)
+    if action == "opencode-catalog":
+        spec = importlib.util.spec_from_file_location("sync_opencode", os.path.join(os.path.dirname(__file__), "tools/sync-opencode.py"))
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        return helper.sync(os.path.join(home, ".config/opencode/opencode.json"), request.get("section"),
+                           request.get("provider"), request.get("authoritative", True))
     if action == "daemon-restart":
         parsed = toml.loads((read_bytes(paths(home, "codex", codex_home)) or b"").decode("utf-8-sig"))
         spec = importlib.util.spec_from_file_location("codex_daemon", os.path.join(os.path.dirname(__file__), "tools/codex-daemon.py"))
         daemon = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(daemon)
+        if request.get("automatic") and not request.get("force"):
+            active = daemon.active_threads(codex_home)
+            if active:
+                return {"deferred": True, "activeThreads": len(active)}
         return daemon.restart(codex_home, parsed, force=bool(request.get('force')))
     if action == "status":
-        return {tool: status(home, tool, state_directory(home, tool, codex_home), codex_home) for tool in ("codex", "claude")}
+        result = {tool: status(home, tool, state_directory(home, tool, codex_home), codex_home) for tool in ("codex", "claude")}
+        result['agy'] = agy.status(home)
+        result['agy-gateway'] = agygw.status(home)
+        return result
+    if action == "claude-catalog":
+        state_dir = state_directory(home, "claude", codex_home)
+        file = paths(home, "claude", codex_home)
+        raw = read_bytes(file)
+        record_file = os.path.join(state_dir, "claude.json")
+        record = load_json(read_bytes(record_file))
+        if not record.get("active"):
+            return {"skipped": True, "native": status(home, "claude", state_dir, codex_home)}
+        if digest(raw) != record.get("appliedHash") and not request.get("force"):
+            raise ValueError("Configuration changed after activation; refusing Claude catalog update")
+        models = list(dict.fromkeys(request.get("extra") or []))
+        if any(not isinstance(m, str) or not re.fullmatch(r"[A-Za-z0-9._/:\[\]-]{1,128}", m) for m in models):
+            raise ValueError("Invalid model")
+        current_model = record.get("model") or ""
+        fallback_model = request.get("model") or ""
+        model = current_model if (current_model and (not models or current_model in models)) else (fallback_model or (models[0] if models else current_model))
+        if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9._/:\[\]-]{1,128}", model):
+            raise ValueError("Invalid model")
+        port = record.get("port")
+        if not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65535:
+            raise ValueError("Invalid port")
+        window = request.get("contextWindow")
+        limits = ((request.get("metadata") or {}).get(model) or {}).get("limit") or {}
+        try:
+            window = int(limits.get("context")) or window
+        except (TypeError, ValueError):
+            pass
+        bypass = bool(record.get("bypassApplied"))
+        updated = claude_config(raw, port, model, window, request.get("windows"), bypass,
+                                record.get("originalDefaultMode"), False)
+        changed = updated != raw
+        if changed:
+            atomic_write(file, updated)
+            record.update({"appliedHash": digest(updated), "model": model})
+            atomic_write(record_file, json.dumps(record).encode("utf-8"))
+        return {"changed": changed, "model": model, "count": len(models),
+                "native": status(home, "claude", state_dir, codex_home)}
     if action == "catalog":
         state_dir = state_directory(home, "codex", codex_home)
         model = request.get("model", "")
@@ -377,9 +542,25 @@ def dispatch(request, home=None):
         original = read_bytes(record["backup"]) if record.get("originalExists") else None
         if record.get("originalExists") and (original is None or digest(original) != record.get("originalHash")):
             raise ValueError("Backup missing or changed; refusing restore")
+        conflicted = raw is not None and digest(raw) != record.get("appliedHash")
+        current_mode = os.stat(file).st_mode & 0o777 if raw is not None else 0o600
         if raw is not None:
             rolling_backup(file, raw)
-        if original is None:
+        if conflicted and raw is not None:
+            if tool == "codex":
+                restored = restore_codex_managed_fields(raw, original, record)
+            else:
+                restored = restore_claude_managed_fields(raw, original, record)
+            # TOML comments are meaningful user content even when no managed
+            # keys remain. Keep a comment-only config instead of unlinking it.
+            has_content = bool(restored.strip()) if tool == "codex" else bool(load_json(restored))
+            if has_content:
+                atomic_write(file, restored)
+                mode = record.get("originalMode", 0o600) if record.get("originalExists") else current_mode
+                os.chmod(file, mode)
+            elif os.path.exists(file):
+                os.unlink(file)
+        elif original is None:
             if os.path.exists(file):
                 os.unlink(file)
         else:
@@ -387,7 +568,7 @@ def dispatch(request, home=None):
             os.chmod(file, record.get("originalMode", 0o600))
         record["active"] = False
         atomic_write(record_file, json.dumps(record).encode("utf-8"))
-        return {"restored": True, "file": file}
+        return {"restored": True, "preservedUserChanges": conflicted, "file": file}
     port = request.get("port")
     model = request.get("model", "")
     if not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65535:
@@ -442,6 +623,14 @@ def dispatch(request, home=None):
     record.update({"active": True, "appliedHash": digest(updated), "port": port, "model": model})
     if tool == "codex":
         record["managedHash"] = codex_managed_hash(updated)
+        record["managedProvider"] = toml.loads(updated.decode("utf-8-sig")).get("model_provider")
+    else:
+        managed_models = set(record.get("managedModels") or [])
+        managed_models.add(model)
+        for name in (request.get("windows") or {}):
+            if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9._/:\[\]-]{1,128}", name):
+                managed_models.add(name)
+        record["managedModels"] = sorted(managed_models)
     # Save recoverable metadata first; a failed config write is detected as a hash conflict.
     atomic_write(record_file, json.dumps(record).encode("utf-8"))
     atomic_write(file, updated)

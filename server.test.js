@@ -216,6 +216,30 @@ test('model metadata sent to native helpers is reduced to reasoning and context 
   });
 });
 
+test('Magpie file fingerprints are stable across cold and cached reads and change with content', async () => {
+  const file = path.join(home, '.config/magpie/providers.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const status = { up: true, models: ['cz/模型-官方'], catalogHash: 'catalog' };
+  try {
+    fs.writeFileSync(file, '{}');
+    const first = await app.magpieFingerprint(status);
+    assert.equal((await app.magpieFingerprint(status)).hash, first.hash);
+    fs.writeFileSync(file, '{"changed":true}');
+    const next = await app.magpieFingerprint(status);
+    assert.notEqual(next.hash, first.hash);
+    assert.equal((await app.magpieFingerprint(status)).hash, next.hash);
+  } finally { fs.unlinkSync(file); }
+});
+
+test('Unicode model IDs keep their original route and OpenCode metadata while unsafe IDs stay excluded', () => {
+  const id = 'cz/deepseek-v4.1-flash-官方';
+  const ids = [id, '厂商/模型:v1[高]', '模 型', '模型;command', '模型\n', '模型?query', '模型#fragment', '模'.repeat(129)];
+  assert.deepEqual(app.normalizedMagpieCatalog(ids.map(id => ({ id }))).map(row => row.id), ids.slice(0, 2));
+  const provider = app.sanitizeOpencodeProvider({ models: { [id]: { name: id, modelID: id }, 'bad model': {} } });
+  assert.deepEqual(Object.keys(provider.models), [id]);
+  assert.equal(provider.models[id].modelID, id);
+});
+
 test('Magpie fingerprint changes when Antigravity model metadata changes without an ID change', async () => {
   const firstCatalog = app.normalizedMagpieCatalog([{ id: 'provider/model-a', display_name: 'Model A', reasoning_levels: ['low'], max_output_tokens: 1000 }]);
   const nextCatalog = app.normalizedMagpieCatalog([{ id: 'provider/model-a', display_name: 'Model A v2', reasoning_levels: ['high'], max_output_tokens: 2000 }]);
@@ -476,10 +500,14 @@ test('catalog sync trusts remote activation, refreshes selected models and expos
 
 test('Magpie sync refreshes the managed T3 Antigravity catalog with the full local ID list', async () => {
   const host = app.getHost('test-host'), original = { ...host }, settings = { ...app.data().settings }, previousFetch = global.fetch;
-  const models = [{ id: 'auto/deepseek-v4.1-flash', reasoning_levels: ['low', 'high'] }, { id: 'agr-gemini/gemini-4-neon' }];
+  const models = [{ id: 'auto/deepseek-v4.1-flash', reasoning_levels: ['low', 'high'] }, { id: 'agr-gemini/gemini-4-neon' },
+    { id: 'cz/deepseek-v4.1-flash-官方' }];
   global.fetch = async () => ({ ok: true, json: async () => ({ data: models }) });
   try {
-    remoteReply = () => ({ out: JSON.stringify({ ok: true, data: { skipped: true, native: { active: false } } }) });
+    remoteReply = script => {
+      assert.deepEqual(nativeRequest(script).extra, models.map(model => model.id).sort());
+      return { out: JSON.stringify({ ok: true, data: { skipped: true, native: { active: false } } }) };
+    };
     t3Reply = script => {
       const encoded = script.match(/printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d > "\$d\/request\.json"/)[1];
       const request = JSON.parse(Buffer.from(encoded, 'base64').toString());
@@ -496,6 +524,47 @@ test('Magpie sync refreshes the managed T3 Antigravity catalog with the full loc
     for (const key of Object.keys(host)) delete host[key]; Object.assign(host, original);
     app.data().settings = settings; global.fetch = previousFetch; remoteReply = null; t3Reply = null;
   }
+});
+
+test('T3 mismatch shows counts and the host retry button only requests the failed target', async () => {
+  const host = app.getHost('test-host'), previous = host.magpieSync, previousFetch = global.fetch;
+  global.fetch = async () => ({ ok: true, json: async () => ({ data: [{ id: 'cz/模型-官方' }] }) });
+  const selection = { alias: host.alias, target: 't3' };
+  try {
+    t3Reply = () => ({ code: 1, out: JSON.stringify({ status: 'failed', reason: 'catalog-mismatch',
+      modelCount: 2, error: 'PRIVATE_ERROR' }) });
+    await app.syncAllMagpie('manual', selection);
+    const record = host.magpieSync.targets.t3;
+    assert.equal(record.status, 'failed');
+    assert.equal(record.code, 't3CatalogMismatch');
+    assert.deepEqual(record.params, { local: 1, remote: 2 });
+    assert.ok(!JSON.stringify(record).includes('PRIVATE_ERROR'));
+    const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+    const context = {
+      t: (key, params) => app.I18N.format('zh', key, params), enc: encodeURIComponent, busy: new Set(),
+      el: (tag, attrs, ...kids) => ({ tag, attrs, kids }), act: (_key, fn) => fn(),
+      api: (method, url, body) => {
+        assert.equal(method, 'POST');
+        assert.equal(url, '/api/hosts/test-host/sync-target');
+        assert.equal(body.target, 't3');
+        return app.syncAllMagpie('manual', selection);
+      },
+    };
+    vm.runInNewContext(html.slice(html.indexOf('const SYNC_TARGETS_UI'), html.indexOf('function renderSidebarHosts')), context);
+    const notice = context.hostSyncNotice(host, false);
+    assert.match(notice.kids[0].kids[0], /T3 Antigravity.*本地 1 个.*远端 2 个/);
+    assert.equal(context.syncFailureText({ code: 't3CatalogSyncFailed' }), '同步失败');
+    assert.equal(context.syncFailureText({ code: 'raw' }), '同步失败');
+    t3Reply = () => ({ out: JSON.stringify({ status: 'refreshed', modelCount: 1 }) });
+    await notice.kids[1].attrs.onclick();
+    assert.equal(host.magpieSync.targets.t3.status, 'done');
+    assert.equal(context.hostSyncNotice(host, false), null);
+    for (const [reason, key] of [['service-unavailable', 't3ServiceUnavailable'], ['cache-not-ready', 't3CacheNotReady']]) {
+      t3Reply = () => ({ code: 1, out: JSON.stringify({ status: 'failed', reason }) });
+      await app.syncAllMagpie('manual', selection);
+      assert.equal(host.magpieSync.targets.t3.code, key);
+    }
+  } finally { host.magpieSync = previous; global.fetch = previousFetch; t3Reply = null; }
 });
 
 test('empty catalogs skip unmanaged T3 hosts and report an error for a managed bridge', async () => {
@@ -539,6 +608,14 @@ test('Antigravity CLI apply, restore and catalog sync use the same isolated nati
     for (const key of Object.keys(host)) delete host[key]; Object.assign(host, original);
     app.data().settings = settings; global.fetch = previousFetch; remoteReply = null;
   }
+});
+
+test('a config edit is not a port change, including hosts with a legacy stale flag', () => {
+  const host = { ...app.getHost('test-host'), nativeStale: true, remotePort: 3425,
+    native: { claude: { active: true, port: 3425, changed: true }, agy: { active: false, port: 8080 } } };
+  assert.equal(app.hostView(host).nativeStale, false);
+  host.native.codex = { active: true, port: 3426 };
+  assert.equal(app.hostView(host).nativeStale, true);
 });
 
 test('managed-field sync conflicts refresh stale status without force or a successful fingerprint', async () => {
@@ -1469,6 +1546,45 @@ test('SSH failure schedules retry, and explicit stop cancels it', async () => {
   app.stopTunnel('test-host'); await tick();
   assert.equal(app.tstate('test-host').wanted, false);
   assert.equal(app.tstate('test-host').status, 'stopped');
+});
+
+test('a second launch opens the running panel once, honors --no-open and ignores unrelated listeners', async t => {
+  const listener = require('node:http').createServer(app.server.listeners('request')[0]);
+  await new Promise(resolve => listener.listen(0, '127.0.0.1', resolve));
+  t.after(() => listener.close());
+  const port = String(listener.address().port);
+  const stub = path.join(dir, 'browser-stub.cjs');
+  // Exercise the real port collision in another process without opening a browser.
+  fs.writeFileSync(stub, `
+    require('node:child_process').spawn = (cmd, args, options) => {
+      const child = new (require('node:events').EventEmitter)();
+      setImmediate(() => {
+        console.log('BROWSER ' + JSON.stringify({ cmd, args, hidden: !!options.windowsHide }));
+        child.emit('exit', 0);
+      });
+      return child;
+    };
+  `);
+  const execFile = require('node:util').promisify(cp.execFile);
+  const launch = (...args) => execFile(process.execPath, ['--require', stub, 'server.js', ...args], {
+    cwd: dir, windowsHide: true, timeout: 10000,
+    env: { ...process.env, MAGPIE_PANEL_PORT: port, MAGPIE_PANEL_LANG: 'en' },
+  });
+  const { stdout } = await launch('--log', 'panel.log');
+  const calls = [...stdout.matchAll(/^BROWSER (.+)$/gm)].map(match => JSON.parse(match[1]));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].args.at(-1), 'http://127.0.0.1:' + port);
+  assert.equal(calls[0].hidden, false);
+  if (process.platform === 'win32') assert.equal(calls[0].cmd, 'rundll32.exe');
+  assert.doesNotMatch((await launch('--no-open')).stdout, /BROWSER /);
+  listener.removeAllListeners('request');
+  listener.on('request', (_req, res) => res.end('<title>Another app</title>'));
+  await assert.rejects(launch(), error => {
+    assert.equal(error.code, 1);
+    assert.match(error.stderr, /Port \d+ is in use/);
+    assert.doesNotMatch(error.stdout, /BROWSER /);
+    return true;
+  });
 });
 
 test('HTTP API rejects missing token, foreign origin, invalid JSON and SSH option injection', async () => {

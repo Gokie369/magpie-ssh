@@ -13,6 +13,30 @@ spec.loader.exec_module(native)
 
 
 class CatalogTests(unittest.TestCase):
+    def test_unicode_routes_round_trip_through_native_catalogs_and_settings(self):
+        model = 'cz/deepseek-v4.1-flash-官方'
+        template = type('Result', (), {'stdout': json.dumps({'models': [{'slug': 'template'}]})})()
+        with tempfile.TemporaryDirectory() as home, patch.object(native.subprocess, 'run', return_value=template):
+            for tool in ('codex', 'claude', 'agy-gateway'):
+                native.dispatch({'action': 'apply', 'tool': tool, 'port': 3425, 'model': 'old'}, home)
+            result = native.dispatch({'action': 'sync-batch', 'requests': [
+                {'action': 'catalog', 'model': 'old', 'extra': [model], 'authoritative': True},
+                {'action': 'claude-catalog', 'extra': [model], 'windows': {model: 300000}},
+                {'action': 'agy-gateway-catalog', 'extra': [model]},
+            ]}, home)
+            self.assertTrue(all(item['ok'] for item in result['results']), result)
+            catalog = json.loads((Path(home) / '.codex/magpie-models.json').read_bytes())
+            self.assertEqual([item['slug'] for item in catalog['models']], [model])
+            claude = json.loads((Path(home) / '.claude/settings.json').read_bytes())
+            self.assertEqual(claude['env']['ANTHROPIC_MODEL'], model)
+            self.assertEqual(claude['modelSettings'][model]['autoCompactWindow'], 240000)
+            gateway = json.loads((Path(home) / '.gemini/config/config.json').read_bytes())['gateway']
+            self.assertEqual(gateway['defaultModel'], model)
+            self.assertEqual(gateway['models'][0]['id'], model)
+            for invalid in ('模 型', '模型;cmd', '模型\n', '模' * 129):
+                with self.assertRaisesRegex(ValueError, 'Invalid model'):
+                    native.dispatch({'action': 'claude-catalog', 'extra': [invalid]}, home)
+
     def test_sync_batch_keeps_failures_isolated_between_agent_actions(self):
         with tempfile.TemporaryDirectory() as home:
             result = native.dispatch({'action': 'sync-batch', 'requests': [
@@ -226,6 +250,7 @@ name = "keep"
                     self.assertTrue(result['changed'])
                     self.assertEqual(result['native']['model'], 'user-choice')
                     self.assertTrue(result['native']['changed'])
+                    self.assertFalse(result['native']['conflict'])
                     self.assertFalse(result['native']['canRestore'])
                     self.assertEqual(before, {p: (Path(p).read_bytes(), Path(p).stat().st_mtime_ns) for p in tracked})
                     self.assertFalse(Path(file + '.magpie-panel.bak').exists())
@@ -391,6 +416,31 @@ name = "keep"
             self.assertNotIn('model_messages', model)
             self.assertNotIn('service_tiers', model)
             self.assertFalse(Path(config + '.magpie-panel.bak').exists())
+
+    def test_claude_picker_edits_survive_catalog_sync_but_gateway_conflicts_stop_writes(self):
+        with tempfile.TemporaryDirectory() as home:
+            native.dispatch({'action': 'apply', 'tool': 'claude', 'port': 3425, 'model': 'old', 'bypass': True}, home)
+            file = Path(home) / '.claude/settings.json'
+            config = json.loads(file.read_bytes())
+            config.update(model='anthropic/magpie-1461116800', theme='dark', permissions={'defaultMode': 'plan'})
+            file.write_bytes(json.dumps(config).encode())
+            request = {'action': 'claude-catalog', 'extra': ['new'], 'model': 'new'}
+            result = native.dispatch(request, home)
+            self.assertFalse(result['native']['conflict'])
+            self.assertFalse(result['native']['canRestore'])
+            merged = json.loads(file.read_bytes())
+            self.assertEqual(merged['env']['ANTHROPIC_MODEL'], 'new')
+            for field in ('model', 'theme', 'permissions'):
+                self.assertEqual(merged[field], config[field])
+            self.assertFalse(native.dispatch(request, home)['changed'])
+            for key in ('ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY'):
+                edited = dict(merged, env=dict(merged['env'], **{key: 'custom'}))
+                before = json.dumps(edited).encode()
+                file.write_bytes(before)
+                self.assertTrue(native.dispatch({'action': 'status'}, home)['claude']['conflict'])
+                with self.assertRaisesRegex(ValueError, 'changed after activation'):
+                    native.dispatch(request, home)
+                self.assertEqual(file.read_bytes(), before)
 
     def test_claude_catalog_sync_updates_models_without_creating_bak(self):
         with tempfile.TemporaryDirectory() as home:

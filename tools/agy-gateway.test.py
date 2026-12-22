@@ -118,6 +118,16 @@ class AgyGatewayTest(unittest.TestCase):
         cfg.write_text(json.dumps(edited) + chr(10), encoding='utf-8')
 
         self.assertTrue(MOD.status(self.home)['changed'])
+        self.assertFalse(MOD.status(self.home)['conflict'])
+        MOD.dispatch({'action': 'agy-gateway-catalog', 'extra': ['new']}, self.home)
+        edited = json.loads(cfg.read_bytes())
+        self.assertEqual(edited['theme'], 'solarized')
+        self.assertFalse(MOD.status(self.home)['canRestore'])
+        edited['gateway']['url'] = 'http://localhost:9999'
+        cfg.write_bytes(json.dumps(edited).encode())
+        self.assertTrue(MOD.status(self.home)['conflict'])
+        with self.assertRaises(ValueError):
+            MOD.dispatch({'action': 'agy-gateway-catalog', 'extra': ['next']}, self.home)
         with self.assertRaises(ValueError):
             MOD.dispatch({'action': 'restore', 'tool': 'agy-gateway'}, self.home)
 

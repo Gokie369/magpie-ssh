@@ -97,6 +97,14 @@ class AgyTests(unittest.TestCase):
         self.assertEqual((self.home / '.bashrc').read_bytes(), before)
         self.assertEqual(self.user.read_bytes(), self.user_bytes)
 
+    def test_unicode_model_keeps_its_route_and_selection_across_sync(self):
+        model = 'cz/deepseek-v4.1-flash-官方'
+        self.apply(model=model, extra=[model])
+        agy.dispatch({'action': 'agy-catalog', 'extra': ['other', model]}, self.home)
+        config = json.loads(self.settings.read_bytes())
+        self.assertEqual(config['model'], 'magpie/' + model)
+        self.assertEqual(config['customModelsConfig']['customModels']['magpie/' + model]['modelName'], model)
+
     def test_equal_catalog_does_not_rewrite_config_or_rolling_backup(self):
         self.apply()
         before = (self.settings.read_bytes(), self.settings.stat().st_mtime_ns)
@@ -121,14 +129,28 @@ class AgyTests(unittest.TestCase):
         agy.dispatch({'action': 'agy-catalog', 'extra': ['gateway/new']}, self.home)
         self.assertEqual(profile.read_bytes(), before)
         self.assertTrue(agy.status(self.home)['changed'])
+        self.assertFalse(agy.status(self.home)['conflict'])
         with self.assertRaisesRegex(ValueError, 'changed after activation'):
             agy.dispatch({'action': 'restore'}, self.home)
+
+    def test_picker_can_select_another_managed_overlay_model(self):
+        self.apply()
+        config = json.loads(self.settings.read_bytes())
+        config['model'] = 'magpie/gateway/other'
+        self.settings.write_bytes(json.dumps(config).encode())
+        self.assertFalse(agy.status(self.home)['conflict'])
+        result = agy.dispatch(dict(self.request, action='agy-catalog'), self.home)
+        self.assertEqual(result['model'], 'gateway/other')
+        config['customModelsConfig']['customModels']['magpie/gateway/other']['modelName'] = 'changed'
+        self.settings.write_bytes(json.dumps(config).encode())
+        self.assertTrue(agy.status(self.home)['conflict'])
 
     def test_managed_profile_or_overlay_edits_block_automatic_sync(self):
         self.apply()
         profile = self.home / '.bashrc'
         old = profile.read_bytes()
         profile.write_bytes(old.replace(b':3425 command agy', b':9000 command agy'))
+        self.assertTrue(agy.status(self.home)['conflict'])
         with self.assertRaisesRegex(ValueError, 'changed after activation'):
             agy.dispatch({'action': 'agy-catalog', 'extra': ['new']}, self.home)
         profile.write_bytes(old)

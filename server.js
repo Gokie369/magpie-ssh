@@ -21,6 +21,7 @@ const SSH_CONFIG = path.join(SSH_DIR, 'config');
 const OPENCODE_CFG = path.join(HOME, '.config', 'opencode', 'opencode.json');
 const MAGPIE_DIR = path.join(HOME, '.config', 'magpie');
 const PANEL_PORT = Number(process.env.MAGPIE_PANEL_PORT || 3480);
+const PANEL_URL = `http://127.0.0.1:${PANEL_PORT}`;
 const TOKEN = crypto.randomBytes(18).toString('hex');
 const CONSOLE_LANG = /^zh/i.test(process.env.MAGPIE_PANEL_LANG || Intl.DateTimeFormat().resolvedOptions().locale || '') ? 'zh' : 'en';
 
@@ -69,7 +70,8 @@ if (LOG_FILE) {
 const ALIAS_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const HOSTNAME_RE = /^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$/;
 const USER_RE = /^[A-Za-z0-9._-]{1,64}$/;
-const MODEL_RE = /^[A-Za-z0-9._\/:\[\]-]{1,128}$/;
+// Match the remote helpers' Unicode letters/numbers and the same route punctuation.
+const MODEL_RE = /^[\p{L}\p{N}._/:[\]-]{1,128}$/u;
 const MAGPIE_SYNC_MODES = ['trigger', 'interval'];
 const DEFAULT_MAGPIE_POLL_INTERVAL_SECONDS = 60;
 const MIN_MAGPIE_POLL_INTERVAL_SECONDS = 15;
@@ -932,7 +934,7 @@ function hashFile(file) {
     if (cached && cached.stamp === stamp) return cached.hash;
     const hash = hashText(fs.readFileSync(file));
     fileHashCache.set(file, { stamp, hash });
-    return stamp + ':' + hash;
+    return hash;
   } catch {
     fileHashCache.delete(file);
     return 'missing';
@@ -1179,7 +1181,6 @@ async function syncAllMagpie(reason = 'manual', selection = null, autoRefresh = 
               setTargetSync(h, target, fp.hash, value.skipped ? 'skipped' : 'done', { changed: !!value.changed });
             } catch (error) {
               if (error.code === 'config-changed') {
-                h.nativeStale = true;
                 await refreshNativeStatus(h.alias);
               }
               setTargetSync(h, target, fp.hash, 'failed', { code: error.msg?.key || 'syncTargetFailed' });
@@ -1199,7 +1200,10 @@ async function syncAllMagpie(reason = 'manual', selection = null, autoRefresh = 
             result.t3AntigravityCatalogChanged = !!saved.changed;
           }
         } catch (error) {
-          setTargetSync(h, 't3', fp.hash, 'failed', { code: error.msg?.key || 'syncTargetFailed' });
+          // Persist only translated error codes and model counts, never raw SSH output.
+          const code = error.msg?.key || 'syncTargetFailed';
+          setTargetSync(h, 't3', fp.hash, 'failed', { code,
+            ...(code === 't3CatalogMismatch' ? { params: error.msg.params } : {}) });
           errors.push('T3 Antigravity: ' + I18N.render(CONSOLE_LANG, errMsg(error)));
         }
         h.magpieSync.syncing = false;
@@ -1542,6 +1546,11 @@ async function syncT3AntigravityCatalog(alias, fp) {
   if (response.status === 'skipped') return { ...response, skipped: true };
   if (r.code !== 0 || response.status === 'failed') {
     if (!fp.models.length) throw httpError(409, 't3CatalogEmpty');
+    if (response.reason === 'service-unavailable') throw httpError(503, 't3ServiceUnavailable');
+    if (response.reason === 'cache-not-ready') throw httpError(503, 't3CacheNotReady');
+    if (response.reason === 'catalog-mismatch' && Number.isSafeInteger(response.modelCount) && response.modelCount >= 0) {
+      throw httpError(409, 't3CatalogMismatch', { local: fp.models.length, remote: response.modelCount });
+    }
     throw httpError(502, 't3CatalogSyncFailed', { error: response.error || tail(r.err) || M('helperBad') });
   }
   if (!['refreshed', 'unchanged'].includes(response.status) || response.modelCount !== fp.models.length) {
@@ -1611,7 +1620,6 @@ async function nativeApply(alias, tool, force) {
     h.codexCatalogEmpty = false;
     if (h.native.codex?.active) scheduleCodexDaemonRefresh(alias, 1500);
   }
-  h.nativeStale = false;
   saveData();
   log(alias, 'logNativeApplied', { tool: nativeToolLabel(tool) });
   return result;
@@ -1621,7 +1629,6 @@ async function nativeRestore(alias, tool, force) {
   const result = await nativeCallSafe(alias, { action: 'restore', tool, force: !!force });
   const h = getHost(alias);
   h.native = { ...(h.native || {}), [tool]: { active: false, changed: false, canRestore: false } };
-  if (!['codex', 'claude', 'agy', 'agy-gateway'].some(t => h.native[t]?.active)) h.nativeStale = false;
   saveData();
   log(alias, 'logNativeRestored', { tool: nativeToolLabel(tool) });
   if (tool === 'codex') {
@@ -1964,7 +1971,7 @@ function updateHost(alias, body) {
   const changedPort = next.remotePort !== h.remotePort;
   const changedHome = next.codexHome !== h.codexHome;
   Object.assign(h, next);
-  if (changedPort) { h.lastCheck = null; h.lastTest = null; if (h.native && ['codex', 'claude', 'agy', 'agy-gateway'].some(t => h.native[t]?.active)) h.nativeStale = true; }
+  if (changedPort) { h.lastCheck = null; h.lastTest = null; }
   if (changedHome) { h.native = null; h.lastCheck = null; h.codexDaemon = null; h.codexCatalogPending = false; h.codexCatalogEmpty = false; }
   saveData();
   if (changedPort && tstate(alias).wanted) restartTunnel(alias);
@@ -2020,7 +2027,7 @@ function hostView(h, entries) {
     ssh: e ? { hostname: e.hostname, user: e.user, port: e.port } : null,
     native: h.native || null,
     magpieSync: h.magpieSync || null,
-    nativeStale: !!h.nativeStale,
+    nativeStale: Object.values(h.native || {}).some(n => n?.active && n.port && n.port !== h.remotePort),
     busy: operationLocks.has(h.alias),
     codexCatalogPending: !!h.codexCatalogPending,
     codexCatalogRefreshDeferred: !!h.codexCatalogRefreshDeferred,
@@ -2216,18 +2223,28 @@ process.on('SIGTERM', shutdown);
 process.on('SIGHUP', shutdown);
 
 function openBrowser() {
-  const url = `http://127.0.0.1:${PANEL_PORT}`;
-  const [cmd, args] = process.platform === 'win32' ? ['explorer.exe', [url]] : process.platform === 'darwin' ? ['open', [url]] : ['xdg-open', [url]];
-  const child = spawn(cmd, args, { windowsHide: true, stdio: 'ignore' });
-  child.on('error', e => console.error(say('consoleBrowserFailed', { error: e.message })));
+  if (process.argv.includes('--no-open')) return;
+  // Use the Windows URL handler with normal window visibility even when the
+  // shortcut starts the Node console hidden.
+  const [cmd, args] = process.platform === 'win32'
+    ? ['rundll32.exe', ['url.dll,FileProtocolHandler', PANEL_URL]]
+    : [process.platform === 'darwin' ? 'open' : 'xdg-open', [PANEL_URL]];
+  const child = spawn(cmd, args, { stdio: 'ignore' });
+  const failed = error => console.error(say('consoleBrowserFailed', { error, url: PANEL_URL }));
+  child.once('error', e => failed(e.message));
+  child.once('exit', code => { if (code) failed(`${cmd} (${code})`); });
+}
+async function readPanelToken() {
+  const response = await fetch(PANEL_URL, { redirect: 'error', signal: AbortSignal.timeout(3000) });
+  const html = await response.text();
+  const token = html.match(/const TOKEN = '([a-f0-9]+)'/)?.[1];
+  if (!response.ok || !token) throw new Error(say('consolePortInUse', { port: PANEL_PORT }));
+  return token;
 }
 async function panelCommand(action) {
   try {
-    const base = `http://127.0.0.1:${PANEL_PORT}`;
-    const html = await (await fetch(base, { signal: AbortSignal.timeout(3000) })).text();
-    const token = (html.match(/const TOKEN = '([a-f0-9]+)'/) || [])[1];
-    if (!token) throw new Error('port is used by another application');
-    const res = await fetch(base + (action === 'stop' ? '/api/shutdown' : '/api/state'), {
+    const token = await readPanelToken();
+    const res = await fetch(PANEL_URL + (action === 'stop' ? '/api/shutdown' : '/api/state'), {
       method: action === 'stop' ? 'POST' : 'GET', headers: { 'X-Panel-Token': token }, signal: AbortSignal.timeout(20000),
     });
     if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -2235,7 +2252,7 @@ async function panelCommand(action) {
       // The shutdown API replies before cleaning up; wait until the port closes so an immediate restart works.
       for (let i = 0; i < 40; i++) {
         await new Promise(resolve => setTimeout(resolve, 100));
-        try { await fetch(base, { signal: AbortSignal.timeout(500) }); } catch { break; }
+        try { await fetch(PANEL_URL, { signal: AbortSignal.timeout(500) }); } catch { break; }
         if (i === 39) throw new Error('shutdown did not finish');
       }
     }
@@ -2243,24 +2260,25 @@ async function panelCommand(action) {
   } catch (e) { console.error('Panel not reachable: ' + e.message); process.exitCode = 1; }
 }
 server.on('error', e => {
-  if (e.code === 'EADDRINUSE') {
-    const url = `http://127.0.0.1:${PANEL_PORT}`;
-    console.log(say('consolePortInUse', { port: PANEL_PORT, url }));
-    if (!process.argv.includes('--no-open')) openBrowser();
-    process.exit(0);
-  }
-  throw e;
+  if (e.code !== 'EADDRINUSE') throw e;
+  // Let the launcher finish handing the URL to the browser before Node exits.
+  readPanelToken().then(() => {
+    console.log(say('consoleAlreadyRunning', { url: PANEL_URL }));
+    openBrowser();
+  }, () => {
+    console.error(say('consolePortInUse', { port: PANEL_PORT }));
+    process.exitCode = 1;
+  });
 });
 function startPanel() {
   server.listen(PANEL_PORT, '127.0.0.1', () => {
-    const url = `http://127.0.0.1:${PANEL_PORT}`;
-    console.log(say('consoleStarted', { url }));
+    console.log(say('consoleStarted', { url: PANEL_URL }));
     console.log(say('consoleHint'));
     log('', 'logPanelStarted');
     for (const h of data.hosts) if (h.autoStart) startTunnel(h.alias);
     for (const h of data.hosts) if (h.codexCatalogPending) scheduleCodexDaemonRefresh(h.alias, 3000);
     configureMagpieSync();
-    if (!process.argv.includes('--no-open')) openBrowser();
+    openBrowser();
   });
 }
 if (require.main === module) {

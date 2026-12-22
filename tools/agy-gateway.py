@@ -14,7 +14,7 @@ import stat
 import tempfile
 
 CONFIG_REL = '.gemini/config/config.json'
-MODEL = re.compile(r'[A-Za-z0-9._/:\[\]-]{1,128}')
+MODEL = re.compile(r'[\w./:\[\]-]{1,128}')
 LEVELS = ('low', 'medium', 'high', 'xhigh', 'max')
 
 
@@ -146,6 +146,15 @@ def apply_config(raw, port, model, models, metadata):
     return encoded(config)
 
 
+def gateway_hash(raw):
+    gateway = load_obj(raw).get('gateway')
+    return digest(json.dumps(gateway, sort_keys=True).encode()) if isinstance(gateway, dict) else None
+
+
+def gateway_matches(raw, record):
+    return bool(record.get('gatewayHash')) and gateway_hash(raw) == record['gatewayHash']
+
+
 def status(home):
     home = Path(home).resolve()
     record = load_obj(read_bytes(record_at(home)))
@@ -157,6 +166,7 @@ def status(home):
     return {
         'active': active,
         'changed': bool(changed),
+        'conflict': bool(changed and not gateway_matches(current_raw, record)),
         'canRestore': active and not changed,
         'model': record.get('model') if active else None,
         'port': record.get('port') if active else None,
@@ -182,7 +192,9 @@ def dispatch(request, home):
         raise ValueError('No active Antigravity gateway configuration to restore')
 
     force = bool(request.get('force'))
-    if active and digest(current_raw) != record.get('appliedHash') and not force:
+    edited = active and digest(current_raw) != record.get('appliedHash')
+    compatible = action == 'agy-gateway-catalog' and gateway_matches(current_raw, record)
+    if edited and not compatible and not force:
         raise ValueError('Antigravity gateway configuration changed after activation; refusing overwrite')
 
     if action == 'restore':
@@ -242,15 +254,20 @@ def dispatch(request, home):
         mode = record.get('originalMode', 0o600)
 
     updated = apply_config(current_raw, port, model, models, request.get('metadata') or {})
+    if load_obj(updated) == load_obj(current_raw):
+        updated = current_raw
     changed = current_raw != updated
     if changed:
+        if read_bytes(cfg_path) != current_raw:
+            raise ValueError('Configuration changed after activation; refusing concurrent gateway update')
         atomic_write(cfg_path, updated, mode)
     record.update(
         active=True,
         port=port,
         model=model,
         count=len(models),
-        appliedHash=digest(updated),
+        appliedHash=record['appliedHash'] if edited and compatible else digest(updated),
+        gatewayHash=gateway_hash(updated),
     )
     atomic_write(rec_path, encoded(record))
     return {

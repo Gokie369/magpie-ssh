@@ -19,7 +19,7 @@ USER_SETTINGS = '.gemini/antigravity-cli/settings.json'
 PROFILES = ('.bashrc', '.bash_profile', '.bash_login', '.profile', '.zshrc')
 BEGIN = b'# >>> magpie-ssh agy >>>'
 END = b'# <<< magpie-ssh agy <<<'
-MODEL = re.compile(r'[A-Za-z0-9._/:\[\]-]{1,128}')
+MODEL = re.compile(r'[\w./:\[\]-]{1,128}')
 LEVELS = ('low', 'medium', 'high', 'xhigh', 'max')
 
 
@@ -248,13 +248,34 @@ def commit(home, changes, record):
         raise
 
 
+def integration_intact(name, raw, record):
+    if name == SETTINGS and raw is not None:
+        # A picker-only change is safe if the selected route was actually offered.
+        config = obj(raw)
+        key = config.get('model')
+        custom = config.get('customModelsConfig', {})
+        models = custom.get('customModels') if isinstance(custom, dict) else None
+        if not isinstance(key, str) or not key.startswith('magpie/') or not isinstance(models, dict) or key not in models:
+            return False
+        config['model'] = record.get('selectedKey')
+        return digest(encoded(config)) == record['files'][SETTINGS].get('appliedHash')
+    return (name in PROFILES and raw is not None and raw.count(BEGIN) == 1 and raw.count(END) == 1
+            and shell_block(record['port']) in raw)
+
+
 def status(home):
     home = Path(home).resolve()
     record = obj(read(record_at(home)))
     active = bool(record.get('active'))
-    changed = active and any(digest(read(path_at(home, name))) != saved.get('appliedHash')
-                             for name, saved in record.get('files', {}).items())
-    return {'active': active, 'changed': bool(changed), 'canRestore': active and not changed,
+    changed = conflict = False
+    if active:
+        for name, saved in record.get('files', {}).items():
+            raw = read(path_at(home, name))
+            if digest(raw) != saved.get('appliedHash'):
+                changed = True
+                if not integration_intact(name, raw, record):
+                    conflict = True
+    return {'active': active, 'changed': changed, 'conflict': conflict, 'canRestore': active and not changed,
             'model': record.get('model') if active else None, 'port': record.get('port') if active else None,
             'file': str(home / SETTINGS), 'profiles': [str(home / name) for name in record.get('files', {}) if name in PROFILES]}
 
@@ -278,10 +299,9 @@ def dispatch(request, home):
         for name, saved in record.get('files', {}).items():
             baseline(home, name, saved)
             current_raw = read(path_at(home, name))
-            unchanged_block = (action == 'agy-catalog' and name in PROFILES and current_raw is not None and
-                               current_raw.count(BEGIN) == 1 and current_raw.count(END) == 1 and
-                               shell_block(record['port']) in current_raw)
-            if digest(current_raw) != saved.get('appliedHash') and not unchanged_block and not request.get('force'):
+            if digest(current_raw) == saved.get('appliedHash') or request.get('force'):
+                continue
+            if action != 'agy-catalog' or not integration_intact(name, current_raw, record):
                 raise ValueError('Configuration changed after activation; refusing agy overwrite')
     changes = {}
     if action == 'restore':

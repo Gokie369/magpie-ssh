@@ -775,9 +775,8 @@ function hostCard(h) {
       !c.tools.opencode ? t('ocMissing') : c.opencodeConfigured ? t('ocConfigured') : t('ocNotConfigured')));
     for (const [tool, label] of [['codex', 'Codex'], ['claude', 'Claude Code'], ['agy', 'Antigravity CLI']]) {
       const n = native[tool];
-      if (n && n.active) checks.push(el('span', { class: 'badge ' + (n.changed ? 'warn' : 'ok') }, t(n.changed ? 'nativeChanged' : 'nativeActive', { label })));
+      if (n && n.active) checks.push(el('span', { class: 'badge ' + (n.conflict ? 'warn' : 'ok') }, t(n.conflict ? 'nativeChanged' : 'nativeActive', { label })));
     }
-    if (h.nativeStale) checks.push(el('span', { class: 'badge warn' }, t('nativeStale')));
     checks.push(el('span', { class: 'small muted' }, t('checkedAgo', { ago: ago(c.at) })));
   } else if (c && !c.ok) {
     checks.push(el('span', { class: 'badge err' }, t('checkFailed', { error: R(c.error) })));
@@ -810,12 +809,7 @@ function hostCard(h) {
     } }, t('daemonRestart'))
     : null;
   const agyHint = native.agy?.active ? t('agyShellHint') : c?.ok && c.tools?.agy === false ? t('agyMissing') : '';
-  const syncFailures = Object.entries(h.magpieSync?.targets || {}).filter(([, target]) => target.status === 'failed').map(([target]) => ({
-    opencode: 'OpenCode', codex: t('codexLabel'), claude: t('claudeLabel'), agy: t('agyCliLabel'),
-    agyGateway: t('agyGatewayLabel'), t3: 'T3 Antigravity',
-  }[target] || target));
-  const syncNotice = h.magpieSync?.syncing ? el('div', { class: 'small info-text', role: 'status' }, t('hostSyncInProgress'))
-    : syncFailures.length ? el('div', { class: 'small err-text', role: 'status' }, t('hostSyncFailed', { targets: syncFailures.join(', ') })) : null;
+  const syncNotice = hostSyncNotice(h, working);
 
   const modeItems = [
     ['agy-gateway', t('agyGatewayLabel')],
@@ -826,13 +820,16 @@ function hostCard(h) {
     const n = native[tool] || {};
     const active = !!n.active;
     const disabledByMissing = tool === 'agy' && !active && c?.ok && c.tools?.agy === false;
+    const wrongPort = active && n.port && n.port !== h.remotePort;
+    const warning = n.conflict || wrongPort;
     const sub = active
-      ? (n.model ? `${n.model}${n.changed ? ' · *' : ''}` : `:${n.port || h.remotePort}`)
+      ? (wrongPort ? t('nativeStale', { old: n.port, port: h.remotePort })
+        : n.conflict ? t('nativeChanged', { label }) : n.model || `:${n.port || h.remotePort}`)
       : t('modeLogin');
-    return el('div', { class: 'mode-card' + (active ? (n.changed ? ' is-gateway is-warn' : ' is-gateway') : '') },
+    return el('div', { class: 'mode-card' + (active ? (warning ? ' is-gateway is-warn' : ' is-gateway') : '') },
       el('div', { class: 'mode-meta' },
         el('div', { class: 'mode-title' },
-          el('span', { class: 'dot ' + (active ? (n.changed ? 'warn' : 'ok') : '') }),
+          el('span', { class: 'dot ' + (active ? (warning ? 'warn' : 'ok') : '') }),
           label),
         el('div', { class: 'mode-sub mono', title: sub }, sub),
       ),
@@ -968,6 +965,39 @@ function syncTargetLabel(key) {
   return target?.[1] ? t(target[1]) : key === 'opencode' ? 'OpenCode' : key;
 }
 
+function syncFailureText(record) {
+  // Older records only carry a code. Never display a raw key or an unfilled placeholder.
+  const text = t(record.code || 'syncTargetFailed', record.params);
+  return text === record.code || /\{\w+\}/.test(text) ? t('syncTargetFailed') : text;
+}
+
+function syncRetryButton(host, key, disabled) {
+  const operationKey = host.alias + ':sync-target:' + key;
+  const target = syncTargetLabel(key);
+  return el('button', { type: 'button', class: 'small', disabled: disabled || busy.has(operationKey),
+    'aria-label': t('syncRetryTarget') + ' · ' + host.alias + ' · ' + target,
+    onclick: () => act(operationKey, async () => {
+      const result = await api('POST', '/api/hosts/' + enc(host.alias) + '/sync-target', { target: key });
+      const hostResult = result.results?.[0];
+      if (!hostResult?.ok) throw new Error(hostResult?.error || t('syncTargetFailed'));
+      return hostResult;
+    }, t('syncRetryTargetDone', { alias: host.alias, target })) },
+    busy.has(operationKey) ? t('syncing') : t('syncRetryTarget'));
+}
+
+function hostSyncNotice(host, working) {
+  if (host.magpieSync?.syncing) return el('div', { class: 'small info-text', role: 'status' }, t('hostSyncInProgress'));
+  const failed = Object.entries(host.magpieSync?.targets || {}).filter(([, record]) => record.status === 'failed');
+  if (!failed.length) return null;
+  const [key, record] = failed[0];
+  const single = failed.length === 1;
+  return el('div', { class: 'row err-text', role: 'status', style: 'margin-top:10px' },
+    el('span', { class: 'grow' }, single ? syncTargetLabel(key) + ' · ' + syncFailureText(record)
+      : t('hostSyncFailed', { targets: failed.map(([name]) => syncTargetLabel(name)).join(', ') })),
+    single ? syncRetryButton(host, key, working)
+      : el('button', { type: 'button', class: 'small', onclick: () => activateView('sync') }, t('navSync')));
+}
+
 function renderSidebarHosts() {
   const box = $('sidebarHosts');
   const hosts = state.hosts || [];
@@ -1007,7 +1037,7 @@ function renderSyncDetails() {
   $('syncIssueCount').textContent = failures > 99 ? '99+' : String(failures);
   if (activeView !== 'sync') return;
   const signature = JSON.stringify([sync, state.settings.localPort, magpie.up, magpie.models?.length,
-    state.hosts.map(host => [host.alias, host.ssh, host.tunnel?.status, host.magpieSync, host.lastCheck?.tools]), LANG,
+    state.hosts.map(host => [host.alias, host.ssh, host.tunnel?.status, host.magpieSync, host.lastCheck?.tools, host.busy]), LANG,
     [...busy], Math.floor(Date.now() / 60000)]);
   if (signature === syncDetailsSignature) return;
   syncDetailsSignature = signature;
@@ -1039,22 +1069,13 @@ function renderSyncDetails() {
         const targetName = syncTargetLabel(key);
         const fingerprintValue = record?.fingerprint ? record.fingerprint.slice(0, 8) : '—';
         const detail = status === 'failed'
-          ? R(record.code || 'syncTargetFailed')
+          ? syncFailureText(record)
           : !record && key === 'agy' && host.lastCheck?.tools?.agy === false
             ? t('syncTargetNotEnabled')
             : record?.changed ? t('syncTargetChanged')
               : record ? t('syncTargetUnchanged') : t('syncTargetNoRecord');
-        const operationKey = host.alias + ':sync-target:' + key;
-        const retry = status === 'failed' ? el('button', { class: 'small', disabled: busy.has(operationKey) || host.magpieSync?.syncing || sync.syncing,
-          onclick: () => act(operationKey,
-            async () => {
-              const result = await api('POST', '/api/hosts/' + enc(host.alias) + '/sync-target', { target: key });
-              const hostResult = result.results?.[0];
-              if (!hostResult?.ok) throw new Error(hostResult?.error || t('syncTargetFailed'));
-              return hostResult;
-            },
-            t('syncRetryTargetDone', { alias: host.alias, target: targetName })) },
-          busy.has(operationKey) ? t('syncing') : t('syncRetryTarget')) : el('span', { class: 'muted small' }, '—');
+        const retry = status === 'failed' ? syncRetryButton(host, key, host.busy || host.magpieSync?.syncing || sync.syncing || busy.has('syncAll'))
+          : el('span', { class: 'muted small' }, '—');
         return el('tr', {},
           el('td', {}, el('span', { class: 'sync-agent-name' }, targetName), el('span', { class: 'sync-detail-note' }, detail)),
           el('td', {}, el('span', { class: 'sync-target-status ' + status }, syncStatusText(status))),
@@ -1093,7 +1114,7 @@ function renderSyncDetails() {
   activityBox.replaceChildren(...(activity.length ? activity.slice(0, 6).map(({ host, key, record }) => {
     const status = syncStatusText(record.status || 'waiting');
     const label = syncTargetLabel(key);
-    const text = record.status === 'failed' ? t('syncActivityTarget', { target: host + ' · ' + label, status: R(record.code || 'syncTargetFailed') })
+    const text = record.status === 'failed' ? t('syncActivityTarget', { target: host + ' · ' + label, status: syncFailureText(record) })
       : host + ' · ' + label + ' · ' + t(record.changed ? 'syncActivityChanged' : 'syncActivityChecked');
     return el('div', { class: 'sync-activity-item' },
       el('span', { class: 'sync-activity-mark' + (record.status === 'failed' ? ' failed' : '') }, record.status === 'failed' ? '!' : record.status === 'working' ? '…' : '✓'),
@@ -1129,7 +1150,7 @@ function renderHostCards() {
     const signature = JSON.stringify([host, state.settings.localPort, state.sync?.syncing, active, LANG, Math.floor(Date.now() / 30000)]);
     let entry = renderedHosts.get(host.alias);
     if (!entry || entry.signature !== signature) {
-      if (entry && entry.node.contains(document.activeElement)) { box.append(entry.node); continue; }
+      if (entry && entry.node.contains(document.activeElement) && document.activeElement.matches('input, select, textarea')) continue;
       const node = hostCard(host);
       if (entry) entry.node.replaceWith(node);
       else box.append(node);

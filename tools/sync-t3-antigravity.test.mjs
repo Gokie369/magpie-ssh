@@ -42,6 +42,11 @@ test('model IDs keep the original Magpie route and reject invalid or empty catal
 });
 
 test('catalog verification requires an exact Magpie ID set and ignores native Antigravity models', () => {
+  const unicode = 'cz/deepseek-v4.1-flash-官方';
+  const ids = normalizeModelIds([unicode, 'cz/deepseek-v4.1-flash']);
+  assert.equal(cacheMatches({ models: [{ slug: 'magpie/' + unicode }, { slug: 'magpie/cz/deepseek-v4.1-flash' }] }, ids), true);
+  assert.equal(cacheMatches({ models: [{ slug: 'magpie/' + unicode }, { slug: 'magpie/other' }] }, ids), false);
+  for (const id of ['模 型', '模型;cmd', '模型\n', '模'.repeat(129)]) assert.throws(() => normalizeModelIds([id]), /invalid model ID/);
   const expected = ['magpie/provider/model-a', 'magpie/provider/model-b'];
   assert.equal(cacheMatches({ models: [
     { slug: 'gemini-4-neon' }, { slug: expected[1] }, { slug: expected[0] },

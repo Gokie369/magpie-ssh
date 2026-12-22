@@ -18,6 +18,9 @@ _spec = importlib.util.spec_from_file_location("magpie_toml", os.path.join(os.pa
 toml = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(toml)
 
+# Python's Unicode \w covers letters, numbers and underscore, matching the panel.
+MODEL = re.compile(r"[\w./:\[\]-]{1,128}")
+
 
 def digest(raw):
     return hashlib.sha256(raw).hexdigest() if raw is not None else None
@@ -86,7 +89,7 @@ def codex_catalog(home, model, extra=None, metadata=None, codex_home=None, autho
     template = next((m for m in templates if m.get("slug") == base), None) or templates[0]
     candidates = [] if authoritative else [model]
     for slug in extra or []:
-        if isinstance(slug, str) and re.fullmatch(r"[A-Za-z0-9._/:\[\]-]{1,128}", slug):
+        if isinstance(slug, str) and MODEL.fullmatch(slug):
             candidates.append(slug)
     wanted = []
     for slug in candidates:
@@ -249,7 +252,7 @@ def restore_claude_managed_fields(current, original, record):
         current_settings = config.setdefault("modelSettings", {})
     if current_settings is not None:
         for model in model_names:
-            if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9._/:\[\]-]{1,128}", model):
+            if not isinstance(model, str) or not MODEL.fullmatch(model):
                 continue
             entry = current_settings.get(model)
             if entry is not None and not isinstance(entry, dict):
@@ -286,8 +289,16 @@ def codex_catalog_compatible(raw, record, codex_home):
     return codex_managed_hash(raw) == expected
 
 
+def claude_gateway_matches(raw, record):
+    env = load_json(raw).get("env")
+    return (isinstance(env, dict) and env.get("ANTHROPIC_BASE_URL") == "http://127.0.0.1:%s" % record.get("port")
+            and env.get("ANTHROPIC_AUTH_TOKEN") == "magpie" and "ANTHROPIC_API_KEY" not in env
+            and env.get("ANTHROPIC_MODEL") == record.get("model")
+            and env.get("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY") == "1")
+
+
 def claude_config(raw, port, model, window=None, windows=None, bypass=False,
-                  original_default_mode=None, restore_bypass=False):
+                  original_default_mode=None, restore_bypass=False, catalog_record=None):
     config = load_json(raw)
     try:
         window = max(100000, min(1000000, int(window)))
@@ -299,7 +310,7 @@ def claude_config(raw, port, model, window=None, windows=None, bypass=False,
         raise ValueError("Claude modelSettings must be an object")
     entries = {model: window}
     for name, value in (windows or {}).items():
-        if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9._/:\[\]-]{1,128}", name):
+        if isinstance(name, str) and MODEL.fullmatch(name):
             try:
                 value = int(value)
             except (TypeError, ValueError):
@@ -316,6 +327,14 @@ def claude_config(raw, port, model, window=None, windows=None, bypass=False,
     env = config.setdefault("env", {})
     if not isinstance(env, dict):
         raise ValueError("Claude env must be an object")
+    if catalog_record is not None:
+        # Claude's picker writes its own alias in "model". Only move our default.
+        if config.get("model") == catalog_record.get("model"):
+            config["model"] = model
+        env["ANTHROPIC_MODEL"] = model
+        if config == load_json(raw):
+            return raw
+        return (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     env.pop("ANTHROPIC_API_KEY", None)
     env.update({
         "ANTHROPIC_BASE_URL": "http://127.0.0.1:%d" % port,
@@ -363,9 +382,13 @@ def status(home, tool, state_dir, codex_home=None):
     model = record.get("model")
     if active and tool == "codex":
         model = toml.loads((raw or b"").decode("utf-8-sig")).get("model", model)
+    changed = bool(active and digest(raw) != record.get("appliedHash"))
+    conflict = changed and not (codex_catalog_compatible(raw, record, codex_home) if tool == "codex"
+                                else claude_gateway_matches(raw, record))
     return {
         "active": bool(active),
-        "changed": bool(active and digest(raw) != record.get("appliedHash")),
+        "changed": changed,
+        "conflict": conflict,
         "canRestore": bool(active and digest(raw) == record.get("appliedHash")),
         "file": file,
         "port": record.get("port") if active else None,
@@ -450,15 +473,16 @@ def dispatch(request, home=None):
         record = load_json(read_bytes(record_file))
         if not record.get("active"):
             return {"skipped": True, "native": status(home, "claude", state_dir, codex_home)}
-        if digest(raw) != record.get("appliedHash") and not request.get("force"):
+        edited = digest(raw) != record.get("appliedHash")
+        if edited and not claude_gateway_matches(raw, record):
             raise ValueError("Configuration changed after activation; refusing Claude catalog update")
         models = list(dict.fromkeys(request.get("extra") or []))
-        if any(not isinstance(m, str) or not re.fullmatch(r"[A-Za-z0-9._/:\[\]-]{1,128}", m) for m in models):
+        if any(not isinstance(m, str) or not MODEL.fullmatch(m) for m in models):
             raise ValueError("Invalid model")
         current_model = record.get("model") or ""
         fallback_model = request.get("model") or ""
         model = current_model if (current_model and (not models or current_model in models)) else (fallback_model or (models[0] if models else current_model))
-        if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9._/:\[\]-]{1,128}", model):
+        if not isinstance(model, str) or not MODEL.fullmatch(model):
             raise ValueError("Invalid model")
         port = record.get("port")
         if not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65535:
@@ -469,13 +493,18 @@ def dispatch(request, home=None):
             window = int(limits.get("context")) or window
         except (TypeError, ValueError):
             pass
-        bypass = bool(record.get("bypassApplied"))
-        updated = claude_config(raw, port, model, window, request.get("windows"), bypass,
-                                record.get("originalDefaultMode"), False)
+        updated = claude_config(raw, port, model, window, request.get("windows"), catalog_record=record)
         changed = updated != raw
         if changed:
+            if read_bytes(file) != raw:
+                raise ValueError("Configuration changed after activation; refusing concurrent Claude update")
             atomic_write(file, updated)
-            record.update({"appliedHash": digest(updated), "model": model})
+            # Keep the restore guard if we merged into an externally edited file.
+            if not edited:
+                record["appliedHash"] = digest(updated)
+            managed = set(record.get("managedModels") or [current_model])
+            managed.update(name for name in (request.get("windows") or {}) if MODEL.fullmatch(name))
+            record.update({"model": model, "managedModels": sorted(managed | {model})})
             atomic_write(record_file, json.dumps(record).encode("utf-8"))
         return {"changed": changed, "model": model, "count": len(models),
                 "native": status(home, "claude", state_dir, codex_home)}
@@ -493,7 +522,7 @@ def dispatch(request, home=None):
         if record.get("active") and not codex_catalog_compatible(raw, record, codex_home):
             raise ValueError("Configuration changed after activation; refusing catalog update")
         model = parsed.get("model") or model
-        if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9._/:\[\]-]{1,128}", model):
+        if not isinstance(model, str) or not MODEL.fullmatch(model):
             raise ValueError("Invalid model")
         catalog = os.path.join(codex_home, "magpie-models.json")
         updated = raw
@@ -573,7 +602,7 @@ def dispatch(request, home=None):
     model = request.get("model", "")
     if not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65535:
         raise ValueError("Invalid port")
-    if not re.fullmatch(r"[A-Za-z0-9._/:\[\]-]{1,128}", model):
+    if not isinstance(model, str) or not MODEL.fullmatch(model):
         raise ValueError("Invalid model")
     if record.get("active") and not force:
         # Reapply after model/port changes from the original snapshot, not from prior generated TOML.
@@ -628,7 +657,7 @@ def dispatch(request, home=None):
         managed_models = set(record.get("managedModels") or [])
         managed_models.add(model)
         for name in (request.get("windows") or {}):
-            if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9._/:\[\]-]{1,128}", name):
+            if isinstance(name, str) and MODEL.fullmatch(name):
                 managed_models.add(name)
         record["managedModels"] = sorted(managed_models)
     # Save recoverable metadata first; a failed config write is detected as a hash conflict.

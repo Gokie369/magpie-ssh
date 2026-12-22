@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const PREFIX = 'magpie/';
-const MODEL_ID = /^[A-Za-z0-9._/:[\]-]{1,128}$/;
+const MODEL_ID = /^[\p{L}\p{N}._/:[\]-]{1,128}$/u;
 
 export function normalizeModelIds(values) {
   if (!Array.isArray(values) || values.length === 0 || values.length > 10000) throw new Error('Magpie returned no models or an invalid model list.');
@@ -25,9 +25,13 @@ export function isManagedProvider(settings, home = os.homedir()) {
   return path.resolve(configuredPath) === path.resolve(home, '.t3', 'tools', 'antigravity-magpie', 'bin', 'agy');
 }
 
+function cachedMagpieIds(cache) {
+  if (!Array.isArray(cache?.models)) return [];
+  return cache.models.map(model => model?.slug).filter(id => typeof id === 'string' && id.startsWith(PREFIX)).sort();
+}
+
 export function cacheMatches(cache, expectedIds) {
-  if (!Array.isArray(cache?.models)) return false;
-  const actual = cache.models.map(model => model?.slug).filter(id => typeof id === 'string' && id.startsWith(PREFIX)).sort();
+  const actual = cachedMagpieIds(cache);
   return actual.length === expectedIds.length && actual.every((id, index) => id === expectedIds[index]);
 }
 
@@ -97,6 +101,8 @@ async function refreshProvider(baseUrl, token) {
   const ticketResponse = await fetch(apiUrl, {
     method: 'POST', headers: { Authorization: 'Bearer ' + token },
     signal: AbortSignal.timeout(15000),
+  }).catch(() => {
+    throw Object.assign(new Error('Could not reach the remote T3 service.'), { reason: 'service-unavailable' });
   });
   if (!ticketResponse.ok) throw new Error('T3 rejected the temporary refresh session (HTTP ' + ticketResponse.status + ').');
   const ticket = (await ticketResponse.json()).ticket;
@@ -154,14 +160,22 @@ async function main() {
   if (revoked.error || revoked.status !== 0) throw new Error('T3 refresh completed, but its temporary session could not be revoked.');
 
   const refreshed = readJson(cacheFile);
-  if (refreshed?.status !== 'ready' || !cacheMatches(refreshed, expectedIds)) throw new Error('T3 connected, but its cached Magpie model list did not match the local list.');
+  if (refreshed?.status !== 'ready') {
+    throw Object.assign(new Error('T3 Antigravity cache is not ready.'), { reason: 'cache-not-ready' });
+  }
+  if (!cacheMatches(refreshed, expectedIds)) {
+    throw Object.assign(new Error('T3 cached Magpie model IDs differ from the local list.'), {
+      reason: 'catalog-mismatch', modelCount: cachedMagpieIds(refreshed).length,
+    });
+  }
   writeState(stateFile, { catalogHash: request.catalogHash, modelIds: expectedIds, syncedAt: new Date().toISOString() });
   process.stdout.write(JSON.stringify({ status: 'refreshed', modelCount: expectedIds.length }) + '\n');
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch(error => {
-    process.stdout.write(JSON.stringify({ status: 'failed', error: String(error.message || error).slice(0, 500) }) + '\n');
+    process.stdout.write(JSON.stringify({ status: 'failed', reason: error.reason, modelCount: error.modelCount,
+      error: String(error.message || error).slice(0, 500) }) + '\n');
     process.exitCode = 1;
   });
 }

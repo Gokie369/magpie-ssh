@@ -459,6 +459,41 @@ function nativeRequest(script) {
   return JSON.parse(Buffer.from(script.match(/echo '([A-Za-z0-9+/=]+)' \| base64 -d > "\$d\/request"/)[1], 'base64').toString());
 }
 
+test('Codex sync uses gateway-specific efforts and sees changes even when every model ID is unchanged', async () => {
+  const host = app.getHost('test-host'), original = { ...host }, previousFetch = global.fetch;
+  const selection = { alias: host.alias, target: 'codex' };
+  const id = 'codex/gpt-6.3-astra';
+  const levels = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+  const requests = [];
+  global.fetch = async (url, options) => {
+    assert.match(options.headers['User-Agent'], /^codex_cli_rs/);
+    return { ok: true, json: async () => ({ data: [
+      { id, supported_reasoning_levels: levels.map(effort => ({ effort })), reasoning_levels: ['low'] },
+      { id: 'other', reasoning_levels: ['max'] }, { id: 'plain', reasoning: false }, { id: 'unknown' },
+    ] }) };
+  };
+  try {
+    remoteReply = script => {
+      const request = nativeRequest(script);
+      if (request.action === 'catalog') requests.push(request.codexLevels);
+      return { out: JSON.stringify({ ok: true, data: request.action === 'catalog'
+        ? { changed: false } : { restarted: true, verified: true, modelCount: 4 } }) };
+    };
+    await app.syncAllMagpie('auto', selection);
+    assert.deepEqual(requests, [{ [id]: levels, other: ['max'], plain: [] }]);
+    levels.push('persistent');
+    await app.syncAllMagpie('auto', selection);
+    await app.syncAllMagpie('auto', selection);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests[1][id], levels);
+    await app.restartCodexDaemon(host.alias);
+    assert.deepEqual(requests[2], requests[1]);
+  } finally {
+    for (const key of Object.keys(host)) delete host[key]; Object.assign(host, original);
+    global.fetch = previousFetch; remoteReply = null;
+  }
+});
+
 test('catalog sync trusts remote activation, refreshes selected models and exposes its operation lock', async () => {
   const host = app.getHost('test-host'), original = { ...host }, settings = { ...app.data().settings }, previousFetch = global.fetch;
   const batchBefore = nativeBatchCalls;
@@ -649,6 +684,45 @@ test('managed-field sync conflicts refresh stale status without force or a succe
     assert.equal(retry.results[0].ok, true);
     assert.deepEqual(actions, ['catalog'], 'automatic retry runs only the failed target');
   } finally {
+    for (const key of Object.keys(host)) delete host[key]; Object.assign(host, original);
+    app.data().settings = settings; global.fetch = previousFetch; remoteReply = null;
+  }
+});
+
+test('Claude verification failure schedules bounded trigger retries and stores only verified counts', async () => {
+  const host = app.getHost('test-host'), original = { ...host }, settings = { ...app.data().settings };
+  const previousFetch = global.fetch, previousTimeout = global.setTimeout;
+  const selection = { alias: host.alias, target: 'claude' };
+  const delays = [];
+  let reply = { ok: false, errorCode: 'claude-cache', error: 'incomplete' };
+  try {
+    Object.assign(app.data().settings, { autoSyncMagpie: true, magpieSyncMode: 'trigger' });
+    Object.defineProperty(app.server, 'listening', { value: true, configurable: true });
+    global.fetch = async () => ({ ok: true, json: async () => ({ data: [{ id: 'm' }] }) });
+    global.setTimeout = (fn, delay, ...args) => {
+      if (![31000, 90000, 300000].includes(delay)) return previousTimeout(fn, delay, ...args);
+      delays.push(delay);
+      return { run: fn };
+    };
+    remoteReply = script => {
+      assert.equal(nativeRequest(script).action, 'claude-catalog');
+      return { out: JSON.stringify(reply) };
+    };
+    await app.syncAllMagpie('auto', selection);
+    assert.equal(host.magpieSync.targets.claude.code, 'claudeCacheFailed');
+    await app.syncAllMagpie('auto', selection);
+    assert.deepEqual(delays, [31000]);
+    reply = { ok: true, data: { count: 1, cacheCount: null } };
+    await app.syncAllMagpie('auto', selection);
+    assert.equal(host.magpieSync.targets.claude.cacheCount, null);
+    delete host.magpieSync.targets.claude.cacheCount;
+    reply = { ok: true, data: { count: 1, cacheCount: 1 } };
+    await app.syncAllMagpie('auto', selection);
+    assert.equal(host.magpieSync.targets.claude.cacheCount, 1);
+  } finally {
+    delete app.server.listening;
+    global.setTimeout = previousTimeout;
+    app.updateSettings({ autoSyncMagpie: false });
     for (const key of Object.keys(host)) delete host[key]; Object.assign(host, original);
     app.data().settings = settings; global.fetch = previousFetch; remoteReply = null;
   }

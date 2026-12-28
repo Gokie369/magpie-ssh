@@ -150,6 +150,14 @@ class DaemonTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, '1 missing, 1 extra'):
             self.restart()
 
+    def test_matching_ids_with_stale_reasoning_efforts_fail_verification(self):
+        self.catalog.write_text(json.dumps({'models': [{'slug': 'first', 'supported_reasoning_levels': [
+            {'effort': 'max'}, {'effort': 'ultra'}, {'effort': 'persistent'}]}]}))
+        self.rpc.call.side_effect = [{'config': self.config}, {'data': [{'model': 'first',
+            'supportedReasoningEfforts': [{'reasoningEffort': 'max'}]}]}]
+        with self.assertRaisesRegex(RuntimeError, 'reasoning effort mismatch for first'):
+            self.restart()
+
     def test_stale_user_model_is_detected_before_catalog_check(self):
         self.rpc.call.side_effect = [{'config': dict(self.config, model='old-selection')}]
         with self.assertRaisesRegex(RuntimeError, 'selected configuration'):

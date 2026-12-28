@@ -85,6 +85,8 @@ claude --model <magpie-model-id>
 
 ### Codex
 
+- 在 Codex 0.180.0 中，输入 `/model` 并选择 `codex/gpt-6.3-astra`。Persistent 在第一层推理菜单，Ultra 在 **More reasoning…** 子菜单。按 `s` 只对当前会话生效，按回车设为默认值。
+- 面板按模型同步 Magpie 提供的 Codex 专用推理档位，并检查远端 Codex 版本支持的档位。刷新托管后台后，面板会逐项核对模型 ID 和推理档位。
 - 保留原来的 `model_provider` ID，因此已有 Codex 会话仍属于原来的 provider/history 列表。
 - 把该 provider 指向 `http://127.0.0.1:<远程端口>/v1`，使用 Responses API 和本地占位 bearer token。真实上游凭据仍保留在 Windows 本机的 magpie 中。
 - 写入 `~/.codex/magpie-models.json`，通过 `model_catalog_json` 注册实时 magpie 模型和可用的思考程度，之后可以在 `/model` 中选择。
@@ -98,6 +100,10 @@ claude --model <magpie-model-id>
 Codex 配置通过完整 TOML 解析器读取，写入前校验编辑后的语义。支持多行字符串、带引号和点分键、内联表，并保留无关语句的原始文本。Python 3.11+ 使用 `tomllib`，旧版本使用随工具附带、未修改的 Tomli 2.0.1 源码和许可证。
 
 ### Claude Code
+
+同步详情中的模型数来自远端 Claude Code 的网关缓存。面板通过隧道读取 Claude 可用的模型别名，逐项比对 ID 和显示名称，只更新绑定当前网关的已有缓存。如果尚未生成缓存，请先启动一次 Claude Code，再执行同步。已打开的会话若仍显示旧列表，重新打开该会话即可。
+
+目录不完整或出现重复 ID 时保留旧缓存。开启自动同步并选择触发模式后，同步失败最多追加三次重试，夜间暂停规则照常生效。
 
 - 修改 `~/.claude/settings.json`，写入远程 magpie 地址、模型和认证 token。
 - 新安装默认关闭 `bypassPermissions`。只有在确认服务器和项目可信时，才在“设置”里开启；它会跳过 Claude Code 的权限确认，安全风险较高。

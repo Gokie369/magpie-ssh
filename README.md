@@ -85,6 +85,8 @@ No `codex-magpie` or `claude-magpie` wrapper is installed.
 
 ### Codex
 
+- In Codex 0.180.0, open `/model` and choose `codex/gpt-6.3-astra`. Persistent appears in the first reasoning menu. Open **More reasoning…** to find Ultra. Press `s` to use the selection for this session or Enter to make it the default.
+- The panel syncs Codex-specific efforts per model from Magpie and checks support in the installed Codex version. After refreshing the managed daemon, it verifies each model ID and its reasoning efforts.
 - The panel keeps the existing `model_provider` ID so existing Codex conversations remain in the same provider/history list.
 - It redirects that provider to `http://127.0.0.1:<remote-port>/v1`, uses the Responses API, and uses a local placeholder bearer token. Real upstream credentials stay on the Windows magpie instance.
 - It writes `~/.codex/magpie-models.json` and registers it through `model_catalog_json`, allowing `/model` to list the live magpie models and their available reasoning levels.
@@ -98,6 +100,10 @@ Each server card also has a **Codex home** field. Leave it blank to discover the
 Codex configuration uses a complete TOML parser and validates the edited document before writing. Multiline strings, quoted and dotted keys, inline tables and unrelated settings are supported; unrelated statements keep their original text. Python 3.11+ uses `tomllib`; older versions use the included, unmodified Tomli 2.0.1 source and license.
 
 ### Claude Code
+
+Sync details show the verified model count from the remote Claude Code gateway cache. The panel compares Claude-compatible IDs and display names over the tunnel and updates only an existing cache for that gateway. If no cache exists, start Claude Code once and sync again. Reopen an existing session if it still shows the previous list.
+
+Incomplete catalogs and duplicate IDs leave the previous cache intact. With automatic sync in trigger mode, failures get up to three retries subject to quiet hours.
 
 - It updates `~/.claude/settings.json` with the remote magpie URL, model, and authentication token.
 - The **bypassPermissions** option is off by default in a fresh installation. Enable it in Settings only for servers and projects you trust; it skips Claude Code permission prompts and is a significant security tradeoff.

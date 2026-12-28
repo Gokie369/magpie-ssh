@@ -13,6 +13,47 @@ spec.loader.exec_module(native)
 
 
 class CatalogTests(unittest.TestCase):
+    def test_claude_cache_reconciles_aliases_and_preserves_selection(self):
+        models = [{'id': 'anthropic/magpie-%d' % i, 'display_name': 'Model %d' % i} for i in range(88)]
+        with tempfile.TemporaryDirectory() as home, patch.object(native, 'discover_claude_models', return_value=models) as discovery:
+            native.dispatch({'action': 'apply', 'tool': 'claude', 'port': 3425, 'model': 'raw-0'}, home)
+            cfg = Path(home) / '.claude/settings.json'
+            settings = json.loads(cfg.read_bytes())
+            settings['model'] = models[5]['id']
+            cfg.write_text(json.dumps(settings), encoding='utf8')
+            cache = cfg.parent / 'cache/gateway-models.json'
+            cache.parent.mkdir()
+            request = {'action': 'claude-catalog', 'extra': ['raw-%d' % i for i in range(88)]}
+            self.assertIsNone(native.dispatch(request, home)['cacheCount'])
+            self.assertFalse(cache.exists())
+            cache.write_text(json.dumps({'baseUrl': 'http://127.0.0.1:3425', 'models': models[:85]}))
+            result = native.dispatch(request, home)
+            self.assertEqual(result['cacheCount'], 88)
+            self.assertTrue(result['cacheChanged'])
+            self.assertEqual(json.loads(cache.read_bytes())['models'], models)
+            self.assertEqual(json.loads(cfg.read_bytes())['model'], models[5]['id'])
+            discovery.return_value = models[::-1]
+            with patch.object(native, 'atomic_write', side_effect=AssertionError('unexpected rewrite')):
+                self.assertFalse(native.dispatch(request, home)['cacheChanged'])
+            discovery.return_value = models[:-1] + [{'id': 'claude-new'}]
+            self.assertTrue(native.dispatch(request, home)['cacheChanged'])
+            self.assertEqual(json.loads(cache.read_bytes())['models'][-1]['id'], 'claude-new')
+
+    def test_claude_cache_rejects_partial_duplicate_and_foreign_catalogs(self):
+        with tempfile.TemporaryDirectory() as home, patch.object(native, 'discover_claude_models') as discovery:
+            cache = Path(home) / '.claude/cache/gateway-models.json'
+            cache.parent.mkdir(parents=True)
+            original = b'{"baseUrl":"http://127.0.0.1:3425","models":[{"id":"claude-old"}]}'
+            cache.write_bytes(original)
+            self.assertEqual(native.sync_claude_cache(home, 3426, 2), (None, False))
+            self.assertEqual(native.sync_claude_cache(home, 3425, 0), (None, False))
+            discovery.assert_not_called()
+            for count in (1, 2):
+                discovery.return_value = [{'id': 'claude-new'}] * count
+                with self.assertRaises(ValueError):
+                    native.sync_claude_cache(home, 3425, 2)
+                self.assertEqual(cache.read_bytes(), original)
+
     def test_unicode_routes_round_trip_through_native_catalogs_and_settings(self):
         model = 'cz/deepseek-v4.1-flash-官方'
         template = type('Result', (), {'stdout': json.dumps({'models': [{'slug': 'template'}]})})()
@@ -339,6 +380,50 @@ name = "keep"
             self.assertNotIn('defaultMode', config['permissions'])
             self.assertEqual(config['permissions']['allow'], ['Read'])
             self.assertEqual(config['env']['ANTHROPIC_BASE_URL'], 'http://127.0.0.1:3425')
+
+    def test_codex_live_efforts_override_opencode_per_route_on_apply_and_sync(self):
+        full = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
+        route = 'codex/gpt-6.3-astra'
+        other = 'other/gpt-6.3-astra'
+        template = {'slug': 'gpt-6.3-astra', 'default_reasoning_level': 'medium',
+                    'supported_reasoning_levels': [{'effort': x, 'description': 'hint ' + x} for x in full]}
+        proc = type('Result', (), {'stdout': json.dumps({'models': [template]})})()
+        with tempfile.TemporaryDirectory() as home, patch.object(native.subprocess, 'run', return_value=proc):
+            request = {'action': 'apply', 'tool': 'codex', 'model': route, 'port': 3425,
+                       'extra': [route, other, 'no-reasoning'],
+                       'metadata': {route: {'variants': {x: {} for x in full[:5]}}},
+                       'codexLevels': {route: full, other: ['high', 'high', 'max'], 'no-reasoning': []}}
+            native.dispatch(request, home)
+            path = Path(home) / '.codex/magpie-models.json'
+            def read():
+                return {m['slug']: m for m in json.loads(path.read_bytes())['models']}
+            first = read()
+            self.assertEqual(first[route]['supported_reasoning_levels'], template['supported_reasoning_levels'])
+            self.assertEqual(first[route]['default_reasoning_level'], 'medium')
+            self.assertEqual([x['effort'] for x in first[other]['supported_reasoning_levels']], ['high', 'max'])
+            self.assertEqual(first[other]['default_reasoning_level'], 'high')
+            self.assertEqual(first['no-reasoning']['supported_reasoning_levels'], [])
+            self.assertIsNone(first['no-reasoning']['default_reasoning_level'])
+            request.update(action='catalog', authoritative=True)
+            self.assertFalse(native.dispatch(request, home)['changed'])
+            request['codexLevels'][route] = full[:-1]
+            self.assertTrue(native.dispatch(request, home)['changed'])
+            self.assertEqual([x['effort'] for x in read()[route]['supported_reasoning_levels']], full[:-1])
+
+    def test_running_legacy_panel_can_complete_only_an_exact_bundled_preset(self):
+        base = ['low', 'medium', 'high', 'xhigh', 'max']
+        full = base + ['ultra', 'persistent']
+        variants = {x: {} for x in base}
+        variants['high-fast'] = {'reasoningEffort': 'high'}
+        for matched, live, expected in [(True, None, full), (False, None, base), (True, base, base)]:
+            entry = {'supported_reasoning_levels': [{'effort': level} for level in full]}
+            native.codex_reasoning(entry, variants, live, matched, set(full))
+            self.assertEqual([item['effort'] for item in entry['supported_reasoning_levels']], expected)
+
+    def test_codex_does_not_emit_advanced_efforts_unknown_to_the_installed_cli(self):
+        entry = {'supported_reasoning_levels': [{'effort': 'max', 'description': 'Max'}]}
+        native.codex_reasoning(entry, None, ['max', 'ultra', 'persistent'], True, {'max'})
+        self.assertEqual([level['effort'] for level in entry['supported_reasoning_levels']], ['max'])
 
     def test_catalog_does_not_inherit_another_models_context_or_empty_reasoning_default(self):
         with tempfile.TemporaryDirectory() as home:

@@ -1068,7 +1068,9 @@ function renderSyncDetails() {
         const status = record?.status || 'waiting';
         const targetName = syncTargetLabel(key);
         const fingerprintValue = record?.fingerprint ? record.fingerprint.slice(0, 8) : '—';
-        const detail = status === 'failed'
+        const detail = key === 'claude' && status === 'done'
+          ? record.cacheCount == null ? t('claudeCacheUnknown') : t('claudeCacheVerified', { count: record.cacheCount })
+          : status === 'failed'
           ? syncFailureText(record)
           : !record && key === 'agy' && host.lastCheck?.tools?.agy === false
             ? t('syncTargetNotEnabled')

@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 _spec = importlib.util.spec_from_file_location("magpie_toml", os.path.join(os.path.dirname(__file__), "tools/toml-config.py"))
 toml = importlib.util.module_from_spec(_spec)
@@ -66,7 +67,37 @@ def permission_default_mode(value):
     return permissions.get("defaultMode") if isinstance(permissions, dict) else None
 
 
-def codex_catalog(home, model, extra=None, metadata=None, codex_home=None, authoritative=False):
+CODEX_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+
+
+def codex_reasoning(entry, variants, live_levels, matched, supported):
+    hints = {item["effort"]: item for item in entry.get("supported_reasoning_levels", [])}
+    # Explicit lists, including an empty list, take precedence over client defaults.
+    if live_levels is not None:
+        candidates = live_levels
+    elif isinstance(variants, dict):
+        candidates = [opts.get("reasoningEffort", name) for name, opts in variants.items()
+                      if isinstance(opts, dict)]
+        # Older panels send only OpenCode variants. Complete a matching Codex
+        # preset only when the entire ordinary range agrees with the bundled model.
+        standard = [x for x in hints if x not in ("ultra", "persistent")]
+        if matched and "max" in standard and set(candidates) == set(standard):
+            candidates = list(hints)
+    else:
+        candidates = [level for level in hints if matched or level not in ("ultra", "persistent")]
+    levels = []
+    for effort in candidates:
+        if effort not in CODEX_EFFORTS or effort in levels:
+            continue
+        if effort in ("ultra", "persistent") and effort not in supported:
+            continue
+        levels.append(effort)
+    entry["supported_reasoning_levels"] = [hints.get(x, {"effort": x, "description": x}) for x in levels]
+    if entry.get("default_reasoning_level") not in levels:
+        entry["default_reasoning_level"] = levels[0] if levels else None
+
+
+def codex_catalog(home, model, extra=None, metadata=None, codex_home=None, authoritative=False, codex_levels=None):
     """Register magpie model ids so Codex's /model picker can select them."""
     try:
         proc = subprocess.run(
@@ -85,8 +116,8 @@ def codex_catalog(home, model, extra=None, metadata=None, codex_home=None, autho
                 templates = json.load(handle).get("models", [])
         except Exception:
             raise ValueError("Cannot load Codex model schema; catalog unchanged")
-    base = model.split("/")[-1]
-    template = next((m for m in templates if m.get("slug") == base), None) or templates[0]
+    by_slug = {m["slug"]: m for m in templates if m.get("slug")}
+    supported = {level["effort"] for m in templates for level in m.get("supported_reasoning_levels", [])}
     candidates = [] if authoritative else [model]
     for slug in extra or []:
         if isinstance(slug, str) and MODEL.fullmatch(slug):
@@ -97,7 +128,8 @@ def codex_catalog(home, model, extra=None, metadata=None, codex_home=None, autho
             wanted.append(slug)
     entries = []
     for priority, slug in enumerate(wanted):
-        entry = copy.deepcopy(template)
+        template = by_slug.get(slug) or by_slug.get(slug.rsplit("/", 1)[-1])
+        entry = copy.deepcopy(template or templates[0])
         entry["slug"] = slug
         entry["display_name"] = slug + " (magpie)"
         entry["description"] = "Routed through the local magpie gateway"
@@ -107,20 +139,7 @@ def codex_catalog(home, model, extra=None, metadata=None, codex_home=None, autho
         info = (metadata or {}).get(slug, {})
         if not isinstance(info, dict):
             info = {}
-        variants = info.get("variants")
-        levels = []
-        if isinstance(variants, dict):
-            for variant, options in variants.items():
-                if not isinstance(options, dict):
-                    continue
-                effort = options.get("reasoningEffort", variant)
-                if effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra") and effort not in levels:
-                    levels.append(effort)
-        if levels:
-            entry["supported_reasoning_levels"] = [{"effort": x, "description": x} for x in levels]
-            entry["default_reasoning_level"] = levels[0]
-        # Without local metadata, keep the template's valid reasoning hints, but
-        # never inherit another model's context window.
+        codex_reasoning(entry, info.get("variants"), (codex_levels or {}).get(slug), template is not None, supported)
         limits = info.get("limit")
         context = limits.get("context") if isinstance(limits, dict) else None
         try:
@@ -287,6 +306,71 @@ def codex_catalog_compatible(raw, record, codex_home):
         expected = codex_managed_hash(codex_config(source, record["port"], record["model"],
                                                    os.path.join(codex_home, "magpie-models.json")))
     return codex_managed_hash(raw) == expected
+
+
+class ClaudeCacheError(ValueError):
+    code = "claude-cache"
+
+
+def discover_claude_models(port):
+    # Magpie exposes Claude-compatible aliases only for Claude CLI requests.
+    import http.client
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        connection.request("GET", "/v1/models?limit=1000", headers={
+            "User-Agent": "claude-cli/2.1.354 (external, cli)",
+            "Authorization": "Bearer magpie", "anthropic-version": "2023-06-01",
+        })
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError("Claude model discovery failed (HTTP %s)" % response.status)
+        limit = 16 * 1024 * 1024
+        raw = response.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError("Oversized Claude catalog")
+        payload = json.loads(raw)
+    finally:
+        connection.close()
+    if not isinstance(payload, dict) or payload.get("has_more") or not isinstance(payload.get("data"), list):
+        raise ValueError("Incomplete Claude gateway catalog")
+    models = []
+    for item in payload["data"]:
+        name = item.get("id") if isinstance(item, dict) else None
+        if not isinstance(name, str) or not MODEL.fullmatch(name) or not re.search("claude|anthropic", name, re.I):
+            raise ValueError("Invalid Claude gateway model alias")
+        models.append({key: item[key] for key in ("id", "display_name", "description")
+                       if isinstance(item.get(key), str) and item[key]})
+    return models
+
+
+def sync_claude_cache(home, port, expected_count):
+    # Only maintain an existing Claude cache bound to this exact tunnel.
+    directory = os.path.join(home, ".claude", "cache")
+    file = os.path.join(directory, "gateway-models.json")
+    if os.path.realpath(directory) != os.path.abspath(directory) or os.path.islink(file):
+        return None, False
+    raw = read_bytes(file)
+    if raw is None:
+        return None, False
+    cache = load_json(raw)
+    if cache.get("baseUrl") != "http://127.0.0.1:%d" % port or not isinstance(cache.get("models"), list):
+        return None, False
+    if not expected_count:
+        return None, False
+    models = discover_claude_models(port)
+    if len(models) != expected_count or len({item["id"] for item in models}) != expected_count:
+        raise ValueError("Claude gateway model count differs from Magpie; previous cache retained")
+    previous = cache["models"]
+    if (len(previous) == len(models) and all(isinstance(m, dict) and isinstance(m.get("id"), str) for m in previous)
+            and {m["id"]: m for m in previous} == {m["id"]: m for m in models}):
+        return len(models), False
+    if read_bytes(file) != raw:
+        raise ValueError("Claude updated its cache concurrently; retry sync")
+    cache.update(models=models, fetchedAt=int(time.time() * 1000))
+    atomic_write(file, json.dumps(cache, ensure_ascii=False).encode("utf-8"))
+    if load_json(read_bytes(file)).get("models") != models:
+        raise ValueError("Claude model cache verification failed")
+    return len(models), True
 
 
 def claude_gateway_matches(raw, record):
@@ -506,7 +590,12 @@ def dispatch(request, home=None):
             managed.update(name for name in (request.get("windows") or {}) if MODEL.fullmatch(name))
             record.update({"model": model, "managedModels": sorted(managed | {model})})
             atomic_write(record_file, json.dumps(record).encode("utf-8"))
-        return {"changed": changed, "model": model, "count": len(models),
+        try:
+            cache_count, refreshed = sync_claude_cache(home, port, len(models))
+        except Exception as error:
+            raise ClaudeCacheError("Claude gateway cache verification failed: %s" % error) from error
+        return {"changed": changed or refreshed, "model": model, "count": len(models),
+                "cacheCount": cache_count, "cacheChanged": refreshed,
                 "native": status(home, "claude", state_dir, codex_home)}
     if action == "catalog":
         state_dir = state_directory(home, "codex", codex_home)
@@ -540,7 +629,7 @@ def dispatch(request, home=None):
                 raise ValueError("Configuration changed after activation; refusing config migration")
         previous = read_bytes(catalog)
         catalog = codex_catalog(home, model, request.get("extra"), request.get("metadata"), codex_home,
-                                request.get("authoritative", False))
+                                request.get("authoritative", False), request.get("codexLevels"))
         if record.get("active") and updated != raw:
             if read_bytes(file) != raw:
                 raise ValueError("Configuration changed after activation; refusing concurrent config migration")
@@ -647,7 +736,8 @@ def dispatch(request, home=None):
     elif raw is not None:
         rolling_backup(file, raw)
     if tool == "codex":
-        codex_catalog(home, model, request.get("extra"), request.get("metadata"), codex_home)
+        codex_catalog(home, model, request.get("extra"), request.get("metadata"), codex_home,
+                      codex_levels=request.get("codexLevels"))
     record["bypassApplied"] = tool == "claude" and bypass
     record.update({"active": True, "appliedHash": digest(updated), "port": port, "model": model})
     if tool == "codex":

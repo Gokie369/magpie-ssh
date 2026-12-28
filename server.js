@@ -771,7 +771,11 @@ async function magpieStatus(force = true) {
   if (!force && magpieStatusCache) return magpieStatusCache;
   let result;
   try {
-    const res = await fetch(`http://127.0.0.1:${data.settings.localPort}/v1/models`, { signal: AbortSignal.timeout(4000) });
+    // Magpie's generic inventory omits Codex-only efforts. Keep the regular
+    // /v1/models format so the same probe supplies the model IDs for all agents.
+    const res = await fetch(`http://127.0.0.1:${data.settings.localPort}/v1/models`, {
+      headers: { 'User-Agent': 'codex_cli_rs/magpie-ssh' }, signal: AbortSignal.timeout(4000),
+    });
     if (!res.ok) result = { up: false, error: 'HTTP ' + res.status };
     else {
       const j = await res.json();
@@ -779,7 +783,12 @@ async function magpieStatus(force = true) {
       else {
         const catalog = normalizedMagpieCatalog(j.data);
         const stableCatalog = catalog.slice().sort((a, b) => a.id.localeCompare(b.id));
-        result = { up: true, models: [...new Set(catalog.map(model => model.id))], catalogHash: hashText(JSON.stringify(stableCatalog)) };
+        const codexLevels = Object.fromEntries(catalog.flatMap(model => {
+          const levels = model.supported_reasoning_levels.length ? model.supported_reasoning_levels : model.reasoning_levels;
+          return levels.length || model.reasoning === false ? [[model.id, levels]] : [];
+        }));
+        result = { up: true, models: [...new Set(catalog.map(model => model.id))], codexLevels,
+          catalogHash: hashText(JSON.stringify(stableCatalog)) };
       }
     }
   } catch (e) { result = { up: false, error: e.name === 'TimeoutError' ? 'timeout' : e.message }; }
@@ -950,6 +959,7 @@ async function magpieFingerprint(status) {
     modelCount: models.length,
     models,
     catalogHash: st.up ? st.catalogHash : '',
+    codexLevels: st.codexLevels,
     hash: hashText(files.join('|') + '|' + models.join('\n') + '|' + (st.up ? st.catalogHash : '')),
     at: Date.now(),
   };
@@ -966,6 +976,24 @@ let lastSyncAttempt = { hash: '', at: 0 };
 const MAGPIE_QUIET_START_HOUR = 23;
 const MAGPIE_QUIET_END_HOUR = 9;
 let magpieTriggerTimer = null;
+let triggerRetries = 0;
+function resetTriggerRetries() {
+  clearTimeout(magpieTriggerTimer);
+  magpieTriggerTimer = null;
+  triggerRetries = 0;
+}
+function retryMagpieTrigger() {
+  if (!server.listening || closing || !data.settings.autoSyncMagpie ||
+      data.settings.magpieSyncMode !== 'trigger' || magpieTriggerTimer) return;
+  const delay = [31000, 90000, 300000][triggerRetries];
+  if (!delay) return;
+  triggerRetries++;
+  magpieTriggerTimer = setTimeout(() => {
+    magpieTriggerTimer = null;
+    if (!magpiePollTimeout) scheduleMagpieTriggerCheck(0);
+  }, delay);
+  magpieTriggerTimer.unref?.();
+}
 const magpieWatchers = new Set();
 function isMagpieQuietHours(now = new Date()) {
   const hour = now.getHours();
@@ -986,8 +1014,7 @@ function stopMagpieWatchers() {
     try { watcher.close(); } catch { /* watcher already closed */ }
   }
   magpieWatchers.clear();
-  clearTimeout(magpieTriggerTimer);
-  magpieTriggerTimer = null;
+  resetTriggerRetries();
 }
 function magpieWatchSpecs() {
   const specs = new Map();
@@ -1025,6 +1052,7 @@ function startMagpieWatchers() {
         if (filename && !names.has(name)) return;
         if (name === 'magpie' || name === 'opencode') startMagpieWatchers();
         if (data.settings.autoSyncMagpie === false || data.settings.magpieSyncMode !== 'trigger') return;
+        resetTriggerRetries();
         scheduleMagpieTriggerCheck(isMagpieQuietHours() ? magpiePollDelay() : 1000);
       });
       watcher.on('error', () => magpieWatchers.delete(watcher));
@@ -1038,6 +1066,7 @@ const SYNC_TARGET_ACTIONS = {
 };
 
 function syncTargetError(message, errorCode) {
+  if (errorCode === 'claude-cache') return httpError(409, 'claudeCacheFailed');
   if (errorCode === 'daemon-unsupported') return httpError(400, 'daemonUnsupported');
   if (errorCode === 'daemon-empty-catalog') return httpError(409, 'daemonCatalogEmpty');
   if (errorCode === 'daemon-unmanaged') return httpError(409, 'daemonUnmanaged');
@@ -1115,7 +1144,7 @@ async function syncAllMagpie(reason = 'manual', selection = null, autoRefresh = 
         const targetStates = selection?.target ? { ...previousTargets } : {};
         const pendingTargets = activeTargets.filter(target => {
           const saved = previousTargets[target];
-          if (syncTargetIsCurrent(saved, fp.hash, reason !== 'auto')) {
+          if (!needsClaudeVerification(target, saved) && syncTargetIsCurrent(saved, fp.hash, reason !== 'auto')) {
             targetStates[target] = saved;
             return false;
           }
@@ -1134,7 +1163,7 @@ async function syncAllMagpie(reason = 'manual', selection = null, autoRefresh = 
           if (nativeTargets.includes('opencode')) requests.push(opencodeSyncRequest(h.alias, fp));
           if (nativeTargets.includes('codex')) requests.push({ action: 'catalog', activeOnly: true,
             model: h.native?.codex?.model || data.settings.codexModel || fp.models[0] || '',
-            extra: fp.models, metadata, authoritative: true });
+            extra: fp.models, metadata, codexLevels: fp.codexLevels, authoritative: true });
           if (nativeTargets.includes('claude')) requests.push({
             action: 'claude-catalog', model: claudeModel, extra: fp.models, metadata, contextWindow, windows,
           });
@@ -1168,7 +1197,7 @@ async function syncAllMagpie(reason = 'manual', selection = null, autoRefresh = 
               } else if (target === 'claude') {
                 if (value.native) h.native = { ...(h.native || {}), claude: value.native };
                 result.claudeCatalog = !value.skipped;
-                if (!value.skipped && value.changed) log(h.alias, 'logClaudeCatalog', { count: value.count });
+                if (!value.skipped && value.changed) log(h.alias, value.cacheCount == null ? 'claudeCacheUnknown' : 'logClaudeVerified', { count: value.cacheCount });
               } else if (target === 'agy') {
                 if (value.native) h.native = { ...(h.native || {}), agy: value.native };
                 result.agyCatalog = !value.skipped;
@@ -1178,7 +1207,10 @@ async function syncAllMagpie(reason = 'manual', selection = null, autoRefresh = 
                 result.agyGatewayCatalog = !value.skipped;
                 if (value.changed) log(h.alias, 'logAgyGatewayCatalog', { count: value.count });
               }
-              setTargetSync(h, target, fp.hash, value.skipped ? 'skipped' : 'done', { changed: !!value.changed });
+              setTargetSync(h, target, fp.hash, value.skipped ? 'skipped' : 'done', {
+                changed: !!value.changed,
+                ...(target === 'claude' && !value.skipped ? { cacheCount: value.cacheCount ?? null } : {}),
+              });
             } catch (error) {
               if (error.code === 'config-changed') {
                 await refreshNativeStatus(h.alias);
@@ -1240,6 +1272,8 @@ async function syncAllMagpie(reason = 'manual', selection = null, autoRefresh = 
     }
     saveData();
     const ok = results.filter(r => r.ok).length;
+    if (ok < results.length) retryMagpieTrigger();
+    else if (!selection) resetTriggerRetries();
     if (selection) log(selection.alias, 'logSyncTargetRetried', { target: selection.target });
     else log('', reason === 'auto' ? 'logSyncDoneAuto' : 'logSyncDoneManual', { ok, total: results.length, count: fp.modelCount });
     return { results, at: Date.now(), modelCount: fp.modelCount };
@@ -1258,14 +1292,17 @@ async function syncAllMagpie(reason = 'manual', selection = null, autoRefresh = 
   }
 }
 
+function needsClaudeVerification(target, record) {
+  return target === 'claude' && record?.status === 'done' && record.cacheCount === undefined;
+}
 async function pollMagpieConfig() {
   if (magpiePolling || closing) return;
   magpiePolling = true;
   try {
     const fp = await magpieFingerprint();
-    if (!fp.up) return;
-    const targetsNeedRefresh = data.hosts.some(host => Object.values(host.magpieSync?.targets || {}).some(target =>
-      target.status === 'failed' || target.status === 'skipped' && Date.now() - target.at >= SYNC_SKIPPED_TTL_MS));
+    if (!fp.up) { retryMagpieTrigger(); return; }
+    const targetsNeedRefresh = data.hosts.some(host => Object.entries(host.magpieSync?.targets || {}).some(([key, target]) =>
+      needsClaudeVerification(key, target) || target.status === 'failed' || target.status === 'skipped' && Date.now() - target.at >= SYNC_SKIPPED_TTL_MS));
     if (!data.settings.lastMagpieHash) {
       if (!data.hosts.length || !data.settings.autoSyncMagpie) {
         data.settings.lastMagpieHash = fp.hash;
@@ -1278,7 +1315,10 @@ async function pollMagpieConfig() {
       return;
     }
     // Retry a failed sync after 30 seconds instead of stalling for 5 minutes.
-    if (fp.hash === lastSyncAttempt.hash && Date.now() - lastSyncAttempt.at < 30000) return;
+    if (fp.hash === lastSyncAttempt.hash && Date.now() - lastSyncAttempt.at < 30000) {
+      retryMagpieTrigger();
+      return;
+    }
     if (fp.hash !== data.settings.lastMagpieHash) log('', 'logConfigChanged', { count: fp.modelCount });
     if (data.settings.autoSyncMagpie) {
       clearTimeout(magpieSyncTimer);
@@ -1289,7 +1329,8 @@ async function pollMagpieConfig() {
         if (isMagpieQuietHours()) { scheduleMagpieWake(magpiePollDelay()); return; }
         syncAllMagpie('auto').catch(e => {
           log('', 'logAutoSyncFailed', { error: errMsg(e) });
-          scheduleMagpieWake(30000);
+          if (data.settings.magpieSyncMode === 'trigger') retryMagpieTrigger();
+          else scheduleMagpieWake(30000);
         });
       }, 1000);
     } else {
@@ -1502,7 +1543,7 @@ async function syncCodexCatalog(alias, fp, metadata = modelMetadata()) {
   const h = getHost(alias);
   const result = await nativeCall(alias, { action: 'catalog', activeOnly: true,
     model: h.native?.codex?.model || data.settings.codexModel || fp.models[0] || '',
-    extra: fp.models, metadata, authoritative: true });
+    extra: fp.models, metadata, codexLevels: fp.codexLevels, authoritative: true });
   if (result.native) h.native = { ...(h.native || {}), codex: result.native };
   h.codexCatalogEmpty = !result.skipped && result.count === 0;
   if (result.changed) {
@@ -1611,6 +1652,7 @@ async function nativeApply(alias, tool, force) {
   const windows = Object.fromEntries(Object.entries(metadata).filter(([id]) => /claude/i.test(id)).map(([id, m]) => [id, m?.limit?.context]).filter(([, v]) => v));
   const result = await nativeCallSafe(alias, {
     action: 'apply', tool, port: h.remotePort, model, force: !!force,
+    codexLevels: tool === 'codex' ? fp.codexLevels : undefined,
     extra: fp.models, metadata, contextWindow, windows, bypass: !!data.settings.claudeBypass,
   });
   h.native = { ...(h.native || {}), [tool]: result.native || { active: true, changed: false, canRestore: true, port: result.port, model: result.model, backup: result.backup } };
@@ -2051,7 +2093,7 @@ route('GET', '/api/state', async (_m, _b, url) => {
   const ssh = stateSshConfig();
   const available = ssh.entries.filter(e => !data.hosts.some(h => h.alias.toLowerCase() === e.alias.toLowerCase()));
   return {
-    magpie,
+    magpie: { ...magpie, codexLevels: undefined },
     settings: data.settings,
     magpieExeFound: findMagpieExe(),
     hosts: data.hosts.map(h => hostView(h, ssh.entries)),

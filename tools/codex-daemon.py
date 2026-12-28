@@ -197,7 +197,7 @@ def force_stop(home, target, grace=3, kill_wait=3):
             os.close(descriptor)
 
 
-def model_ids(rpc):
+def model_ids(rpc, expected_levels=None):
     ids, cursors = set(), set()
     params = {"limit": 200, "includeHidden": True}
     for _ in range(100):
@@ -208,6 +208,12 @@ def model_ids(rpc):
             model = item.get("model", item.get("id"))
             if not isinstance(model, str):
                 raise RuntimeError("Daemon returned an invalid model ID")
+            if expected_levels is not None and model in expected_levels:
+                reported = item.get("supportedReasoningEfforts")
+                if not isinstance(reported, list) or not all(isinstance(level, dict) for level in reported):
+                    raise RuntimeError("Daemon did not report reasoning efforts for " + model)
+                if {level.get("reasoningEffort") for level in reported} != expected_levels[model]:
+                    raise RuntimeError("Daemon reasoning effort mismatch for " + model)
             ids.add(model)
         cursor = result.get("nextCursor")
         if not cursor:
@@ -264,7 +270,7 @@ def active_threads(home, timeout=5):
         return None
 
 
-def catalog_ids(home, parsed):
+def catalog_ids(home, parsed, levels=None):
     expected_path = parsed.get("model_catalog_json")
     if not expected_path:
         return None
@@ -274,6 +280,11 @@ def catalog_ids(home, parsed):
     entries = json.loads(catalog.read_text(encoding="utf-8")).get("models")
     if not isinstance(entries, list) or any(not isinstance(item, dict) or not isinstance(item.get("slug"), str) for item in entries):
         raise RuntimeError("Configured model catalog is invalid")
+    if levels is not None and catalog.name == 'magpie-models.json':
+        for item in entries:
+            hints = item.get('supported_reasoning_levels')
+            if isinstance(hints, list):
+                levels[item['slug']] = {level['effort'] for level in hints}
     return {item["slug"] for item in entries}
 
 
@@ -285,8 +296,9 @@ def verify(home, parsed):
                 raise RuntimeError("Daemon has not loaded the selected configuration (%s)" % key)
         if not parsed.get("model_catalog_json") and config.get("model_catalog_json"):
             raise RuntimeError("Daemon still references a removed model catalog")
-        models = model_ids(rpc)
-    expected = catalog_ids(home, parsed)
+        levels = {}
+        expected = catalog_ids(home, parsed, levels)
+        models = model_ids(rpc, levels)
     matched = None
     if expected is not None:
         if expected != models:

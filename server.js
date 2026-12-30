@@ -884,12 +884,14 @@ async function probeCloudMagpie(value) {
   try {
     response = await fetch(cloudOpenAIBase(baseUrl) + '/models', { headers, redirect: 'error', signal: AbortSignal.timeout(12000) });
   } catch { throw httpError(502, 'cloudMagpieUnreachable'); }
-  if (!response.ok) throw httpError(response.status === 401 || response.status === 403 ? 401 : 502,
-    response.status === 401 || response.status === 403 ? 'cloudMagpieAuthFailed' : 'cloudMagpieCatalogFailed');
+  if (!response.ok) {
+    if (response.status === 401 || response.status === 403) throw httpError(401, 'cloudMagpieAuthFailed');
+    throw httpError(502, 'cloudMagpieCatalogFailed', { detail: 'HTTP ' + response.status });
+  }
   let body;
-  try { body = await response.json(); } catch { throw httpError(502, 'cloudMagpieCatalogFailed'); }
+  try { body = await response.json(); } catch { throw httpError(502, 'cloudMagpieCatalogFailed', { detail: M('cloudMagpieInvalidJson') }); }
   const rows = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : null;
-  if (!rows || rows.length > 10000) throw httpError(502, 'cloudMagpieCatalogFailed');
+  if (!rows || rows.length > 10000) throw httpError(502, 'cloudMagpieCatalogFailed', { detail: M('cloudMagpieInvalidCatalog') });
   const seen = new Set();
   const catalog = [];
   for (const item of rows) {
@@ -933,7 +935,7 @@ async function enrichCloudCodexCatalog(value) {
   }).filter(item => item && MODEL_RE.test(item.id));
   const ids = new Set(versioned.map(item => item.id));
   if (!versioned.length || ids.size !== versioned.length || ids.size !== value.models.length || !value.models.every(id => ids.has(id))) {
-    throw httpError(502, 'cloudMagpieCatalogFailed');
+    throw httpError(502, 'cloudMagpieCatalogFailed', { detail: M('cloudMagpieCatalogMismatch') });
   }
   const liveModels = { ...value.liveModels };
   for (const item of versioned) {

@@ -693,6 +693,7 @@ const VIEW_COPY = {
 };
 let activeView = 'dashboard';
 let selectedHostAlias = '';
+let sourceDraft = null;
 
 function el(tag, attrs, ...kids) {
   const e = document.createElement(tag);
@@ -1185,18 +1186,20 @@ function renderSyncDetails() {
 function renderCloudMagpie() {
   if (!state) return;
   const source = state.cloudMagpie || {};
-  const selected = state.settings.magpieSource || state.sync?.source || 'local';
+  const activeSource = state.settings.magpieSource || state.sync?.source || 'local';
+  const selected = sourceDraft || activeSource;
   const selector = $('magpieSource');
   const base = $('cloudMagpieBase');
-  if (document.activeElement !== selector) selector.value = selected;
+  if (document.activeElement !== selector || selector.value !== selected) selector.value = selected;
   if (document.activeElement !== base && base.value !== (source.baseUrl || '')) base.value = source.baseUrl || '';
   const cloudActive = selected === 'cloud';
   base.closest('.f').hidden = !cloudActive;
   $('cloudMagpieKey').closest('.f').hidden = !cloudActive;
-  $('cloudMagpieStatus').className = 'badge ' + (cloudActive && source.configured ? 'ok' : cloudActive ? 'err' : '');
-  $('cloudMagpieStatus').textContent = cloudActive
+  $('cloudMagpieStatus').className = 'badge ' + (activeSource === 'cloud' && source.configured ? 'ok' : activeSource === 'cloud' ? 'err' : '');
+  $('cloudMagpieStatus').textContent = activeSource === 'cloud'
     ? t(source.configured ? 'cloudMagpieConfigured' : 'cloudMagpieNoSource') : t('magpieSourceLocalActive');
-  $('cloudMagpieInfo').textContent = cloudActive && source.configured ? t('cloudMagpieSource', { baseUrl: source.baseUrl, n: source.modelCount || 0 })
+  $('cloudMagpieInfo').textContent = cloudActive
+    ? (source.configured ? t('cloudMagpieSource', { baseUrl: source.baseUrl, n: source.modelCount || 0 }) : t('cloudMagpieNoSource'))
     : t('magpieSourceLocalInfo', { port: state.settings.localPort });
   $('cloudMagpieApply').disabled = busy.has('cloudMagpie') || !state.hosts.length;
   $('cloudMagpieApply').textContent = busy.has('cloudMagpie') ? t('syncing') : t('magpieSourceApply');
@@ -1327,6 +1330,7 @@ async function applyCloudMagpie() {
       toast(t('cloudMagpieDone', { ok, total: result.results.length, count: result.modelCount }) + ' ' + failures.join(' · '), 'err');
     } else toast(t('cloudMagpieDone', { ok, total: result.results.length, count: result.modelCount }), 'ok');
     if (result.source) {
+      sourceDraft = null;
       $('cloudMagpieBase').value = result.source.baseUrl;
       state.cloudMagpie = result.source;
     }
@@ -1334,7 +1338,7 @@ async function applyCloudMagpie() {
   });
 }
 $('cloudMagpieApply').onclick = applyCloudMagpie;
-$('magpieSource').onchange = () => renderCloudMagpie();
+$('magpieSource').onchange = () => { sourceDraft = $('magpieSource').value; renderCloudMagpie(); };
 function renderLogs() {
   const signature = JSON.stringify(latestLogs) + LANG;
   if (signature === logSignature) return;

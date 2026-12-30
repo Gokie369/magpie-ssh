@@ -2295,6 +2295,11 @@ test('cloud Magpie verifies credentials, syncs protocol configs to every Agent a
       body: JSON.stringify({ baseUrl: cloudUrl, apiKey: cloudKey }) });
     assert.equal(failed.status, 401);
     assert.ok(!(await failed.text()).includes(cloudKey));
+    global.fetch = async (url, options) => String(url).startsWith(base) ? previousFetch(url, options) : ({ ok: false, status: 500 });
+    const catalogFailed = await fetch(base + '/api/cloud-magpie/sync', { method: 'POST', headers,
+      body: JSON.stringify({ baseUrl: cloudUrl, apiKey: cloudKey }) });
+    assert.equal(catalogFailed.status, 502);
+    assert.match(await catalogFailed.text(), /HTTP 500/);
   } finally {
     global.fetch = previousFetch;
     remoteReply = null;

@@ -1487,7 +1487,7 @@ async function syncAllMagpie(reason = 'manual', selection = null, autoRefresh = 
               } else if (target === 'codex') {
                 applyCatalogResult(h, value);
                 result.codexCatalog = !value.skipped;
-                result.codexCatalogChanged = !!(value.changed || value.applied);
+                result.codexCatalogChanged = !!(value.changed || value.applied || value.catalogChanged);
                 if (!value.skipped && (h.codexCatalogEmpty || value.changed)) log(h.alias, h.codexCatalogEmpty ? 'logCatalogEmpty' : 'logCatalogUpdated', { count: fp.modelCount });
               } else if (target === 'claude') {
                 if (value.native) h.native = { ...(h.native || {}), claude: value.native };
@@ -1539,6 +1539,13 @@ async function syncAllMagpie(reason = 'manual', selection = null, autoRefresh = 
             ...(code === 't3CatalogMismatch' ? { params: error.msg.params } : {}) });
           errors.push('T3 Antigravity: ' + I18N.render(CONSOLE_LANG, errMsg(error)));
         }
+        if (autoRefresh && result.codexCatalogChanged && h.native?.codex?.active) {
+          const refresh = await refreshCodexAfterSync(h.alias, true);
+          if (refresh?.status === 'waiting' || refresh?.status === 'failed') {
+            setTargetSync(h, 'codex', fp.hash, refresh.status, { code: refresh.code, ...(refresh.params ? { params: refresh.params } : {}) });
+            errors.push('Codex: ' + I18N.render(CONSOLE_LANG, { key: refresh.code, params: refresh.params }));
+          }
+        }
         h.magpieSync.syncing = false;
         h.magpieSync.completedAt = Date.now();
         h.magpieSync.ok = errors.length === 0;
@@ -1554,7 +1561,6 @@ async function syncAllMagpie(reason = 'manual', selection = null, autoRefresh = 
         log(h.alias, 'logSyncHostFailed', { error: errMsg(e) });
       } finally {
         if (locked) operationLocks.delete(h.alias);
-        if (autoRefresh && result.codexCatalogChanged && h.native?.codex?.active) scheduleCodexDaemonRefresh(h.alias, 1500);
       }
       results[index] = result;
     }
@@ -1636,13 +1642,13 @@ function cloudNativeRequests(fp, config, native = {}) {
   const geminiModel = selectedModel('agy', models, native.agy?.model || native['agy-gateway']?.model || '');
   const anthropicBase = cloudProtocolRoot(config.baseUrl);
   const openaiBase = cloudOpenAIBase(config.baseUrl);
-  const direct = (provider, baseUrl, model) => ({ provider, baseUrl, apiKey: config.apiKey, auth: config.auth, model, models, metadata,
-    codexLevels: fp.codexLevels, codexCapabilities: fp.codexCapabilities });
+  const direct = (provider, baseUrl, model, extra = {}) => ({ provider, baseUrl, apiKey: config.apiKey, auth: config.auth, model, models, metadata,
+    codexLevels: fp.codexLevels, codexCapabilities: fp.codexCapabilities, ...extra });
   const requests = [
     { action: 'apply', syncTarget: 'codex', tool: 'codex', model: codexModel, force: false,
       direct: { ...direct('magpie-cloud', openaiBase, codexModel) } },
     { action: 'apply', syncTarget: 'claude', tool: 'claude', model: claudeModel, force: false,
-      direct: { ...direct('magpie-cloud', anthropicBase, claudeModel) } },
+      direct: { ...direct('magpie-cloud', anthropicBase, claudeModel, { syncClaudeCatalog: true }) } },
     cloudOpenCodeRequest(fp, config, metadata),
     { action: 'agy-cloud', syncTarget: 'agy', tool: 'agy', model: geminiModel, extra: models, metadata, force: false,
       gateway: { baseUrl: anthropicBase, apiKey: config.apiKey } },
@@ -1650,7 +1656,7 @@ function cloudNativeRequests(fp, config, native = {}) {
       gateway: { baseUrl: anthropicBase, apiKey: config.apiKey } },
   ];
   requests[0].direct = direct('magpie-cloud', openaiBase, codexModel);
-  requests[1].direct = direct('magpie-cloud', anthropicBase, claudeModel);
+  requests[1].direct = direct('magpie-cloud', anthropicBase, claudeModel, { syncClaudeCatalog: true });
   return requests;
 }
 async function syncCloudMagpie(body = {}, reason = 'manual', selection = null, autoRefresh = reason === 'auto') {
@@ -1714,15 +1720,19 @@ async function syncCloudMagpie(body = {}, reason = 'manual', selection = null, a
           const item = batch[target];
           if (item?.ok) {
             const value = item.data || {};
-            result.targets[target] = { ok: true, changed: !!value.changed, count: value.count ?? fp.modelCount };
+            const changed = !!(value.changed || value.catalogChanged);
+            result.targets[target] = { ok: true, changed, count: value.count ?? fp.modelCount };
             host.cloudMagpieSync.targets[target] = { status: value.skipped ? 'skipped' : 'done', ok: true,
-              changed: !!value.changed, count: value.count ?? fp.modelCount, fingerprint: fp.fingerprint, at: Date.now() };
+              changed, count: value.count ?? fp.modelCount, fingerprint: fp.fingerprint, at: Date.now() };
             if (value.native && target === 'agy') host.native = { ...(host.native || {}), agy: value.native };
             if (value.native && target === 'agyGateway') host.native = { ...(host.native || {}), 'agy-gateway': value.native };
             if (target === 'codex' && value.native) {
               host.native = { ...(host.native || {}), codex: value.native };
-              host.codexCatalogPending = true;
-              host.codexCatalogEmpty = false;
+              if (changed) {
+                host.codexCatalogPending = true;
+                host.codexCatalogEmpty = false;
+                host.codexCatalogRefreshDeferred = false;
+              }
             }
             if (target === 'claude' && value.native) host.native = { ...(host.native || {}), claude: value.native };
           } else {
@@ -1752,11 +1762,20 @@ async function syncCloudMagpie(body = {}, reason = 'manual', selection = null, a
           host.cloudMagpieSync.targets.t3 = { status: 'failed', code, ...(params ? { params } : {}), fingerprint: fp.fingerprint, at: Date.now() };
           }
         }
+        if (autoRefresh && result.targets.codex?.ok && result.targets.codex.changed && host.native?.codex?.active) {
+          const refresh = await refreshCodexAfterSync(host.alias, true);
+          if (refresh.status === 'waiting' || refresh.status === 'failed') {
+            const details = { status: refresh.status, ok: false, code: refresh.code, fingerprint: fp.fingerprint, at: Date.now(),
+              ...(refresh.params ? { params: refresh.params } : {}) };
+            host.cloudMagpieSync.targets.codex = { ...host.cloudMagpieSync.targets.codex, ...details };
+            result.targets.codex = { ...result.targets.codex, ok: false, code: refresh.code,
+              ...(refresh.params ? { params: refresh.params } : {}) };
+          }
+        }
         result.ok = Object.values(result.targets).every(item => item.ok);
         host.cloudMagpieSync.syncing = false;
         host.cloudMagpieSync.completedAt = Date.now();
         host.cloudMagpieSync.ok = result.ok;
-        if (host.cloudMagpieSync.targets.codex?.status === 'done' && host.native?.codex?.active && autoRefresh) scheduleCodexDaemonRefresh(host.alias, 1500);
       } finally {
         host.cloudMagpieSync.syncing = false;
         host.cloudMagpieSync.completedAt = Date.now();
@@ -2278,11 +2297,42 @@ async function autoRefreshCodexDaemon(alias) {
       return;
     }
     log(alias, 'logDaemonAutoRefreshed', { version: result.appServerVersion || '?', n: result.modelCount });
+    for (const sync of [h.cloudMagpieSync, h.magpieSync]) {
+      const target = sync?.targets?.codex;
+      if (target && target.fingerprint === sync.fingerprint && ['waiting', 'failed'].includes(target.status)) {
+        target.status = 'done';
+        target.ok = true;
+        target.at = Date.now();
+        delete target.code;
+        delete target.params;
+        sync.ok = Object.values(sync.targets).every(item => item.ok);
+        sync.completedAt = Date.now();
+      }
+    }
+    saveData();
   } catch (error) {
     scheduleCodexDaemonRefresh(alias, 60000);
     throw error;
   } finally {
     operationLocks.delete(alias);
+  }
+}
+function codexRefreshFailure(error) {
+  if (error?.msg?.key === 'daemonRefreshWaiting') return { code: 'daemonRefreshWaiting' };
+  return { code: 'daemonFailed', params: { error: I18N.render(CONSOLE_LANG, errMsg(error)) } };
+}
+async function refreshCodexAfterSync(alias, autoRefresh) {
+  if (!autoRefresh) return null;
+  try {
+    const result = await restartCodexDaemon(alias, false, false, true);
+    if (result?.deferred) {
+      scheduleCodexDaemonRefresh(alias, 5000);
+      return { status: 'waiting', code: 'daemonRefreshWaiting', params: { activeThreads: result.activeThreads || 0 } };
+    }
+    return { status: 'done', daemon: result };
+  } catch (error) {
+    scheduleCodexDaemonRefresh(alias, 60000);
+    return { status: 'failed', ...codexRefreshFailure(error) };
   }
 }
 function nativeToolLabel(tool) {
@@ -2294,7 +2344,8 @@ async function directApply(alias, body) {
   const { tool, model, direct } = request;
   const result = await nativeCall(alias, request);
   if (!result?.applied || result.native?.mode !== 'direct' || result.native.provider !== direct.provider ||
-      result.native.baseUrl !== direct.baseUrl || result.native.model !== model || result.native.conflict) {
+      result.native.baseUrl !== direct.baseUrl || result.native.model !== model || result.native.conflict ||
+      result.native.configurationMismatch) {
     throw httpError(502, 'directWriteFailed');
   }
   // Build the response from known fields. Never cache a request or an arbitrary helper response.
@@ -2336,10 +2387,12 @@ async function nativeApply(alias, tool, force) {
   h.native = { ...(h.native || {}), [tool]: result.native || { active: true, changed: false, canRestore: true, port: result.port, model: result.model, backup: result.backup } };
   if (h.magpieSync?.targets) delete h.magpieSync.targets[tool];
   if (tool === 'codex') {
-    h.codexCatalogPending = true;
-    h.codexCatalogRefreshDeferred = false;
-    h.codexCatalogEmpty = false;
-    if (h.native.codex?.active) scheduleCodexDaemonRefresh(alias, 1500);
+    if (result.changed || result.catalogChanged) {
+      h.codexCatalogPending = true;
+      h.codexCatalogRefreshDeferred = false;
+      h.codexCatalogEmpty = false;
+      if (h.native.codex?.active) scheduleCodexDaemonRefresh(alias, 1500);
+    }
   }
   saveData();
   log(alias, 'logNativeApplied', { tool: nativeToolLabel(tool) });

@@ -135,6 +135,38 @@ class AgyGatewayTest(unittest.TestCase):
         final_data = json.loads(cfg.read_text(encoding='utf-8'))
         self.assertEqual(final_data, {'theme': 'solarized'})
 
+    def test_unrelated_settings_edits_do_not_block_source_switch_or_restore(self):
+        cfg = self.cfg_path()
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(json.dumps({'theme': 'light'}), encoding='utf-8')
+        MOD.dispatch({'action': 'apply', 'tool': 'agy-gateway', 'port': 3425, 'model': 'local-model',
+                      'extra': ['local-model']}, self.home)
+        current = json.loads(cfg.read_text(encoding='utf-8'))
+        current['theme'] = 'solarized'
+        cfg.write_text(json.dumps(current), encoding='utf-8')
+        self.assertFalse(MOD.status(self.home)['conflict'])
+
+        cloud = {'baseUrl': 'https://magpie.invalid/v1', 'apiKey': 'TEST_GATEWAY_KEY'}
+        MOD.dispatch({'action': 'agy-gateway-cloud', 'tool': 'agy-gateway', 'model': 'cloud-model',
+                      'extra': ['cloud-model'], 'gateway': cloud}, self.home)
+        current = json.loads(cfg.read_text(encoding='utf-8'))
+        self.assertEqual(current['theme'], 'solarized')
+        current['theme'] = 'dark'
+        cfg.write_text(json.dumps(current), encoding='utf-8')
+        MOD.dispatch({'action': 'restore', 'tool': 'agy-gateway'}, self.home)
+        self.assertEqual(json.loads(cfg.read_text(encoding='utf-8')), {'theme': 'dark'})
+
+    def test_corrupt_active_gateway_status_reports_conflict_without_crashing(self):
+        cfg = self.cfg_path()
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        MOD.dispatch({'action': 'apply', 'tool': 'agy-gateway', 'port': 3425, 'model': 'local-model',
+                      'extra': ['local-model']}, self.home)
+        cfg.write_bytes(b'{broken')
+        status = MOD.status(self.home)
+        self.assertTrue(status['active'])
+        self.assertTrue(status['changed'])
+        self.assertTrue(status['conflict'])
+
     def test_catalog_sync_skips_when_inactive(self):
         res = MOD.dispatch({'action': 'agy-gateway-catalog', 'extra': ['gemini-2.5-pro']}, self.home)
         self.assertTrue(res['skipped'])

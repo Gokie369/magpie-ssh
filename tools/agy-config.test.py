@@ -158,6 +158,37 @@ class AgyTests(unittest.TestCase):
         self.settings.write_bytes(json.dumps(config).encode())
         self.assertTrue(agy.status(self.home)['conflict'])
 
+    def test_unrelated_cli_settings_and_model_selection_survive_catalog_sync_and_restore(self):
+        self.apply()
+        config = json.loads(self.settings.read_bytes())
+        config['theme'] = 'solarized'
+        config['model'] = 'magpie/gateway/other'
+        config['customModelsConfig']['customModels']['personal-new'] = {'modelName': 'personal-model'}
+        self.settings.write_bytes(agy.encoded(config))
+
+        status = agy.status(self.home)
+        self.assertTrue(status['changed'])
+        self.assertFalse(status['conflict'])
+        self.assertEqual(status['model'], 'gateway/other')
+        result = agy.dispatch({'action': 'agy-catalog', 'extra': ['gateway/new', 'gateway/other']}, self.home)
+        self.assertEqual(result['model'], 'gateway/other')
+        self.assertEqual(json.loads(self.settings.read_bytes())['theme'], 'solarized')
+
+        agy.dispatch({'action': 'restore'}, self.home)
+        restored = json.loads(self.settings.read_bytes())
+        self.assertEqual(restored['theme'], 'solarized')
+        self.assertIn('personal-new', restored['customModelsConfig']['customModels'])
+        self.assertFalse(any(key.startswith('magpie/') for key in restored['customModelsConfig']['customModels']))
+        self.assertNotIn('modelProvider', restored)
+
+    def test_corrupt_active_settings_report_conflict_in_status_without_crashing(self):
+        self.apply()
+        self.settings.write_bytes(b'{broken')
+        status = agy.status(self.home)
+        self.assertTrue(status['active'])
+        self.assertTrue(status['changed'])
+        self.assertTrue(status['conflict'])
+
     def test_managed_profile_or_overlay_edits_block_automatic_sync(self):
         self.apply()
         profile = self.home / '.bashrc'

@@ -313,6 +313,19 @@ def verify(home, parsed):
                 raise RuntimeError("Daemon has not loaded the selected configuration (%s)" % key)
         if not parsed.get("model_catalog_json") and config.get("model_catalog_json"):
             raise RuntimeError("Daemon still references a removed model catalog")
+        provider_id = parsed.get("model_provider")
+        expected_providers = parsed.get("model_providers") or {}
+        actual_providers = config.get("model_providers") or {}
+        expected_provider = expected_providers.get(provider_id) if isinstance(expected_providers, dict) else None
+        actual_provider = actual_providers.get(provider_id) if isinstance(actual_providers, dict) else None
+        if isinstance(expected_provider, dict):
+            if not isinstance(actual_provider, dict):
+                raise RuntimeError("Daemon has not loaded the selected provider configuration")
+            # The endpoint and protocol determine where a T3/IDE request goes.
+            # Credential values stay out of diagnostics.
+            for key in ("name", "base_url", "wire_api", "requires_openai_auth"):
+                if actual_provider.get(key) != expected_provider.get(key):
+                    raise RuntimeError("Daemon provider configuration mismatch (%s)" % key)
         levels, capabilities = {}, {}
         expected = catalog_ids(home, parsed, levels, capabilities)
         models = model_ids(rpc, levels, capabilities)

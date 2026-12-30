@@ -2322,6 +2322,7 @@ test('switching to cloud Magpie refreshes an active managed Codex daemon automat
   const original = structuredClone(host);
   const settings = { ...app.data().settings };
   const actions = [];
+  let codexCatalogChanged = true;
   global.fetch = async (url, options) => String(url).startsWith(base) ? previousFetch(url, options) : ({ ok: true, json: async () => ({ data: [
     { id: 'gpt-cloud', reasoning_levels: ['low', 'ultra', 'persistent'] },
   ] }) });
@@ -2335,7 +2336,7 @@ test('switching to cloud Magpie refreshes an active managed Codex daemon automat
         actions.push(item.action);
         const data = item.action === 'opencode-cloud'
           ? { changed: true, count: 1 }
-          : { applied: true, changed: true, model: item.model, count: 1,
+          : { applied: true, changed: item.syncTarget === 'codex' ? codexCatalogChanged : true, model: item.model, count: 1,
             native: { active: true, mode: item.tool === 'codex' || item.tool === 'claude' ? 'direct' : 'gateway',
               provider: item.tool === 'codex' || item.tool === 'claude' ? 'magpie-cloud' : undefined, model: item.model } };
         return { ok: true, action: item.action, syncTarget: item.syncTarget, data };
@@ -2363,6 +2364,11 @@ test('switching to cloud Magpie refreshes an active managed Codex daemon automat
     await new Promise(resolve => setTimeout(resolve, 1800));
     assert.ok(actions.includes('daemon-restart'));
     assert.equal(host.codexCatalogPending, false);
+    const restarts = actions.filter(action => action === 'daemon-restart').length;
+    codexCatalogChanged = false;
+    const unchanged = await app.syncCloudMagpie({ baseUrl: cloudUrl, auth: 'bearer', apiKey: cloudKey }, 'auto');
+    assert.equal(unchanged.results[0].targets.codex.changed, false);
+    assert.equal(actions.filter(action => action === 'daemon-restart').length, restarts);
   } finally {
     for (const key of Object.keys(host)) delete host[key]; Object.assign(host, original);
     app.data().settings = settings;

@@ -114,7 +114,7 @@ Codex configuration uses a complete TOML parser and validates the edited documen
 
 ### Claude Code
 
-Sync details show the verified model count from the remote Claude Code gateway cache. The panel compares Claude-compatible IDs and display names over the tunnel and updates only an existing cache for that gateway. If no cache exists, start Claude Code once and sync again. Reopen an existing session if it still shows the previous list.
+Sync details show the verified model count from Claude Code's own Anthropic-protocol catalog. It is independent of the generic OpenAI `/v1/models` inventory, so Claude aliases may legitimately have a different count. The panel compares Claude-compatible IDs and display names and updates only an existing cache for the selected source. If no cache exists, start Claude Code once and sync again. Reopen an existing session if it still shows the previous list.
 
 Incomplete catalogs and duplicate IDs leave the previous cache intact. With automatic sync in trigger mode, failures get up to three retries subject to quiet hours.
 
@@ -140,7 +140,7 @@ Codex and Claude integrations save one fixed snapshot of the original bytes befo
 
 The Config sync page has one source selector for every remote Agent. Choose **Local Magpie · SSH reverse tunnel** when the servers should reach Magpie on this PC through the reverse tunnel. Choose **Cloud Magpie · direct remote access** when the servers should call your cloud deployment with its own HTTPS endpoint and key. The panel stores the selected source and uses the same synchronization detail view for both.
 
-Choose **Apply source and sync** after changing the selector. Cloud mode verifies the credentials through `/v1/models`, reads the optional versioned Codex catalog with `client_version=0.180.0`, then synchronizes Codex, Claude Code, OpenCode, Antigravity CLI (`agy`) and the Antigravity shared gateway on every configured SSH server. T3 Antigravity is included when that server uses this project's ACP launcher. Other T3 installations are marked as skipped.
+Choose **Apply source and sync** after changing the selector. Cloud mode verifies the credentials through the generic `/v1/models` inventory, reads the optional versioned Codex catalog with `client_version=0.180.0`, and obtains Claude Code's Anthropic-protocol model catalog independently. It then synchronizes Codex, Claude Code, OpenCode, Antigravity CLI (`agy`) and the Antigravity shared gateway on every configured SSH server. T3 Antigravity is included when that server uses this project's ACP launcher. Other T3 installations are marked as skipped.
 
 Use a base URL such as `https://magpie.example.com/v1`. The panel adds the protocol paths itself. Leave query parameters, credentials, `/models`, `/responses`, `/messages` and `/v1beta` out of the base URL. Cloud Magpie needs one gateway key with OpenAI Responses, Anthropic Messages and Gemini `/v1beta` compatibility. The panel sends it as `Authorization: Bearer <gateway key>`.
 
@@ -157,17 +157,17 @@ Cloud mode uses manual synchronization. When the cloud catalog changes, click **
 
 To return to local Magpie, choose **Local Magpie · SSH reverse tunnel** in the same selector and click **Apply source and sync**. The panel verifies local Magpie and moves panel-managed Agent endpoints back to the SSH tunnel. Existing login state, third-party direct providers and unrelated settings are retained. Local mode then supports the **Trigger** and **Check interval** policies in Settings.
 
-Cloud mode is manual. It stops the local Magpie file watcher and polling loop, so the panel does not repeatedly inspect the local gateway while remote Agents are using the cloud source. Press **Sync all** or apply the source again after a cloud model change. A successful sync schedules a verified refresh of each active managed Codex daemon. If Codex is busy, the refresh waits and retries.
+Cloud mode is manual. It stops the local Magpie file watcher and polling loop, so the panel does not repeatedly inspect the local gateway while remote Agents are using the cloud source. Press **Sync all** or apply the source again after a cloud model change. A changed Codex config or catalog schedules a verified refresh of its active managed daemon. Unchanged catalogs do not restart Codex. If Codex is busy, the refresh waits and retries.
 
 Switching back to local first checks that the local Magpie is reachable, then migrates the Agents managed by this panel back to the SSH tunnel. The panel preserves original login state, third-party direct providers and unrelated Agent settings. A local sync can then use trigger mode or check mode.
 
 The cloud key stays in `cloud-magpie.json` under the panel user's local data directory. It is sent to SSH helpers through standard input and is saved in the target Agent configuration required by that client. Sync only to servers you administer and trust. The detail table reports each Agent independently, so one failed target can be retried without hiding the other results.
 
-Codex receives its separate cloud catalog and its supported reasoning levels, including `ultra` and `persistent` when both the Magpie catalog and the installed remote Codex support them. The panel also synchronizes service tiers, input types, context limits and multi-agent metadata. If either level is missing, update the remote Codex installation and confirm that the cloud versioned `/v1/models?client_version=0.180.0` response contains that level, then run **Sync all** again. Existing TUI and VS Code clients can keep an older cached picker and may need to be reopened after the verified daemon refresh.
+Codex receives its separate cloud catalog and its supported reasoning levels, including `ultra` and `persistent` when both the Magpie catalog and the installed remote Codex support them. The panel also synchronizes service tiers, input types, context limits and multi-agent metadata. If either level is missing, update the remote Codex installation and confirm that the cloud versioned `/v1/models?client_version=0.180.0` response contains that level, then run **Sync all** again. Existing TUI, VS Code and T3 Code sessions can keep an older picker. The panel verifies and refreshes its managed remote Codex daemon after a real config or catalog change. A T3 Code session that owns a separate long-running Codex process may still need to be reloaded or reconnected.
 
 Codex uses the cloud OpenAI-compatible `/v1` endpoint. Claude Code uses the Anthropic API root with the same gateway key. OpenCode gets a `magpie-cloud` provider while its existing `magpie` provider remains available for migration. `agy` and the Antigravity shared gateway use the Gemini API. T3 catalog refresh also requires the project ACP launcher, Node.js 22 and a running T3 service.
 
-Codex, Claude Code, OpenCode and Antigravity keep one fixed panel snapshot for their original configuration. Repeated source changes update the managed fields without creating rolling backups. A configuration changed after activation causes that Agent to report a conflict and stops the overwrite until the current settings are reviewed.
+Codex, Claude Code, OpenCode and Antigravity keep one fixed panel snapshot for their original configuration. Repeated source changes update the managed fields without creating rolling backups. Changes to unrelated Agent settings and valid model selections are retained where the configuration format allows a safe merge. Changes to managed endpoints, authentication, provider routes or the Antigravity shell wrapper still report a conflict and stop the overwrite until the current settings are reviewed.
 
 ## OpenCode and automatic synchronization
 
@@ -288,7 +288,7 @@ This may interrupt active Codex work. For a temporary diagnostic, run `codex --n
 
 ### A CLI configuration changed after connection
 
-The panel marks the config as changed. **Reconnect** or **Restore** asks for confirmation. Codex and Claude restore resets only panel-managed fields while preserving other current settings. Any manual edits to those managed fields are replaced. Conflict recovery does not create another rolling backup, and the fixed pre-connection snapshot remains available.
+The panel marks the config as changed. Safe edits to unrelated settings and valid model selections can continue through sync. If an endpoint, credential, provider route or managed Antigravity shell block changed, the panel reports a conflict and stops that write until it is reviewed. **Restore** removes or restores panel-managed fields while keeping other current settings where the Agent format allows a safe merge. Managed fields are replaced. Conflict recovery does not create another rolling backup, and the fixed pre-connection snapshot remains available.
 
 ### The panel will not start
 

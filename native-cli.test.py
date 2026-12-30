@@ -84,6 +84,269 @@ http_headers = { old = "gateway" }
         native.dispatch({'action': 'restore', 'tool': 'codex', 'codexHome': str(directory)}, self.home)
         self.assertEqual(file.read_bytes(), original)
 
+    def test_codex_direct_status_reads_the_current_endpoint_instead_of_the_activation_record(self):
+        file = Path(self.home) / '.codex/config.toml'
+        native.atomic_write(file, b'model = "old"\nmodel_provider = "OpenAI"\n')
+        self.call('codex')
+        current = native.dispatch({'action': 'cli-status', 'tool': 'codex'}, self.home)
+        self.assertEqual(current['baseUrl'], 'https://vendor.invalid/v1')
+        self.assertFalse(current['configurationMismatch'])
+        updated = native.toml.update(file.read_text(), {
+            ('model_providers', 'panel_direct', 'base_url'): 'https://ps.air-outer.com/v1',
+        }).encode()
+        native.atomic_write(file, updated)
+        stale = native.dispatch({'action': 'cli-status', 'tool': 'codex'}, self.home)
+        self.assertEqual(stale['baseUrl'], 'https://ps.air-outer.com/v1')
+        self.assertTrue(stale['configurationMismatch'])
+        self.assertTrue(stale['conflict'])
+        self.assertFalse(stale['canRestore'])
+
+    def test_codex_direct_status_detects_legacy_global_endpoint_edits(self):
+        file = Path(self.home) / '.codex/config.toml'
+        native.atomic_write(file, b'model = "old"\nmodel_provider = "OpenAI"\n')
+        self.call('codex')
+        updated = native.toml.update(file.read_text(), {
+            ('openai_base_url',): 'https://other.invalid/v1',
+        }).encode()
+        native.atomic_write(file, updated)
+        status = native.dispatch({'action': 'cli-status', 'tool': 'codex'}, self.home)
+        self.assertTrue(status['configurationMismatch'])
+        self.assertTrue(status['conflict'])
+
+    def test_direct_sync_preserves_unmanaged_edits_and_rejects_managed_changes(self):
+        file = Path(self.home) / '.codex/config.toml'
+        native.atomic_write(file, b'model = "old"\nmodel_provider = "OpenAI"\n')
+        self.call('codex')
+        native.atomic_write(file, file.read_bytes() + b'\nui_note = "keep this"\n')
+        result = self.call('codex')
+        self.assertIn('ui_note = "keep this"', file.read_text())
+        self.assertFalse(result['native']['configurationMismatch'])
+        self.assertFalse(result['native']['conflict'])
+        updated = native.toml.update(file.read_text(), {
+            ('model_providers', 'panel_direct', 'base_url'): 'https://changed.invalid/v1',
+        }).encode()
+        native.atomic_write(file, updated)
+        with self.assertRaisesRegex(ValueError, 'changed after activation'):
+            self.call('codex')
+
+    def test_gateway_sync_preserves_unmanaged_codex_and_claude_edits(self):
+        codex_file = Path(self.home) / '.codex/config.toml'
+        native.atomic_write(codex_file, b'model = "old"\nmodel_provider = "OpenAI"\n')
+        codex_gateway = {'action': 'apply', 'tool': 'codex', 'port': 3425, 'model': 'gateway/one'}
+        template = type('Result', (), {'stdout': json.dumps({'models': [{'slug': 'template'}]})})()
+        with patch.object(native.subprocess, 'run', return_value=template):
+            native.dispatch(codex_gateway, self.home)
+        codex_text = native.toml.update(codex_file.read_text(), {
+            ('model',): 'gateway/user-picked', ('model_reasoning_effort',): 'high',
+        })
+        native.atomic_write(codex_file, codex_text.encode())
+        with patch.object(native.subprocess, 'run', return_value=template):
+            codex_result = native.dispatch(dict(codex_gateway, model='gateway/two'), self.home)
+        parsed = native.toml.loads(codex_file.read_text())
+        self.assertEqual(parsed['model'], 'gateway/two')
+        self.assertEqual(parsed['model_reasoning_effort'], 'high')
+        self.assertFalse(codex_result['native']['conflict'])
+
+        claude_file = Path(self.home) / '.claude/settings.json'
+        native.atomic_write(claude_file, json.dumps({'model': 'old', 'permissions': {'allow': ['Read']}}).encode())
+        claude_gateway = {'action': 'apply', 'tool': 'claude', 'port': 3425, 'model': 'gateway/one'}
+        native.dispatch(claude_gateway, self.home)
+        settings = json.loads(claude_file.read_bytes())
+        settings['theme'] = 'solarized'
+        settings['permissions']['allow'].append('Write')
+        settings['env']['ANTHROPIC_MODEL'] = 'gateway/user-picked'
+        native.atomic_write(claude_file, json.dumps(settings).encode())
+        claude_result = native.dispatch(dict(claude_gateway, model='gateway/two'), self.home)
+        updated = json.loads(claude_file.read_bytes())
+        self.assertEqual(updated['model'], 'gateway/two')
+        self.assertEqual(updated['theme'], 'solarized')
+        self.assertEqual(updated['permissions']['allow'], ['Read', 'Write'])
+        self.assertEqual(updated['env']['ANTHROPIC_MODEL'], 'gateway/two')
+        self.assertFalse(claude_result['native']['conflict'])
+
+    def test_direct_claude_model_selection_does_not_look_like_an_endpoint_conflict(self):
+        file = Path(self.home) / '.claude/settings.json'
+        native.atomic_write(file, json.dumps({'model': 'old'}).encode())
+        self.call('claude')
+        settings = json.loads(file.read_bytes())
+        settings['model'] = 'user-selected'
+        settings['env']['ANTHROPIC_MODEL'] = 'user-selected'
+        native.atomic_write(file, json.dumps(settings).encode())
+        status = native.dispatch({'action': 'cli-status', 'tool': 'claude'}, self.home)
+        self.assertFalse(status['configurationMismatch'])
+        self.assertFalse(status['conflict'])
+        result = self.call('claude')
+        self.assertEqual(json.loads(file.read_bytes())['model'], 'model-x')
+        self.assertFalse(result['native']['conflict'])
+
+    def test_claude_direct_status_ignores_unmanaged_edits_but_detects_endpoint_changes(self):
+        file = Path(self.home) / '.claude/settings.json'
+        native.atomic_write(file, json.dumps({'model': 'old', 'permissions': {'allow': ['Read']}}).encode())
+        self.call('claude')
+        changed = json.loads(file.read_bytes())
+        changed['permissions']['allow'].append('Write')
+        changed['customNote'] = 'keep this'
+        native.atomic_write(file, json.dumps(changed).encode())
+        status = native.dispatch({'action': 'cli-status', 'tool': 'claude'}, self.home)
+        self.assertFalse(status['configurationMismatch'])
+        self.assertFalse(status['conflict'])
+        updated = json.loads(file.read_bytes())
+        updated['env']['ANTHROPIC_BASE_URL'] = 'https://changed.invalid'
+        native.atomic_write(file, json.dumps(updated).encode())
+        stale = native.dispatch({'action': 'cli-status', 'tool': 'claude'}, self.home)
+        self.assertTrue(stale['configurationMismatch'])
+        self.assertTrue(stale['conflict'])
+        self.assertEqual(stale['baseUrl'], 'https://changed.invalid')
+
+    def test_corrupt_active_direct_configs_report_conflict_without_crashing_status(self):
+        cases = (
+            ('codex', b'model = [\n'),
+            ('claude', b'{"model": [}'),
+        )
+        for tool, corrupt in cases:
+            with self.subTest(tool=tool):
+                file = Path(native.paths(self.home, tool))
+                file.parent.mkdir(parents=True, exist_ok=True)
+                original = b'model = "old"\n' if tool == 'codex' else b'{"model": "old"}'
+                native.atomic_write(file, original)
+                self.call(tool)
+                native.atomic_write(file, corrupt)
+
+                status = native.dispatch({'action': 'cli-status', 'tool': tool}, self.home)
+
+                self.assertTrue(status['active'])
+                self.assertTrue(status['changed'])
+                self.assertTrue(status['conflict'])
+                self.assertTrue(status['configurationMismatch'])
+                self.assertFalse(status['canRestore'])
+
+    def test_cloud_claude_direct_apply_refreshes_the_protocol_specific_cache(self):
+        file = Path(self.home) / '.claude/settings.json'
+        native.atomic_write(file, json.dumps({'model': 'old'}).encode())
+        payload = json.dumps({'data': [
+            {'id': 'anthropic/magpie-one', 'display_name': 'One'},
+            {'id': 'auto/claude-opus-5', 'display_name': 'Claude Opus'},
+        ]}).encode()
+
+        class Response:
+            status = 200
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def getcode(self):
+                return self.status
+            def read(self, limit=-1):
+                return payload
+        class Opener:
+            def open(self, request, timeout=0):
+                self.request = request
+                self.timeout = timeout
+                return Response()
+        opener = Opener()
+
+        request = {'action': 'apply', 'tool': 'claude', 'model': 'anthropic/magpie-one',
+                   'direct': {'provider': 'magpie-cloud', 'baseUrl': 'https://cloud.invalid',
+                              'apiKey': self.key, 'auth': 'bearer', 'syncClaudeCatalog': True}}
+        with patch.object(native.urllib.request, 'build_opener', return_value=opener):
+            result = native.dispatch(request, self.home)
+        self.assertEqual(result['cacheCount'], 2)
+        self.assertTrue(result['cacheChanged'])
+        self.assertEqual(opener.request.full_url, 'https://cloud.invalid/v1/models?limit=1000')
+        cache = json.loads((Path(self.home) / '.claude/cache/gateway-models.json').read_bytes())
+        self.assertEqual(cache['baseUrl'], 'https://cloud.invalid')
+        self.assertEqual([item['id'] for item in cache['models']], ['anthropic/magpie-one', 'auto/claude-opus-5'])
+        self.assertTrue(cache['magpiePanelManaged'])
+        self.assertNotIn(self.key, json.dumps(result))
+
+    def test_cloud_claude_uses_its_own_catalog_count_and_falls_back_to_a_compatible_model(self):
+        file = Path(self.home) / '.claude/settings.json'
+        native.atomic_write(file, json.dumps({'model': 'old'}).encode())
+        payload = json.dumps({'data': [
+            {'id': 'vendor/claude-sonnet', 'display_name': 'Sonnet'},
+            {'id': 'auto/claude-opus-5', 'display_name': 'Opus'},
+        ]}).encode()
+
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def getcode(self): return 200
+            def read(self, limit=-1): return payload
+        class Opener:
+            def open(self, request, timeout=0): return Response()
+
+        request = {'action': 'apply', 'tool': 'claude', 'model': 'openai/only-model',
+                   'direct': {'provider': 'magpie-cloud', 'baseUrl': 'https://cloud.invalid/v1',
+                              'apiKey': self.key, 'auth': 'bearer', 'syncClaudeCatalog': True}}
+        with patch.object(native.urllib.request, 'build_opener', return_value=Opener()):
+            result = native.dispatch(request, self.home)
+        self.assertEqual(result['count'], 2)
+        self.assertEqual(result['model'], 'vendor/claude-sonnet')
+        config = json.loads(file.read_bytes())
+        self.assertEqual(config['model'], 'vendor/claude-sonnet')
+        self.assertEqual(config['env']['ANTHROPIC_MODEL'], 'vendor/claude-sonnet')
+
+    def test_cloud_claude_catalog_paginates_and_rejects_duplicate_ids(self):
+        pages = [
+            {'data': [{'id': 'anthropic/one'}], 'has_more': True, 'last_id': 'anthropic/one'},
+            {'data': [{'id': 'anthropic/two'}], 'has_more': False},
+        ]
+        class Response:
+            def __init__(self, body): self.body = body
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def getcode(self): return 200
+            def read(self, limit=-1): return json.dumps(self.body).encode()
+        class Opener:
+            def __init__(self, responses): self.responses = iter(responses); self.urls = []
+            def open(self, request, timeout=0):
+                self.urls.append(request.full_url)
+                return Response(next(self.responses))
+        direct = {'baseUrl': 'https://cloud.invalid', 'apiKey': self.key, 'auth': 'apiKey'}
+        opener = Opener(pages)
+        with patch.object(native.urllib.request, 'build_opener', return_value=opener):
+            models = native.discover_direct_claude_models(direct)
+        self.assertEqual([item['id'] for item in models], ['anthropic/one', 'anthropic/two'])
+        self.assertIn('after_id=anthropic%2Fone', opener.urls[1])
+
+        duplicate = Opener([{'data': [{'id': 'same'}, {'id': 'same'}], 'has_more': False}])
+        with patch.object(native.urllib.request, 'build_opener', return_value=duplicate):
+            with self.assertRaisesRegex(ValueError, 'duplicate model ID'):
+                native.discover_direct_claude_models(direct)
+
+    def test_cloud_claude_cache_failure_rolls_back_config_record_and_cache(self):
+        file = Path(self.home) / '.claude/settings.json'
+        cache_file = Path(self.home) / '.claude/cache/gateway-models.json'
+        cache_file.parent.mkdir(parents=True)
+        previous_cache = json.dumps({'baseUrl': 'https://cloud.invalid', 'models': [{'id': 'old'}],
+                                     'magpiePanelManaged': True}).encode()
+        cache_file.write_bytes(previous_cache)
+        catalog = json.dumps({'data': [{'id': 'claude-new'}]}).encode()
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def getcode(self): return 200
+            def read(self, limit=-1): return catalog
+        class Opener:
+            def open(self, request, timeout=0): return Response()
+        request = {'action': 'apply', 'tool': 'claude', 'model': 'claude-new',
+                   'direct': {'provider': 'magpie-cloud', 'baseUrl': 'https://cloud.invalid',
+                              'apiKey': self.key, 'auth': 'bearer', 'syncClaudeCatalog': True}}
+        atomic_write = native.atomic_write
+        failed_once = [False]
+        def fail_cache_write(path, raw):
+            if str(path) == str(cache_file) and not failed_once[0]:
+                failed_once[0] = True
+                raise OSError('simulated cache write failure')
+            return atomic_write(path, raw)
+        with patch.object(native.urllib.request, 'build_opener', return_value=Opener()), \
+                patch.object(native, 'atomic_write', side_effect=fail_cache_write):
+            with self.assertRaisesRegex(ValueError, 'previous configuration was restored'):
+                native.dispatch(request, self.home)
+        self.assertFalse(file.exists())
+        self.assertFalse((Path(self.home) / '.config/magpie-panel/native/claude.json').exists())
+        self.assertEqual(cache_file.read_bytes(), previous_cache)
+
     def test_claude_direct_switch_auth_sync_and_restore(self):
         file = Path(self.home) / '.claude/settings.json'
         original = {'model': 'old', 'apiKeyHelper': 'old-helper', 'permissions': {'allow': ['Read']}, 'env': {
@@ -122,8 +385,8 @@ http_headers = { old = "gateway" }
                     file.write_bytes(file.read_bytes() + b'\n# user edit\n')
                 else:
                     file.write_bytes(json.dumps(dict(json.loads(file.read_bytes()), note='user edit')).encode())
-                with self.assertRaisesRegex(ValueError, 'changed after activation'):
-                    native.dispatch(gateway, self.home)
+                native.dispatch(gateway, self.home)
+                self.assertIn('user edit', file.read_text())
                 native.dispatch(dict(gateway, force=True), self.home)
                 self.assertNotIn(self.key, file.read_text())
                 self.assertIn('user edit', file.read_text())
@@ -181,11 +444,14 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual(native.sync_claude_cache(home, 3426, 2), (None, False))
             self.assertEqual(native.sync_claude_cache(home, 3425, 0), (None, False))
             discovery.assert_not_called()
-            for count in (1, 2):
-                discovery.return_value = [{'id': 'claude-new'}] * count
-                with self.assertRaises(ValueError):
-                    native.sync_claude_cache(home, 3425, 2)
-                self.assertEqual(cache.read_bytes(), original)
+            discovery.return_value = [{'id': 'claude-new'}]
+            result = native.sync_claude_cache(home, 3425, 2)
+            self.assertEqual(result, (1, True), 'Claude protocol count is independent of the generic Magpie inventory')
+            cache.write_bytes(original)
+            discovery.return_value = [{'id': 'claude-new'}, {'id': 'claude-new'}]
+            with self.assertRaisesRegex(ValueError, 'duplicate IDs'):
+                native.sync_claude_cache(home, 3425, 2)
+            self.assertEqual(cache.read_bytes(), original)
 
     def test_unicode_routes_round_trip_through_native_catalogs_and_settings(self):
         model = 'cz/deepseek-v4.1-flash-官方'

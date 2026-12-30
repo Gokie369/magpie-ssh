@@ -178,6 +178,26 @@ class DaemonTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'selected configuration'):
             self.restart()
 
+    def test_stale_provider_endpoint_is_detected_after_daemon_restart(self):
+        expected = {
+            **self.config,
+            'model_providers': {
+                'Original': {'name': 'magpie-cloud', 'base_url': 'https://cloud.invalid/v1',
+                             'wire_api': 'responses', 'requires_openai_auth': False},
+            },
+        }
+        actual = {
+            **expected,
+            'model_providers': {
+                'Original': {'name': 'OpenAI', 'base_url': 'https://ps.air-outer.com/v1',
+                             'wire_api': 'responses', 'requires_openai_auth': True},
+            },
+        }
+        self.rpc.call.side_effect = [{'config': actual}]
+        with patch.object(daemon, 'CodexRpc', return_value=self.rpc):
+            with self.assertRaisesRegex(RuntimeError, 'provider configuration mismatch'):
+                daemon.verify(self.home, expected)
+
     def test_restored_config_must_not_keep_the_removed_catalog(self):
         old = dict(self.config)
         self.config.pop('model_catalog_json')

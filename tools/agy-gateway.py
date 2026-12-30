@@ -171,14 +171,24 @@ def status(home):
     record = load_obj(read_bytes(record_at(home)))
     active = bool(record.get('active'))
     cfg_path = path_at(home)
-    current_raw = read_bytes(cfg_path)
+    try:
+        current_raw = read_bytes(cfg_path)
+    except Exception:
+        current_raw = None
+        read_error = True
+    else:
+        read_error = False
     changed = active and digest(current_raw) != record.get('appliedHash')
     count = record.get('count', 0) if active else 0
+    try:
+        conflict = bool(changed and (read_error or not gateway_matches(current_raw, record)))
+    except Exception:
+        conflict = bool(changed)
     return {
         'active': active,
         'cloud': bool(record.get('cloud')) if active else False,
         'changed': bool(changed),
-        'conflict': bool(changed and not gateway_matches(current_raw, record)),
+        'conflict': conflict,
         'canRestore': active and not changed,
         'model': record.get('model') if active else None,
         'port': record.get('port') if active else None,
@@ -207,7 +217,7 @@ def dispatch(request, home):
 
     force = bool(request.get('force'))
     edited = active and digest(current_raw) != record.get('appliedHash')
-    compatible = action == 'agy-gateway-catalog' and gateway_matches(current_raw, record)
+    compatible = gateway_matches(current_raw, record) if active else False
     if edited and not compatible and not force:
         raise ValueError('Antigravity gateway configuration changed after activation; refusing overwrite')
 

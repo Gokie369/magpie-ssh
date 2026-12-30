@@ -14,7 +14,9 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import urlsplit
+import urllib.error
+import urllib.request
+from urllib.parse import urlencode, urlsplit
 
 _spec = importlib.util.spec_from_file_location("magpie_toml", os.path.join(os.path.dirname(__file__), "tools/toml-config.py"))
 toml = importlib.util.module_from_spec(_spec)
@@ -242,9 +244,46 @@ DIRECT_CLAUDE_ENV = ("ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL", "ANTHROPIC_API_KEY
                      "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL",
                      "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
                      "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
+CLAUDE_DIRECT_MANAGED_ENV = DIRECT_CLAUDE_ENV
+CLAUDE_MODEL_ENV = frozenset(("ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                              "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                              "ANTHROPIC_DEFAULT_FABLE_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"))
 
 
-def direct_config(raw, tool, model, direct):
+def claude_managed_hash(raw):
+    """Hash connection settings, leaving normal Claude model selection editable."""
+    config = load_json(raw)
+    env = config.get("env") if isinstance(config.get("env"), dict) else {}
+    managed = {"env": {key: env.get(key) for key in CLAUDE_DIRECT_MANAGED_ENV if key not in CLAUDE_MODEL_ENV},
+               "apiKeyHelper": config.get("apiKeyHelper")}
+    return digest(json.dumps(managed, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+
+
+def claude_direct_state(raw, record):
+    """Read the active direct Claude endpoint without returning credentials."""
+    try:
+        config = load_json(raw)
+    except Exception:
+        return {"provider": None, "baseUrl": None, "managedMatch": False}
+    env = config.get("env") if isinstance(config.get("env"), dict) else {}
+    managed_hash = record.get("managedHash")
+    if managed_hash:
+        managed_match = claude_managed_hash(raw) == managed_hash
+    else:
+        auth = record.get("auth")
+        auth_key = "ANTHROPIC_API_KEY" if auth == "apiKey" else "ANTHROPIC_AUTH_TOKEN"
+        other_key = "ANTHROPIC_AUTH_TOKEN" if auth == "apiKey" else "ANTHROPIC_API_KEY"
+        managed_match = (env.get("ANTHROPIC_BASE_URL") == record.get("baseUrl") and
+                         env.get("ANTHROPIC_MODEL") == record.get("model") and
+                         isinstance(env.get(auth_key), str) and not env.get(other_key))
+    return {
+        "provider": record.get("provider") if isinstance(record.get("provider"), str) else None,
+        "baseUrl": env.get("ANTHROPIC_BASE_URL") if isinstance(env.get("ANTHROPIC_BASE_URL"), str) else None,
+        "managedMatch": managed_match,
+    }
+
+
+def direct_config(raw, tool, model, direct, allow_existing_provider=False):
     if not isinstance(direct, dict) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", direct.get("provider", "")):
         raise ValueError("Invalid direct provider")
     url = direct.get("baseUrl", "")
@@ -260,7 +299,7 @@ def direct_config(raw, tool, model, direct):
     if tool == "codex":
         text = (raw or b"").decode("utf-8-sig")
         config = toml.loads(text)
-        if DIRECT_PROVIDER in config.get("model_providers", {}):
+        if DIRECT_PROVIDER in config.get("model_providers", {}) and not allow_existing_provider:
             raise ValueError("Existing panel_direct provider needs manual merge")
         # Keep previous providers and their auth separate from the direct connection.
         if direct.get("auth") not in ("apiKey", "bearer"):
@@ -290,7 +329,7 @@ def direct_config(raw, tool, model, direct):
     return (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
-def codex_managed_hash(raw):
+def codex_managed_hash(raw, full_provider=False):
     """Only integration fields, excluding the user's model and other CLI settings."""
     parsed = toml.loads((raw or b"").decode("utf-8-sig"))
     provider = parsed.get("model_provider")
@@ -298,8 +337,44 @@ def codex_managed_hash(raw):
     keys = ("name", "base_url", "wire_api", "requires_openai_auth", "experimental_bearer_token",
             "env_key", "env_key_instructions", "http_headers", "env_http_headers")
     managed = {"provider": provider, "catalog": parsed.get("model_catalog_json"),
-               "settings": {key: settings[key] for key in keys if key in settings}}
+               "settings": settings if full_provider and isinstance(settings, dict) else
+               {key: settings[key] for key in keys if key in settings}}
+    if full_provider and parsed.get("openai_base_url") is not None:
+        managed["openaiBaseUrl"] = parsed.get("openai_base_url")
     return digest(json.dumps(managed, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+
+
+def codex_direct_state(raw, record):
+    """Read the active direct provider from disk without exposing credentials."""
+    try:
+        parsed = toml.loads((raw or b"").decode("utf-8-sig"))
+    except Exception:
+        return {"providerId": None, "provider": None, "baseUrl": None, "managedMatch": False}
+    provider_id = parsed.get("model_provider")
+    providers = parsed.get("model_providers", {})
+    provider = providers.get(provider_id, {}) if isinstance(providers, dict) else {}
+    if not isinstance(provider, dict):
+        provider = {}
+    managed_hash = record.get("managedHash")
+    managed_match = bool(managed_hash and codex_managed_hash(raw, record.get("mode") == "direct") == managed_hash)
+    if not managed_hash:
+        # Records created before managedHash was introduced can still be
+        # checked against their non-secret provider fields.
+        auth = record.get("auth")
+        headers = provider.get("http_headers")
+        auth_shape = (auth == "bearer" and isinstance(provider.get("experimental_bearer_token"), str)) or (
+            auth == "apiKey" and isinstance(headers, dict) and isinstance(headers.get("x-api-key"), str))
+        managed_match = (provider_id == record.get("managedProvider") and
+                         provider.get("name") == record.get("provider") and
+                         provider.get("base_url") == record.get("baseUrl") and
+                         provider.get("wire_api") == "responses" and
+                         provider.get("requires_openai_auth") is False and auth_shape)
+    return {
+        "providerId": provider_id if isinstance(provider_id, str) else None,
+        "provider": provider.get("name") if isinstance(provider.get("name"), str) else None,
+        "baseUrl": provider.get("base_url") if isinstance(provider.get("base_url"), str) else None,
+        "managedMatch": managed_match,
+    }
 
 
 CODEX_PROVIDER_FIELDS = ("name", "base_url", "wire_api", "requires_openai_auth", "experimental_bearer_token",
@@ -488,31 +563,137 @@ def sync_claude_cache(home, port, expected_count):
     if raw is None:
         return None, False
     cache = load_json(raw)
-    if cache.get("baseUrl") != "http://127.0.0.1:%d" % port or not isinstance(cache.get("models"), list):
+    expected_base = "http://127.0.0.1:%d" % port
+    if ((cache.get("baseUrl") != expected_base and not cache.get("magpiePanelManaged"))
+            or not isinstance(cache.get("models"), list)):
         return None, False
     if not expected_count:
         return None, False
     models = discover_claude_models(port)
-    if len(models) != expected_count or len({item["id"] for item in models}) != expected_count:
-        raise ValueError("Claude gateway model count differs from Magpie; previous cache retained")
+    ids = [item["id"] for item in models]
+    if not models or len(set(ids)) != len(ids):
+        raise ValueError("Claude gateway catalog is empty or contains duplicate IDs; previous cache retained")
     previous = cache["models"]
     if (len(previous) == len(models) and all(isinstance(m, dict) and isinstance(m.get("id"), str) for m in previous)
             and {m["id"]: m for m in previous} == {m["id"]: m for m in models}):
         return len(models), False
     if read_bytes(file) != raw:
         raise ValueError("Claude updated its cache concurrently; retry sync")
-    cache.update(models=models, fetchedAt=int(time.time() * 1000))
+    cache.update(baseUrl=expected_base, models=models, fetchedAt=int(time.time() * 1000), magpiePanelManaged=True)
     atomic_write(file, json.dumps(cache, ensure_ascii=False).encode("utf-8"))
     if load_json(read_bytes(file)).get("models") != models:
         raise ValueError("Claude model cache verification failed")
     return len(models), True
 
 
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Do not forward gateway credentials to an endpoint redirect target."""
+    def redirect_request(self, request, file_pointer, code, message, headers, new_url):
+        return None
+
+
+def discover_direct_claude_models(direct):
+    """Read a complete Claude-compatible catalog from a cloud direct endpoint."""
+    base = str(direct.get("baseUrl", "")).rstrip("/")
+    if not re.search(r"/v1$", base, re.I):
+        base += "/v1"
+    headers = {"Accept": "application/json", "anthropic-version": "2023-06-01",
+               "User-Agent": "claude-cli/2.1.354 (external, cli)"}
+    if direct.get("auth") == "apiKey":
+        headers["x-api-key"] = direct.get("apiKey", "")
+    else:
+        headers["Authorization"] = "Bearer " + direct.get("apiKey", "")
+    opener = urllib.request.build_opener(NoRedirectHandler())
+    models = []
+    seen = set()
+    cursor = None
+    seen_cursors = set()
+    try:
+        for _ in range(100):
+            query = {"limit": 1000}
+            if cursor:
+                query["after_id"] = cursor
+            request = urllib.request.Request(base + "/models?" + urlencode(query), headers=headers)
+            try:
+                with opener.open(request, timeout=12) as response:
+                    status_code = response.getcode()
+                    if status_code != 200:
+                        raise ValueError("Claude direct model discovery failed (HTTP %s)" % status_code)
+                    raw = response.read(16 * 1024 * 1024 + 1)
+            except urllib.error.HTTPError as error:
+                raise ValueError("Claude direct model discovery failed (HTTP %s)" % error.code) from error
+            if len(raw) > 16 * 1024 * 1024:
+                raise ValueError("Claude direct model discovery returned an oversized catalog")
+            payload = json.loads(raw.decode("utf-8"))
+            if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+                raise ValueError("Claude direct model discovery returned an incomplete catalog")
+            page_ids = []
+            for item in payload["data"]:
+                if not isinstance(item, dict):
+                    raise ValueError("Claude direct model discovery returned an invalid model entry")
+                model_id = item.get("id") or item.get("name")
+                if not isinstance(model_id, str) or not MODEL.fullmatch(model_id):
+                    raise ValueError("Claude direct model discovery returned an invalid model ID")
+                if model_id in seen:
+                    raise ValueError("Claude direct model discovery returned a duplicate model ID")
+                seen.add(model_id)
+                page_ids.append(model_id)
+                models.append({key: item[key] for key in ("id", "display_name", "description")
+                               if isinstance(item.get(key), str) and item[key]})
+                if len(models) > 10000:
+                    raise ValueError("Claude direct model discovery returned too many models")
+            if payload.get("has_more") is not True:
+                break
+            next_cursor = payload.get("last_id") or payload.get("after_id") or (page_ids[-1] if page_ids else None)
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors or next_cursor == cursor:
+                raise ValueError("Claude direct model discovery returned an invalid pagination cursor")
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        else:
+            raise ValueError("Claude direct model discovery exceeded the pagination limit")
+    except urllib.error.URLError as error:
+        raise ValueError("Claude direct model discovery failed") from error
+    except (TimeoutError, OSError) as error:
+        raise ValueError("Claude direct model discovery failed") from error
+    if not models:
+        raise ValueError("Claude direct model discovery returned no models")
+    return models
+
+
+def prepare_direct_claude_cache(home, base_url, models):
+    directory = os.path.join(home, ".claude", "cache")
+    file = os.path.join(directory, "gateway-models.json")
+    if os.path.realpath(directory) != os.path.abspath(directory) or os.path.islink(file):
+        raise ValueError("Refusing symlink Claude model cache")
+    raw = read_bytes(file)
+    cache = load_json(raw) if raw is not None else {}
+    if not isinstance(cache.get("models", []), list):
+        raise ValueError("Claude model cache is invalid")
+    if raw is not None and cache.get("baseUrl") != base_url and not cache.get("magpiePanelManaged"):
+        raise ValueError("Claude model cache belongs to another source; refusing overwrite")
+    updated = dict(cache, baseUrl=base_url, models=models, fetchedAt=int(time.time() * 1000), magpiePanelManaged=True)
+    encoded = json.dumps(updated, ensure_ascii=False).encode("utf-8")
+    if (raw is not None and cache.get("baseUrl") == base_url and cache.get("models") == models
+            and cache.get("magpiePanelManaged") is True):
+        encoded = raw
+    return {"file": file, "previous": raw, "encoded": encoded, "count": len(models),
+            "changed": raw != encoded, "baseUrl": base_url, "models": models}
+
+
+def restore_file_bytes(file, raw):
+    if raw is None:
+        if os.path.lexists(file):
+            if os.path.islink(file):
+                raise ValueError("Refusing symlink during rollback")
+            os.unlink(file)
+    else:
+        atomic_write(file, raw)
+
+
 def claude_gateway_matches(raw, record):
     env = load_json(raw).get("env")
     return (isinstance(env, dict) and env.get("ANTHROPIC_BASE_URL") == "http://127.0.0.1:%s" % record.get("port")
             and env.get("ANTHROPIC_AUTH_TOKEN") == "magpie" and "ANTHROPIC_API_KEY" not in env
-            and env.get("ANTHROPIC_MODEL") == record.get("model")
             and env.get("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY") == "1")
 
 
@@ -635,26 +816,57 @@ def state_directory(home, tool, codex_home):
 
 def status(home, tool, state_dir, codex_home=None):
     file = paths(home, tool, codex_home)
-    raw = read_bytes(file)
+    read_error = False
+    try:
+        raw = read_bytes(file)
+    except Exception:
+        raw = None
+        read_error = True
     record_file = os.path.join(state_dir, tool + ".json")
     record = load_json(read_bytes(record_file))
     active = record.get("active", False)
     model = record.get("model")
+    parse_error = read_error
+    direct_state = {"providerId": None, "provider": None, "baseUrl": None, "managedMatch": True}
     if active and tool == "codex":
-        model = toml.loads((raw or b"").decode("utf-8-sig")).get("model", model)
+        try:
+            parsed = toml.loads((raw or b"").decode("utf-8-sig"))
+            model = parsed.get("model", model)
+        except Exception:
+            parsed = {}
+            parse_error = True
     changed = bool(active and digest(raw) != record.get("appliedHash"))
     direct = active and record.get("mode") == "direct"
+    if direct and tool == "codex":
+        direct_state = codex_direct_state(raw, record)
     if direct and tool == "claude":
-        model = load_json(raw).get("model", model)
-    conflict = changed and (direct or not (codex_catalog_compatible(raw, record, codex_home) if tool == "codex"
-                                           else claude_gateway_matches(raw, record)))
+        direct_state = claude_direct_state(raw, record)
+    managed_mismatch = bool(direct and tool in ("codex", "claude") and not direct_state["managedMatch"])
+    if direct and tool == "claude":
+        try:
+            model = load_json(raw).get("model", model)
+        except Exception:
+            parse_error = True
+    try:
+        if tool == "codex" and record.get("managedHash"):
+            compatible = codex_managed_hash(raw, record.get("mode") == "direct") == record.get("managedHash")
+        else:
+            compatible = (codex_catalog_compatible(raw, record, codex_home) if tool == "codex"
+                          else claude_gateway_matches(raw, record))
+    except Exception:
+        compatible = False
+        parse_error = True
+    conflict = (parse_error or managed_mismatch or (changed and not direct and not compatible))
+    provider_name = direct_state["provider"] or (record.get("provider") if direct else None)
+    base_url = direct_state["baseUrl"] or (record.get("baseUrl") if direct else None)
     return {
         "active": bool(active),
         "mode": "direct" if direct else "gateway" if active else "original",
-        **({"provider": record["provider"], "baseUrl": record["baseUrl"], "auth": record["auth"]} if direct else {}),
+        **({"provider": provider_name, "baseUrl": base_url, "auth": record["auth"],
+            "configurationMismatch": managed_mismatch} if direct else {}),
         "changed": changed,
         "conflict": conflict,
-        "canRestore": bool(active and digest(raw) == record.get("appliedHash")),
+        "canRestore": bool(active and digest(raw) == record.get("appliedHash") and not managed_mismatch and not parse_error),
         "file": file,
         "port": record.get("port") if active else None,
         "model": model if active else None,
@@ -848,10 +1060,20 @@ def dispatch(request, home=None):
     file = paths(home, tool, codex_home)
     raw = read_bytes(file)
     record_file = os.path.join(state_dir, tool + ".json")
-    record = load_json(read_bytes(record_file))
+    record_raw = read_bytes(record_file)
+    record = load_json(record_raw)
     force = bool(request.get("force"))
     if record.get("active") and digest(raw) != record.get("appliedHash") and not force:
-        raise ValueError("Configuration changed after activation; refusing overwrite. Merge the backup manually.")
+        managed_fields_unchanged = False
+        if action == "apply":
+            if tool == "codex" and record.get("managedHash"):
+                managed_fields_unchanged = codex_managed_hash(raw, record.get("mode") == "direct") == record.get("managedHash")
+            elif tool == "claude" and record.get("mode") == "direct" and record.get("managedHash"):
+                managed_fields_unchanged = claude_managed_hash(raw) == record.get("managedHash")
+            elif tool == "claude" and record.get("mode") != "direct":
+                managed_fields_unchanged = claude_gateway_matches(raw, record)
+        if not managed_fields_unchanged:
+            raise ValueError("Configuration changed after activation; refusing overwrite. Merge the backup manually.")
     os.makedirs(state_dir, mode=0o700, exist_ok=True)
     os.chmod(state_dir, 0o700)
     if action == "restore":
@@ -927,16 +1149,30 @@ def dispatch(request, home=None):
         pass
     catalog_path = os.path.join(codex_home, "magpie-models.json") if tool == "codex" else None
     managed_windows = {}
+    direct_claude_models = None
+    direct_claude_cache = None
+    direct_codex_catalog_changed = False
     if direct:
         if tool == "codex" and direct.get("models") is not None:
             models = direct.get("models")
             if (not isinstance(models, list) or len(models) > 10000 or
                     any(not isinstance(item, str) or not MODEL.fullmatch(item) for item in models)):
                 raise ValueError("Invalid direct Codex model catalog")
+            cloud_catalog = os.path.join(codex_home, "magpie-cloud-models.json")
+            previous_cloud_catalog = read_bytes(cloud_catalog)
             direct["catalogPath"] = codex_catalog(
                 home, model, models, direct.get("metadata"), codex_home, True,
                 direct.get("codexLevels"), direct.get("codexCapabilities"), "magpie-cloud-models.json")
-        updated = direct_config(source, tool, model, direct)
+            direct_codex_catalog_changed = previous_cloud_catalog != read_bytes(cloud_catalog)
+        if tool == "claude" and direct.get("syncClaudeCatalog"):
+            direct_claude_models = discover_direct_claude_models(direct)
+            claude_ids = [item["id"] for item in direct_claude_models]
+            if model not in claude_ids:
+                model = next((item for item in claude_ids if re.search(r"claude|anthropic", item, re.I)), claude_ids[0])
+            direct["model"] = model
+            direct_claude_cache = prepare_direct_claude_cache(home, direct["baseUrl"], direct_claude_models)
+        updated = direct_config(source, tool, model, direct,
+                                allow_existing_provider=record.get("active") and record.get("mode") == "direct")
     elif tool == "codex":
         updated = codex_config(source, port, model, catalog_path)
     else:
@@ -971,8 +1207,10 @@ def dispatch(request, home=None):
     record["bypassApplied"] = tool == "claude" and bypass
     record.update({"active": True, "appliedHash": digest(updated), "port": port, "model": model})
     if tool == "codex":
-        record["managedHash"] = codex_managed_hash(updated)
+        record["managedHash"] = codex_managed_hash(updated, bool(direct))
         record["managedProvider"] = toml.loads(updated.decode("utf-8-sig")).get("model_provider")
+    elif tool == "claude" and direct:
+        record["managedHash"] = claude_managed_hash(updated)
     elif not direct:
         record.update(nativeClaudeDefaults=True, managedWindows=managed_windows)
         managed_models = set(record.get("managedModels") or [])
@@ -981,11 +1219,42 @@ def dispatch(request, home=None):
             if isinstance(name, str) and MODEL.fullmatch(name):
                 managed_models.add(name)
         record["managedModels"] = sorted(managed_models)
-    # Save recoverable metadata first; a failed config write is detected as a hash conflict.
-    atomic_write(record_file, json.dumps(record).encode("utf-8"))
-    atomic_write(file, updated)
+    # Direct cloud Claude owns two files. Preflight both and roll both back if
+    # either update or verification fails, so a failed sync cannot leave a new
+    # endpoint paired with an old model cache.
+    if direct_claude_cache is not None:
+        record_encoded = json.dumps(record).encode("utf-8")
+        try:
+            if updated != raw:
+                atomic_write(file, updated)
+            if direct_claude_cache["changed"]:
+                atomic_write(direct_claude_cache["file"], direct_claude_cache["encoded"])
+            verified = load_json(read_bytes(direct_claude_cache["file"]))
+            if verified.get("baseUrl") != direct_claude_cache["baseUrl"] or verified.get("models") != direct_claude_cache["models"]:
+                raise ValueError("Claude direct model cache verification failed")
+            atomic_write(record_file, record_encoded)
+        except Exception as error:
+            rollback_failed = False
+            for rollback_file, previous in ((file, raw), (direct_claude_cache["file"], direct_claude_cache["previous"]),
+                                            (record_file, record_raw)):
+                try:
+                    restore_file_bytes(rollback_file, previous)
+                except Exception:
+                    rollback_failed = True
+            message = ("Cloud Claude sync failed and rollback could not be fully verified" if rollback_failed
+                       else "Cloud Claude sync failed; the previous configuration was restored")
+            raise ValueError(message) from error
+    else:
+        # Save recoverable metadata first; a failed config write is detected as a hash conflict.
+        atomic_write(record_file, json.dumps(record).encode("utf-8"))
+        atomic_write(file, updated)
+    cache_count = None
+    cache_changed = False
+    if direct_claude_cache is not None:
+        cache_count, cache_changed = direct_claude_cache["count"], direct_claude_cache["changed"]
     return {"applied": True, "changed": updated != raw, "file": file, "backup": record["backup"], "port": port, "model": model,
-            "native": status(home, tool, state_dir, codex_home)}
+            "cacheCount": cache_count, "cacheChanged": cache_changed, "catalogChanged": direct_codex_catalog_changed,
+            "count": cache_count, "native": status(home, tool, state_dir, codex_home)}
 
 
 if __name__ == "__main__":

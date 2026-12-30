@@ -61,6 +61,66 @@ def encoded(value):
     return (json.dumps(value, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
 
 
+def managed_settings_hash(raw):
+    """Hash only the Antigravity CLI fields managed by this integration."""
+    config = obj(raw)
+    custom_config = config.get('customModelsConfig', {})
+    if not isinstance(custom_config, dict):
+        raise ValueError('agy customModelsConfig must be an object')
+    custom = custom_config.get('customModels', {})
+    if not isinstance(custom, dict):
+        raise ValueError('agy customModels must be an object')
+    managed = {
+        'modelProvider': config.get('modelProvider'),
+        'magpieModels': {key: value for key, value in custom.items() if isinstance(key, str) and key.startswith('magpie/')},
+        'gateway': config.get('gateway'),
+    }
+    return digest(json.dumps(managed, ensure_ascii=False, sort_keys=True).encode('utf-8'))
+
+
+def restore_settings(current_raw, original_raw, imported_custom=None):
+    """Restore integration fields and retain unrelated CLI settings and models."""
+    current = obj(current_raw)
+    original = obj(original_raw) if original_raw is not None else {}
+    current_custom_config = current.setdefault('customModelsConfig', {})
+    original_custom_config = original.get('customModelsConfig', {})
+    if not isinstance(current_custom_config, dict) or not isinstance(original_custom_config, dict):
+        raise ValueError('agy customModelsConfig must be an object for safe restore')
+    current_custom = current_custom_config.setdefault('customModels', {})
+    original_custom = original_custom_config.get('customModels', {})
+    if not isinstance(current_custom, dict) or not isinstance(original_custom, dict):
+        raise ValueError('agy customModels must be an object for safe restore')
+    for key in list(current_custom):
+        if isinstance(key, str) and key.startswith('magpie/'):
+            current_custom.pop(key)
+    for key, value in original_custom.items():
+        if isinstance(key, str) and key.startswith('magpie/'):
+            current_custom[key] = copy.deepcopy(value)
+    for key, value in (imported_custom or {}).items():
+        if key not in original_custom and current_custom.get(key) == value:
+            current_custom.pop(key, None)
+    if not current_custom and not original_custom:
+        current_custom_config.pop('customModels', None)
+        if not current_custom_config and not isinstance(original.get('customModelsConfig'), dict):
+            current.pop('customModelsConfig', None)
+
+    if 'modelProvider' in original:
+        current['modelProvider'] = copy.deepcopy(original['modelProvider'])
+    else:
+        current.pop('modelProvider', None)
+    selected = current.get('model')
+    if isinstance(selected, str) and selected.startswith('magpie/'):
+        if 'model' in original:
+            current['model'] = copy.deepcopy(original['model'])
+        else:
+            current.pop('model', None)
+    if 'gateway' in original:
+        current['gateway'] = copy.deepcopy(original['gateway'])
+    else:
+        current.pop('gateway', None)
+    return original_raw if current == original else encoded(current)
+
+
 def write(path, raw, mode=0o600):
     path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     if path.is_symlink():
@@ -272,7 +332,19 @@ def commit(home, changes, record):
 
 def integration_intact(name, raw, record):
     if name == SETTINGS and raw is not None:
-        # A picker-only change is safe if the selected route was actually offered.
+        # Model selection and unrelated settings may change while the CLI runs.
+        # Keep protecting the provider and the exact Magpie routes we installed.
+        saved = record['files'][SETTINGS]
+        managed_hash = saved.get('managedHash')
+        if managed_hash:
+            if managed_settings_hash(raw) != managed_hash:
+                return False
+            config = obj(raw)
+            key = config.get('model')
+            custom = config.get('customModelsConfig', {}).get('customModels', {})
+            return (isinstance(key, str) and key.startswith('magpie/') and isinstance(custom, dict)
+                    and key in custom)
+        # Older activation records use the previous exact-file validation.
         config = obj(raw)
         key = config.get('model')
         custom = config.get('customModelsConfig', {})
@@ -292,14 +364,31 @@ def status(home):
     changed = conflict = False
     if active:
         for name, saved in record.get('files', {}).items():
-            raw = read(path_at(home, name))
-            if digest(raw) != saved.get('appliedHash'):
+            try:
+                raw = read(path_at(home, name))
+                if digest(raw) != saved.get('appliedHash'):
+                    changed = True
+                    intact = integration_intact(name, raw, record)
+                    if not intact:
+                        conflict = True
+            except Exception:
                 changed = True
-                if not integration_intact(name, raw, record):
-                    conflict = True
+                conflict = True
+    model = record.get('model') if active else None
+    if active:
+        try:
+            config = obj(read(path_at(home, SETTINGS)))
+            key = config.get('model')
+            custom_config = config.get('customModelsConfig', {})
+            custom = custom_config.get('customModels', {}) if isinstance(custom_config, dict) else {}
+            entry = custom.get(key, {}) if isinstance(custom, dict) and isinstance(key, str) else {}
+            if isinstance(entry, dict) and isinstance(entry.get('modelName'), str):
+                model = entry['modelName']
+        except Exception:
+            pass
     return {'active': active, 'cloud': bool(record.get('cloud')) if active else False,
             'changed': changed, 'conflict': conflict, 'canRestore': active and not changed,
-            'model': record.get('model') if active else None, 'port': record.get('port') if active else None,
+            'model': model, 'port': record.get('port') if active else None,
             'file': str(home / SETTINGS), 'profiles': [str(home / name) for name in record.get('files', {}) if name in PROFILES]}
 
 
@@ -335,8 +424,20 @@ def dispatch(request, home):
         for name, saved in record['files'].items():
             current = read(path_at(home, name))
             original = baseline(home, name, saved)
-            changes[name] = (without_block(current) if name in PROFILES and current is not None and
-                             digest(current) != saved.get('appliedHash') else original)
+            if name in PROFILES and current is not None and digest(current) != saved.get('appliedHash'):
+                changes[name] = without_block(current)
+            elif name == SETTINGS and current is not None:
+                try:
+                    user_original = baseline(home, USER_SETTINGS, record['userSettings']) if record.get('userSettings') else None
+                    user_custom_config = obj(user_original).get('customModelsConfig', {}) if user_original is not None else {}
+                    imported_custom = user_custom_config.get('customModels', {}) if isinstance(user_custom_config, dict) else {}
+                    changes[name] = restore_settings(current, original, imported_custom)
+                except Exception:
+                    if not request.get('force'):
+                        raise
+                    changes[name] = original
+            else:
+                changes[name] = original
         if cleanup:
             changes[cleanup[0]] = cleanup[1]
         record['active'] = False
@@ -392,6 +493,8 @@ def dispatch(request, home):
                 write(backup_at(home, name), raw, saved['mode'])
             record['files'][name] = saved
         record['files'][name]['appliedHash'] = digest(changes[name])
+        if name == SETTINGS:
+            record['files'][name]['managedHash'] = managed_settings_hash(changes[name])
     result_config = obj(changes[SETTINGS])
     entry = result_config['customModelsConfig']['customModels'].get(key, {})
     record.update(active=True, port=port, model=entry.get('modelName', model), selectedKey=key,

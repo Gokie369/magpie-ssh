@@ -523,7 +523,9 @@ class ClaudeCacheError(ValueError):
 
 
 def discover_claude_models(port):
-    # Magpie exposes Claude-compatible aliases only for Claude CLI requests.
+    # Claude-compatible gateways may expose the complete Magpie catalog.
+    # The Claude client sends the selected ID through the Anthropic protocol,
+    # so filtering by the display name would silently hide valid routes.
     import http.client
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
@@ -546,14 +548,14 @@ def discover_claude_models(port):
     models = []
     for item in payload["data"]:
         name = item.get("id") if isinstance(item, dict) else None
-        if not isinstance(name, str) or not MODEL.fullmatch(name) or not re.search("claude|anthropic", name, re.I):
+        if not isinstance(name, str) or not MODEL.fullmatch(name):
             raise ValueError("Invalid Claude gateway model alias")
         models.append({key: item[key] for key in ("id", "display_name", "description")
                        if isinstance(item.get(key), str) and item[key]})
     return models
 
 
-def sync_claude_cache(home, port, expected_count):
+def sync_claude_cache(home, port, expected_count, discovered_models=None):
     # Only maintain an existing Claude cache bound to this exact tunnel.
     directory = os.path.join(home, ".claude", "cache")
     file = os.path.join(directory, "gateway-models.json")
@@ -569,7 +571,7 @@ def sync_claude_cache(home, port, expected_count):
         return None, False
     if not expected_count:
         return None, False
-    models = discover_claude_models(port)
+    models = discovered_models if discovered_models is not None else discover_claude_models(port)
     ids = [item["id"] for item in models]
     if not models or len(set(ids)) != len(ids):
         raise ValueError("Claude gateway catalog is empty or contains duplicate IDs; previous cache retained")
@@ -660,7 +662,7 @@ def discover_direct_claude_models(direct):
     return models
 
 
-def prepare_direct_claude_cache(home, base_url, models):
+def prepare_direct_claude_cache(home, base_url, models, allow_managed_migration=False):
     directory = os.path.join(home, ".claude", "cache")
     file = os.path.join(directory, "gateway-models.json")
     if os.path.realpath(directory) != os.path.abspath(directory) or os.path.islink(file):
@@ -669,15 +671,85 @@ def prepare_direct_claude_cache(home, base_url, models):
     cache = load_json(raw) if raw is not None else {}
     if not isinstance(cache.get("models", []), list):
         raise ValueError("Claude model cache is invalid")
-    if raw is not None and cache.get("baseUrl") != base_url and not cache.get("magpiePanelManaged"):
+    if (raw is not None and cache.get("baseUrl") != base_url
+            and not cache.get("magpiePanelManaged") and not allow_managed_migration):
         raise ValueError("Claude model cache belongs to another source; refusing overwrite")
-    updated = dict(cache, baseUrl=base_url, models=models, fetchedAt=int(time.time() * 1000), magpiePanelManaged=True)
-    encoded = json.dumps(updated, ensure_ascii=False).encode("utf-8")
     if (raw is not None and cache.get("baseUrl") == base_url and cache.get("models") == models
             and cache.get("magpiePanelManaged") is True):
         encoded = raw
+    else:
+        updated = dict(cache, baseUrl=base_url, models=models, fetchedAt=int(time.time() * 1000), magpiePanelManaged=True)
+        encoded = json.dumps(updated, ensure_ascii=False).encode("utf-8")
     return {"file": file, "previous": raw, "encoded": encoded, "count": len(models),
             "changed": raw != encoded, "baseUrl": base_url, "models": models}
+
+
+def prepare_t3_claude_cache(home, models):
+    """Prepare a T3 Claude provider catalog without changing user model preferences."""
+    file = os.path.join(home, ".t3", "caches", "claudeAgent.json")
+    state_file = os.path.join(home, ".t3", "userdata", "claude-magpie-catalog-sync.json")
+    if not os.path.exists(file):
+        return None
+    raw = read_bytes(file)
+    cache = load_json(raw)
+    if not isinstance(cache, dict) or not isinstance(cache.get("models"), list):
+        raise ValueError("T3 Claude model cache is invalid")
+    normalized = []
+    seen = set()
+    for item in models:
+        model_id = item.get("id") if isinstance(item, dict) else None
+        if not isinstance(model_id, str) or not MODEL.fullmatch(model_id) or model_id in seen:
+            raise ValueError("Claude gateway catalog contains an invalid or duplicate model ID")
+        seen.add(model_id)
+        name = item.get("display_name") if isinstance(item.get("display_name"), str) else model_id
+        normalized.append({"slug": model_id, "name": name})
+    if not normalized:
+        raise ValueError("Claude gateway catalog is empty")
+
+    state_raw = read_bytes(state_file)
+    state = load_json(state_raw) if state_raw is not None else {}
+    managed_ids = set(state.get("modelIds") or []) if isinstance(state, dict) else set()
+    current_by_id = {}
+    preserved = []
+    for item in cache["models"]:
+        if not isinstance(item, dict):
+            raise ValueError("T3 Claude model cache contains an invalid entry")
+        model_id = item.get("slug") or item.get("id")
+        if not isinstance(model_id, str):
+            preserved.append(item)
+            continue
+        if model_id in managed_ids and model_id not in seen:
+            continue
+        current_by_id[model_id] = item
+        preserved.append(item)
+    for item in normalized:
+        model_id = item["slug"]
+        existing = current_by_id.get(model_id)
+        if model_id in managed_ids or existing is None:
+            current_by_id[model_id] = item
+            if existing is not None:
+                preserved = [candidate for candidate in preserved
+                             if (candidate.get("slug") or candidate.get("id")) != model_id]
+                preserved.append(item)
+        else:
+            # Preserve a user's custom metadata for an already registered model.
+            current_by_id[model_id] = existing
+    for item in normalized:
+        model_id = item["slug"]
+        if not any((candidate.get("slug") or candidate.get("id")) == model_id for candidate in preserved):
+            preserved.append(item)
+    updated = dict(cache)
+    updated["models"] = preserved
+    encoded = json.dumps(updated, ensure_ascii=False).encode("utf-8")
+    next_state = {"modelIds": [item["slug"] for item in normalized],
+                  "syncedAt": int(time.time() * 1000)}
+    state_encoded = (state_raw if isinstance(state, dict) and state.get("modelIds") == next_state["modelIds"]
+                     else json.dumps(next_state, ensure_ascii=False).encode("utf-8"))
+    changed = raw != encoded or state_raw != state_encoded
+    return {"file": file, "previous": raw, "encoded": encoded,
+            "stateFile": state_file, "statePrevious": state_raw,
+            "stateEncoded": state_encoded, "count": len(normalized),
+            "changed": changed, "models": normalized}
 
 
 def restore_file_bytes(file, raw):
@@ -688,6 +760,29 @@ def restore_file_bytes(file, raw):
             os.unlink(file)
     else:
         atomic_write(file, raw)
+
+
+def commit_t3_claude_cache(plan):
+    if plan is None:
+        return None, False
+    if not plan["changed"]:
+        return plan["count"], False
+    try:
+        atomic_write(plan["file"], plan["encoded"])
+        atomic_write(plan["stateFile"], plan["stateEncoded"])
+        verified = load_json(read_bytes(plan["file"]))
+        ids = {item.get("slug") for item in verified.get("models", [])
+               if isinstance(item, dict) and isinstance(item.get("slug"), str)}
+        if not {item["slug"] for item in plan["models"]}.issubset(ids):
+            raise ValueError("T3 Claude model cache verification failed")
+    except Exception:
+        try:
+            restore_file_bytes(plan["file"], plan["previous"])
+            restore_file_bytes(plan["stateFile"], plan["statePrevious"])
+        except Exception as rollback_error:
+            raise ValueError("T3 Claude cache update failed and rollback could not be fully verified") from rollback_error
+        raise
+    return plan["count"], True
 
 
 def claude_gateway_matches(raw, record):
@@ -994,12 +1089,19 @@ def dispatch(request, home=None):
             managed.update(name for name in (request.get("windows") or {}) if MODEL.fullmatch(name))
             record.update({"model": model, "managedModels": sorted(managed | {model})})
             atomic_write(record_file, json.dumps(record).encode("utf-8"))
+        t3_models = None
+        t3_cache_file = os.path.join(home, ".t3", "caches", "claudeAgent.json")
+        if os.path.exists(t3_cache_file):
+            t3_models = discover_claude_models(port)
         try:
-            cache_count, refreshed = sync_claude_cache(home, port, len(models))
+            cache_count, refreshed = sync_claude_cache(home, port, len(models), t3_models)
         except Exception as error:
             raise ClaudeCacheError("Claude gateway cache verification failed: %s" % error) from error
-        return {"changed": changed or refreshed, "model": model, "count": len(models),
+        t3_plan = prepare_t3_claude_cache(home, t3_models or []) if t3_models is not None else None
+        t3_cache_count, t3_cache_changed = commit_t3_claude_cache(t3_plan)
+        return {"changed": changed or refreshed or t3_cache_changed, "model": model, "count": len(models),
                 "cacheCount": cache_count, "cacheChanged": refreshed,
+                "t3CacheCount": t3_cache_count, "t3CacheChanged": t3_cache_changed,
                 "native": status(home, "claude", state_dir, codex_home)}
     if action == "catalog":
         state_dir = state_directory(home, "codex", codex_home)
@@ -1151,6 +1253,7 @@ def dispatch(request, home=None):
     managed_windows = {}
     direct_claude_models = None
     direct_claude_cache = None
+    direct_t3_claude_cache = None
     direct_codex_catalog_changed = False
     if direct:
         if tool == "codex" and direct.get("models") is not None:
@@ -1170,7 +1273,10 @@ def dispatch(request, home=None):
             if model not in claude_ids:
                 model = next((item for item in claude_ids if re.search(r"claude|anthropic", item, re.I)), claude_ids[0])
             direct["model"] = model
-            direct_claude_cache = prepare_direct_claude_cache(home, direct["baseUrl"], direct_claude_models)
+            direct_claude_cache = prepare_direct_claude_cache(
+                home, direct["baseUrl"], direct_claude_models,
+                allow_managed_migration=bool(record.get("active")))
+            direct_t3_claude_cache = prepare_t3_claude_cache(home, direct_claude_models)
         updated = direct_config(source, tool, model, direct,
                                 allow_existing_provider=record.get("active") and record.get("mode") == "direct")
     elif tool == "codex":
@@ -1232,11 +1338,23 @@ def dispatch(request, home=None):
             verified = load_json(read_bytes(direct_claude_cache["file"]))
             if verified.get("baseUrl") != direct_claude_cache["baseUrl"] or verified.get("models") != direct_claude_cache["models"]:
                 raise ValueError("Claude direct model cache verification failed")
+            if direct_t3_claude_cache is not None and direct_t3_claude_cache["changed"]:
+                atomic_write(direct_t3_claude_cache["file"], direct_t3_claude_cache["encoded"])
+                atomic_write(direct_t3_claude_cache["stateFile"], direct_t3_claude_cache["stateEncoded"])
+                t3_verified = load_json(read_bytes(direct_t3_claude_cache["file"]))
+                t3_ids = {item.get("slug") for item in t3_verified.get("models", [])
+                          if isinstance(item, dict) and isinstance(item.get("slug"), str)}
+                if not {item["slug"] for item in direct_t3_claude_cache["models"]}.issubset(t3_ids):
+                    raise ValueError("T3 Claude model cache verification failed")
             atomic_write(record_file, record_encoded)
         except Exception as error:
             rollback_failed = False
-            for rollback_file, previous in ((file, raw), (direct_claude_cache["file"], direct_claude_cache["previous"]),
-                                            (record_file, record_raw)):
+            rollback_files = [(file, raw), (direct_claude_cache["file"], direct_claude_cache["previous"])]
+            if direct_t3_claude_cache is not None:
+                rollback_files.extend(((direct_t3_claude_cache["file"], direct_t3_claude_cache["previous"]),
+                                       (direct_t3_claude_cache["stateFile"], direct_t3_claude_cache["statePrevious"])))
+            rollback_files.append((record_file, record_raw))
+            for rollback_file, previous in rollback_files:
                 try:
                     restore_file_bytes(rollback_file, previous)
                 except Exception:
@@ -1250,10 +1368,16 @@ def dispatch(request, home=None):
         atomic_write(file, updated)
     cache_count = None
     cache_changed = False
+    t3_cache_count = None
+    t3_cache_changed = False
     if direct_claude_cache is not None:
         cache_count, cache_changed = direct_claude_cache["count"], direct_claude_cache["changed"]
-    return {"applied": True, "changed": updated != raw, "file": file, "backup": record["backup"], "port": port, "model": model,
-            "cacheCount": cache_count, "cacheChanged": cache_changed, "catalogChanged": direct_codex_catalog_changed,
+    if direct_t3_claude_cache is not None:
+        t3_cache_count, t3_cache_changed = direct_t3_claude_cache["count"], direct_t3_claude_cache["changed"]
+    return {"applied": True, "changed": updated != raw or cache_changed or t3_cache_changed, "file": file, "backup": record["backup"], "port": port, "model": model,
+            "cacheCount": cache_count, "cacheChanged": cache_changed,
+            "t3CacheCount": t3_cache_count, "t3CacheChanged": t3_cache_changed,
+            "catalogChanged": direct_codex_catalog_changed,
             "count": cache_count, "native": status(home, tool, state_dir, codex_home)}
 
 

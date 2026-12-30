@@ -372,6 +372,43 @@ http_headers = { old = "gateway" }
         original['permissions'] = updated['permissions']
         self.assertEqual(json.loads(file.read_bytes()), original)
 
+    def test_claude_direct_migrates_panel_cache_and_t3_catalog_without_backup_churn(self):
+        file = Path(self.home) / '.claude/settings.json'
+        native.atomic_write(file, json.dumps({'model': 'old'}).encode())
+        native.dispatch({'action': 'apply', 'tool': 'claude', 'port': 3425, 'model': 'old'}, self.home)
+        claude_cache = Path(self.home) / '.claude/cache/gateway-models.json'
+        native.atomic_write(claude_cache, json.dumps({
+            'baseUrl': 'http://127.0.0.1:3425',
+            'models': [{'id': 'old-route'}],
+        }).encode())
+        t3_cache = Path(self.home) / '.t3/caches/claudeAgent.json'
+        native.atomic_write(t3_cache, json.dumps({
+            'status': 'ready',
+            'models': [{'slug': 'claude-sonnet-5', 'name': 'Claude Sonnet 5'},
+                       {'slug': 'user/custom', 'name': 'User Custom'}],
+        }).encode())
+        models = [{'id': 'auto/deepseek-v4.1-flash', 'display_name': 'DeepSeek'},
+                  {'id': 'anthropic/magpie-new', 'display_name': 'Magpie New'}]
+        direct = {'provider': 'magpie-cloud', 'baseUrl': 'https://cloud.invalid/v1',
+                  'apiKey': self.key, 'auth': 'bearer', 'syncClaudeCatalog': True}
+        with patch.object(native, 'discover_direct_claude_models', return_value=models):
+            result = native.dispatch({'action': 'apply', 'tool': 'claude', 'model': 'auto/deepseek-v4.1-flash',
+                                      'direct': direct}, self.home)
+            self.assertEqual(result['cacheCount'], 2)
+            self.assertEqual(result['t3CacheCount'], 2)
+            self.assertTrue(result['t3CacheChanged'])
+            self.assertEqual(json.loads(claude_cache.read_bytes())['baseUrl'], 'https://cloud.invalid/v1')
+            self.assertEqual([item['id'] for item in json.loads(claude_cache.read_bytes())['models']],
+                             ['auto/deepseek-v4.1-flash', 'anthropic/magpie-new'])
+            t3_ids = {item['slug'] for item in json.loads(t3_cache.read_bytes())['models']}
+            self.assertEqual(t3_ids, {'claude-sonnet-5', 'user/custom', 'auto/deepseek-v4.1-flash', 'anthropic/magpie-new'})
+            self.assertFalse((Path(self.home) / '.claude/settings.json.magpie-panel.bak').exists())
+            self.assertFalse((Path(self.home) / '.t3/caches/claudeAgent.json.magpie-panel.bak').exists())
+            again = native.dispatch({'action': 'apply', 'tool': 'claude', 'model': 'auto/deepseek-v4.1-flash',
+                                     'direct': direct}, self.home)
+            self.assertFalse(again['cacheChanged'])
+            self.assertFalse(again['t3CacheChanged'])
+
     def test_gateway_direct_roundtrip_preserves_edits_and_first_backup(self):
         template = type('Result', (), {'stdout': json.dumps({'models': [{'slug': 'template'}]})})()
         with patch.object(native.subprocess, 'run', return_value=template):

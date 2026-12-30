@@ -490,6 +490,23 @@ class CatalogTests(unittest.TestCase):
                 native.sync_claude_cache(home, 3425, 2)
             self.assertEqual(cache.read_bytes(), original)
 
+    def test_local_claude_catalog_sync_updates_t3_without_touching_native_preferences(self):
+        with tempfile.TemporaryDirectory() as home, patch.object(native, 'discover_claude_models', return_value=[
+                {'id': 'auto/deepseek-v4.1-flash', 'display_name': 'DeepSeek'},
+                {'id': 'anthropic/magpie-new', 'display_name': 'Magpie New'}]) as discovery:
+            native.dispatch({'action': 'apply', 'tool': 'claude', 'port': 3425, 'model': 'old'}, home)
+            t3_cache = Path(home) / '.t3/caches/claudeAgent.json'
+            native.atomic_write(t3_cache, json.dumps({
+                'models': [{'slug': 'claude-sonnet-5', 'name': 'Claude Sonnet 5'}],
+                'status': 'ready',
+            }).encode())
+            result = native.dispatch({'action': 'claude-catalog', 'extra': ['old'], 'model': 'old'}, home)
+            self.assertEqual(result['t3CacheCount'], 2)
+            self.assertTrue(result['t3CacheChanged'])
+            self.assertEqual({item['slug'] for item in json.loads(t3_cache.read_bytes())['models']},
+                             {'claude-sonnet-5', 'auto/deepseek-v4.1-flash', 'anthropic/magpie-new'})
+            discovery.assert_called_once_with(3425)
+
     def test_unicode_routes_round_trip_through_native_catalogs_and_settings(self):
         model = 'cz/deepseek-v4.1-flash-官方'
         template = type('Result', (), {'stdout': json.dumps({'models': [{'slug': 'template'}]})})()

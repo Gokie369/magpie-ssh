@@ -136,38 +136,32 @@ Codex 配置通过完整 TOML 解析器读取，写入前校验编辑后的语�
 
 Codex/Claude 接入都会先按字节保存一份固定原始快照，不会反复追加备份。点击“恢复 Codex”或“恢复 Claude”即可恢复接入前由面板管理的配置。若配置已被修改，恢复前会要求确认，并只还原面板管理的字段，保留其他当前设置；被修改过的管理字段会被覆盖，不会另建当前文件备份。配置未发生冲突时，恢复会写回原始快照。恢复 Codex 时，面板还会重启它的后台 app-server，以清除缓存的模型目录。重启会中断正在运行的 Codex 任务；之后请退出并重新打开 Codex TUI，VS Code 里的 Codex 窗口也要重新加载，列表才会更新。
 
-## Magpie 来源切换
+## 云端直连 Agent 配置
 
-“配置同步”页面提供一个统一的来源选择，所有远端 Agent 都使用这里的选择。选择“本地 Magpie · SSH 反向隧道”时，服务器通过 SSH 反向隧道访问本机 Magpie。选择“云端 Magpie · 远程直连”时，服务器使用云端部署的 HTTPS 地址和 Key。面板会保存来源选择，两种来源共用同一套同步详情。
+侧栏中的**云端直连**页面可以把选定服务器上的 Codex、Claude Code、Antigravity CLI 和 Antigravity 共享网关配置为直接调用云端 Magpie。SSH 只负责把配置和模型目录写入远端。应用完成后，Agent 通过云端 Base URL 请求模型，不需要本地 SSH 反向隧道。
 
-切换后点击“应用来源并同步”。云端模式先通过 `/v1/models` 验证凭据，再尝试读取带 `client_version=0.180.0` 的版本化 Codex 目录，随后同步每台 SSH 服务器上的 Codex、Claude Code、OpenCode、Antigravity CLI（`agy`）和 Antigravity 共享网关。服务器使用本项目 ACP 启动器时也会同步 T3 Antigravity，其他 T3 安装会显示跳过。
+面板在写入前会读取 /v1/models。它兼容 data 和 models 两种返回格式，限制分页规模，并合并可选的 Codex 版本化目录。选定的 Agent 会使用同一份完整模型 ID 集合。Codex 会接收上下文上限、输出上限、ultra 和 persistent 等推理档位、服务等级和能力字段，只要云端目录发布了这些字段。Claude Code 也会使用同一份完整目录更新模型缓存。
 
-基础地址可以填写 `https://magpie.example.com/v1`。协议路径由面板自动补齐。地址中不要加入查询参数、凭据、`/models`、`/responses`、`/messages` 或 `/v1beta`。云端 Magpie 只需要同一把网关 Key，并支持 OpenAI Responses、Anthropic Messages 和 Gemini `/v1beta`。面板会用 `Authorization: Bearer <网关 Key>` 访问这些协议。
+### 应用云端直连
 
-### 具体切换步骤
+1. 启动面板，并在**服务器**页面添加需要管理的 SSH 服务器。
+2. 打开侧栏的**云端直连**。
+3. 填写云端 Magpie 提供的 HTTPS Base URL。地址可以以 /v1 结尾，不要再追加 /models、/responses、/messages、/chat/completions 或 /v1beta。
+4. 填写网关 Key。默认使用 Bearer，网关要求 x-api-key 时选择对应认证方式。
+5. 选择目标服务器和 Agent，点击**一键应用**。
+6. 查看每台服务器的 Agent 级结果。同一台服务器上如果某个 Agent 失败，本次请求此前已写入的 Agent 会回滚，后续 Agent 会标记为未执行，避免显示成完整成功。
 
-1. 在本机启动面板。Windows 可以双击 `start.bat`，也可以在项目目录执行 `npm start`。
-2. 先在“服务器”页面添加并检查远端 SSH 服务器。云端模式不再通过 SSH 反向隧道承载模型请求，但面板仍需要 SSH 连接远端服务器来写入 Agent 配置和同步模型目录。
-3. 打开“配置同步”，在“Magpie 模型来源”中选择“云端 Magpie · 远程直连”。选择后会显示 Base URL 和网关 Key 输入框。
-4. 填写云端 Magpie 提供的 Base URL 和网关 Key。Base URL 可以带 `/v1`，例如 `https://magpie.example.com/v1`。不要把 Key 拼进 URL，也不要填写 `/models`、`/responses`、`/messages` 或 `/v1beta`。
-5. 点击“应用来源并同步”，确认提示。面板会先请求云端 `/v1/models`，再读取可用的 Codex 目录，随后通过 SSH 将配置同步到远端 Codex、Claude Code、OpenCode、agy、Antigravity 共享网关，以及已配置本项目启动器的 T3 Antigravity。
-6. 在同步详情中查看每台服务器的每个 Agent。显示失败的目标可以单独点击重试，不需要重新覆盖已经成功的目标。Codex 后台会自动安排刷新，已经打开的 Codex TUI 或 VS Code 窗口需要重新打开模型选择器才能看到新目录。
+Key 只存在于当前请求中，提交后会从页面清除，也不会写入面板数据文件或事件日志。远端 Agent 要在面板关闭后继续连接云端，因此 Key 会保存在被选中的远端 Agent 配置中。每种配置只保留一份固定的原始快照，不会生成按时间堆积的备份链。
 
-云端模式默认采用手动同步。云端模型目录变化后，在“配置同步”页面点击“同步全部”，或者再次应用来源即可。这不会启动本机 Magpie，也不会检查本机 Magpie 文件。
+Codex 会获得独立的云端模型目录。模型目录或配置确实变化后，面板会请求验证过的后台刷新。Codex 有正在运行的任务时，刷新会延后到安全时机。已有的 TUI、VS Code 或 T3 Code 窗口可能需要重新打开模型选择器。
 
-要切回本地 Magpie，在同一个来源选择框中改为“本地 Magpie · SSH 反向隧道”，点击“应用来源并同步”并确认。面板会先检查本机 Magpie，再把面板管理的 Agent 地址迁回 SSH 隧道。原有登录态、第三方直连 provider 和其他无关配置会保留。切回本地后可以在“设置”中选择“触发机制”或“检查模式”。
+如果远端存在由本项目管理的 T3 Antigravity bridge，面板也会更新它。T3 bridge 使用单独的固定快照 ~/.t3/userdata/antigravity-magpie-cloud.original.bak。激活后手工修改 bridge 文件会阻止覆盖或恢复，直到先检查当前文件。没有由本项目管理的 T3 安装不会被改动。
 
-云端模式采用手动同步。进入云端模式后，本机 Magpie 的文件监听和检查循环会停止，面板不会在远端使用云端来源时反复检查本机网关。云端模型发生变化时，点击“同步全部”或再次应用来源即可。同步成功后，已接入且正在运行的 Codex 后台会自动安排验证刷新。Codex 正在执行任务时会等待并重试。
+### 恢复原始配置
 
-切回本地时，面板先检查本机 Magpie 是否可用，再把本项目管理的 Agent 从云端配置迁回 SSH 隧道。原始登录态、第三方直连 provider 和其他无关设置会保留。切回后可以继续使用“触发机制”或“检查模式”进行本地同步。
+选择相同的服务器和 Agent，不需要填写 Key，点击**一键恢复**。面板只恢复本项目拥有的云端直连字段。文件格式允许时，其他无关修改会通过字段级合并保留。如果激活后的网关地址、凭据、Provider 路由或 T3 bridge 被手工修改，恢复会报告冲突并保持当前文件不变。检查修改内容后，再次执行恢复即可。
 
-云端 Key 保存在面板本机用户数据目录的 `cloud-magpie.json` 中，通过 SSH 标准输入交给远端助手，并保存到该客户端所需的 Agent 配置中。请只同步到你管理且可信的服务器。同步详情会分别记录每个 Agent，单个失败项可以单独重试，不会掩盖其他结果。
-
-Codex 会接收独立的云端模型目录和可用思考档位。当 Magpie 目录和远端安装的 Codex 都支持时，`ultra` 与 `persistent` 会一并出现。服务档位、输入类型、上下文窗口和多代理元数据也会同步。如果缺少这两个档位，请先更新服务器上的 Codex，确认云端的版本化 `/v1/models?client_version=0.180.0` 响应包含对应档位，再点击“同步全部”。已经打开的 TUI 或 VS Code 可能缓存旧的模型选择器，后台验证刷新后需要重新打开客户端。
-
-Codex 使用云端 OpenAI 兼容 `/v1` 地址。Claude Code 使用 Anthropic API 根地址和同一把网关 Key。OpenCode 会写入 `magpie-cloud` provider，同时保留现有 `magpie` provider 供回迁使用。`agy` 和 Antigravity 共享网关使用 Gemini API。T3 目录刷新还要求服务器安装项目 ACP 启动器、Node.js 22，并运行 T3 服务。
-
-Codex、Claude Code、OpenCode 和 Antigravity 都只保留一份面板接入前的固定快照。反复切换来源只更新面板管理的字段，不会不断创建备份。Agent 配置在接入后被改动时会报告冲突并停止覆盖，方便先检查当前配置。
+本地 Magpie 和 SSH 反向隧道同步仍保留在原来的**模型同步**页面。两条路径相互隔离，本地模型监听器不会覆盖正在使用的云端直连配置。需要远端 Agent 再次调用本地 Magpie 时，使用模型同步页面的本地同步控制。
 
 ## OpenCode 和自动同步
 

@@ -1,11 +1,16 @@
 """Isolated catalog/config regressions. Never access the user's CLI home."""
 import importlib.util
+import io
 import json
 import os
 import tempfile
 import unittest
+import urllib.error
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 spec = importlib.util.spec_from_file_location('native', os.path.join(os.path.dirname(__file__), 'native-cli.py'))
 native = importlib.util.module_from_spec(spec)
@@ -1142,6 +1147,373 @@ name = "keep"
                 'metadata': {'claude-new': {'limit': {'context': 500000}}},
             }, home)
             self.assertFalse(noop['changed'])
+
+
+CLOUD_ROOT = 'https://magpie.invalid/gateway'
+CLOUD_KEY = 'test-only-cloud-gateway-key'
+cloud_spec = importlib.util.spec_from_file_location(
+    'cloud_direct', Path(__file__).resolve().parent / 'tools' / 'cloud-direct.py')
+cloud = importlib.util.module_from_spec(cloud_spec)
+cloud_spec.loader.exec_module(cloud)
+
+
+class CloudResponse(io.BytesIO):
+    def getcode(self):
+        return 200
+
+
+class CloudCatalogOpener:
+    def __init__(self, case, pages, auth='bearer'):
+        self.case = case
+        self.pages = pages
+        self.auth = auth
+        self.requests = []
+
+    def open(self, request, timeout):
+        url = urlsplit(request.full_url)
+        self.case.assertEqual(request.get_method(), 'GET')
+        self.case.assertEqual(url._replace(query='').geturl(), CLOUD_ROOT + '/v1/models')
+        headers = {key.lower(): value for key, value in request.header_items()}
+        if self.auth == 'apiKey':
+            self.case.assertEqual(headers.get('x-api-key'), CLOUD_KEY)
+            self.case.assertNotIn('authorization', headers)
+        else:
+            self.case.assertEqual(headers.get('authorization'), 'Bearer ' + CLOUD_KEY)
+            self.case.assertNotIn('x-api-key', headers)
+        params = parse_qs(url.query)
+        if 'client_version' in params:
+            self.case.assertEqual(params['client_version'], [cloud.CODEX_VERSION])
+            self.case.assertEqual(headers['user-agent'], 'codex_cli_rs/' + cloud.CODEX_VERSION)
+            self.case.assertNotIn('anthropic-version', headers)
+            kind = 'codex'
+        elif 'anthropic-version' in headers:
+            self.case.assertEqual(headers['anthropic-version'], '2023-06-01')
+            kind = 'anthropic'
+        else:
+            kind = 'generic'
+        page = (kind, params.get('after_id', [None])[0])
+        self.requests.append(page)
+        self.case.assertIn(page, self.pages)
+        payload = self.pages[page]
+        if isinstance(payload, int):
+            # Some gateways reflect the rejected header in their error response.
+            raise urllib.error.HTTPError(request.full_url, payload, 'Rejected ' + CLOUD_KEY, {},
+                                         io.BytesIO(CLOUD_KEY.encode('utf-8')))
+        return CloudResponse(json.dumps(payload).encode('utf-8'))
+
+
+class CloudDirectCatalogTests(unittest.TestCase):
+    def test_merges_and_deduplicates_both_paginated_catalogs(self):
+        opener = CloudCatalogOpener(self, {
+            ('generic', None): {'data': ['gemini-pro', {'slug': 'openai/gpt-cloud',
+                'display_name': 'Original name', 'description': 'Kept description'}, None, 'bad model'],
+                'has_more': True, 'last_id': 'page +/2'},
+            ('generic', 'page +/2'): {'models': [{'id': 'gemini-pro', 'name': 'Late duplicate'},
+                {'name': 'adapter/custom'}]},
+            ('anthropic', None): {'data': [{'id': 'openai/gpt-cloud', 'display_name': 'Gateway name',
+                'description': None}, {'id': 'claude/sonnet'}], 'has_more': True, 'after_id': 'claude/sonnet'},
+            ('anthropic', 'claude/sonnet'): {'data': [{'id': 'claude/opus', 'display_name': 'Claude Opus'},
+                {'id': 'claude/sonnet'}]},
+            ('codex', None): 404,
+        }, auth='apiKey')
+        with patch.object(cloud.urllib.request, 'build_opener', return_value=opener):
+            catalog = cloud.catalog_from_cloud(CLOUD_ROOT, CLOUD_KEY, 'apiKey')
+        self.assertEqual(opener.requests, [
+            ('generic', None), ('generic', 'page +/2'),
+            ('anthropic', None), ('anthropic', 'claude/sonnet'), ('codex', None),
+        ])
+        self.assertEqual(catalog['models'], ['adapter/custom', 'claude/opus', 'claude/sonnet',
+                                             'gemini-pro', 'openai/gpt-cloud'])
+        self.assertEqual(catalog['claudeModels'], [
+            {'id': 'adapter/custom', 'display_name': 'adapter/custom'},
+            {'id': 'claude/opus', 'display_name': 'Claude Opus'},
+            {'id': 'claude/sonnet', 'display_name': 'claude/sonnet'},
+            {'id': 'gemini-pro', 'display_name': 'gemini-pro'},
+            {'id': 'openai/gpt-cloud', 'display_name': 'Gateway name', 'description': 'Kept description'},
+        ])
+
+    def test_repeated_cursor_rejects_an_incomplete_generic_catalog(self):
+        opener = CloudCatalogOpener(self, {
+            ('generic', None): {'data': ['gpt-cloud'], 'has_more': True, 'last_id': 'repeat'},
+            ('generic', 'repeat'): {'data': ['claude-cloud'], 'has_more': True, 'last_id': 'repeat'},
+        })
+        with patch.object(cloud.urllib.request, 'build_opener', return_value=opener):
+            with self.assertRaisesRegex(ValueError, 'invalid model pagination cursor'):
+                cloud.catalog_from_cloud(CLOUD_ROOT, CLOUD_KEY, 'bearer')
+        self.assertEqual(opener.requests, [('generic', None), ('generic', 'repeat')])
+
+    def test_codex_versioned_subset_enriches_only_exact_or_unambiguous_matches(self):
+        opener = CloudCatalogOpener(self, {
+            ('generic', None): {'data': ['north/ambiguous', 'south/ambiguous', 'claude-cloud',
+                                         'openai/gpt-cloud', 'gpt-exact']},
+            ('anthropic', None): 404,
+            ('codex', None): {'models': [
+                {'slug': 'gpt-cloud', 'supported_reasoning_levels': [
+                    {'effort': 'high'}, 'ultra', 'persistent', 'high'],
+                 'default_reasoning_level': 'ultra', 'context_window': 400000,
+                 'max_output_tokens': 32000, 'supports_reasoning_effort_updates': True,
+                 'service_tiers': [{'id': 'priority', 'name': 'Priority'}],
+                 'base_instructions': 'Remote instructions should never reach the client'},
+                {'id': 'gpt-exact', 'reasoning_levels': ['medium'], 'max_context_window': 200000},
+                {'slug': 'ambiguous', 'context_window': 9000},
+                {'slug': 'versioned-only', 'reasoning_levels': ['ultra']},
+            ]},
+        })
+        with patch.object(cloud.urllib.request, 'build_opener', return_value=opener):
+            catalog = cloud.catalog_from_cloud(CLOUD_ROOT + '/v1', CLOUD_KEY, 'bearer')
+        self.assertEqual(catalog['models'], ['claude-cloud', 'gpt-exact', 'north/ambiguous',
+                                             'openai/gpt-cloud', 'south/ambiguous'])
+        levels = ['high', 'ultra', 'persistent']
+        self.assertEqual(catalog['codexLevels'], {'openai/gpt-cloud': levels, 'gpt-exact': ['medium']})
+        self.assertEqual(catalog['metadata']['openai/gpt-cloud'], {
+            'limit': {'context': 400000, 'output': 32000},
+            'variants': {level: {'reasoningEffort': level} for level in levels},
+        })
+        self.assertEqual(catalog['metadata']['gpt-exact']['limit'], {'context': 200000})
+        capabilities = catalog['codexCapabilities']['openai/gpt-cloud']
+        self.assertEqual(capabilities['context_window'], 400000)
+        self.assertEqual(capabilities['default_reasoning_level'], 'ultra')
+        self.assertTrue(capabilities['supports_reasoning_effort_updates'])
+        self.assertEqual(capabilities['service_tiers'][0]['id'], 'priority')
+        self.assertEqual(capabilities['service_tiers'][0]['name'], 'Priority')
+        self.assertEqual(set(catalog['metadata']), {'gpt-exact', 'openai/gpt-cloud'})
+        self.assertEqual([model['id'] for model in catalog['claudeModels']], catalog['models'])
+
+
+class CloudDirectConfigurationTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name)
+        env = patch.dict(os.environ, {'CODEX_HOME': '', 'SHELL': ''})
+        env.start()
+        self.addCleanup(env.stop)
+        cli = patch.object(native.subprocess, 'run', side_effect=self.fake_cli)
+        cli.start()
+        self.addCleanup(cli.stop)
+
+    def fake_cli(self, command, **kwargs):
+        if 'codex debug models --bundled' in command[2]:
+            model = {'slug': 'gpt-cloud', 'supported_reasoning_levels': [
+                {'effort': level} for level in ('high', 'ultra', 'persistent')]}
+            return SimpleNamespace(stdout=json.dumps({'models': [model]}))
+        if 'agy --help' in command[2]:
+            return SimpleNamespace(stdout='--settings', stderr='', returncode=0)
+        self.fail('unexpected external command: ' + command[0])
+
+    def write(self, name, data):
+        file = self.home / name
+        native.atomic_write(file, data)
+        return file
+
+    def read_json(self, name):
+        return json.loads((self.home / name).read_bytes())
+
+    def setup_t3_cloud_bridge(self, original=None):
+        """Create the project-managed T3 bridge fixture used by cloud direct."""
+        binary = self.home / '.t3/tools/antigravity-magpie/bin/agy'
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_bytes(b'#!/bin/sh\n')
+        binary.chmod(0o700)
+        settings = {
+            'providerInstances': {
+                'antigravity': {
+                    'driver': 'antigravity',
+                    'enabled': True,
+                    'config': {'binaryPath': str(binary)},
+                },
+            },
+        }
+        self.write('.t3/userdata/settings.json', json.dumps(settings).encode())
+        original = original or {'baseUrl': 'https://original.invalid', 'apiKey': 'original-key', 'auth': 'bearer'}
+        self.write('.t3/userdata/antigravity-magpie-cloud.json', json.dumps(original).encode())
+        return original
+
+    def opener(self, extra=()):
+        return CloudCatalogOpener(self, {
+            ('generic', None): {'data': ['openai/gpt-cloud', 'gemini-pro', *extra]},
+            ('anthropic', None): {'data': [{'id': 'claude-cloud', 'display_name': 'Claude Cloud'}]},
+            ('codex', None): {'models': [{'slug': 'gpt-cloud',
+                'supported_reasoning_levels': ['high', 'ultra', 'persistent']}]},
+        })
+
+    def call(self, opener=None, **settings):
+        request = {'home': str(self.home), **settings}
+        if request.get('operation') != 'restore':
+            request = {'baseUrl': CLOUD_ROOT + '/v1/', 'apiKey': CLOUD_KEY, 'auth': 'bearer', **request}
+        stdout, stderr = io.StringIO(), io.StringIO()
+        build_opener = (Mock(return_value=opener) if opener is not None else
+                        Mock(side_effect=AssertionError('unexpected model catalog request')))
+        with patch.object(cloud.urllib.request, 'build_opener', build_opener), \
+                patch('sys.stdin', io.StringIO(json.dumps(request))), \
+                redirect_stdout(stdout), redirect_stderr(stderr):
+            cloud.main()
+        self.assertNotIn(CLOUD_KEY, stdout.getvalue())
+        self.assertEqual(stderr.getvalue(), '')
+        if opener is None:
+            build_opener.assert_not_called()
+        return json.loads(stdout.getvalue())
+
+    def test_all_agents_receive_one_complete_catalog_and_keep_fixed_original_snapshots(self):
+        originals = {
+            '.codex/config.toml': b'# Original Codex\nmodel = "native-codex"\n',
+            '.claude/settings.json': b'{"model":"native-claude","theme":"dark"}\n',
+            '.gemini/config/config.json': b'{"theme":"original-agy"}\n',
+            '.bashrc': b'# Original shell profile\n',
+        }
+        for name, raw in originals.items():
+            self.write(name, raw)
+        user_model = {'slug': 'user/custom', 'name': 'User Custom'}
+        self.write('.t3/caches/claudeAgent.json', json.dumps({'models': [user_model]}).encode('utf-8'))
+        opener = self.opener()
+        first = self.call(opener)
+        self.assertTrue(first['ok'], first)
+        self.assertTrue(first['data']['success'], first)
+        self.assertEqual(first['data']['modelCount'], 3)
+        self.assertEqual(opener.requests, [('generic', None), ('anthropic', None), ('codex', None)])
+        models = ['claude-cloud', 'gemini-pro', 'openai/gpt-cloud']
+
+        codex = native.toml.loads((self.home / '.codex/config.toml').read_text(encoding='utf-8'))
+        provider = codex['model_providers'][codex['model_provider']]
+        self.assertEqual(provider['base_url'], CLOUD_ROOT + '/v1')
+        self.assertEqual(provider['experimental_bearer_token'], CLOUD_KEY)
+        codex_catalog = self.read_json('.codex/magpie-cloud-models.json')['models']
+        self.assertEqual([model['slug'] for model in codex_catalog], models)
+        self.assertEqual([level['effort'] for level in codex_catalog[-1]['supported_reasoning_levels']],
+                         ['high', 'ultra', 'persistent'])
+        claude_env = self.read_json('.claude/settings.json')['env']
+        self.assertEqual(claude_env['ANTHROPIC_BASE_URL'], CLOUD_ROOT)
+        self.assertEqual(claude_env['ANTHROPIC_AUTH_TOKEN'], CLOUD_KEY)
+        claude_models = self.read_json('.claude/cache/gateway-models.json')['models']
+        self.assertEqual([model['id'] for model in claude_models], models)
+        t3_models = self.read_json('.t3/caches/claudeAgent.json')['models']
+        self.assertIn(user_model, t3_models)
+        self.assertEqual({model['slug'] for model in t3_models}, {*models, user_model['slug']})
+        agy = self.read_json('.gemini/antigravity-cli/magpie-ssh-settings.json')
+        self.assertEqual(agy['gateway'], {'baseUrl': CLOUD_ROOT, 'apiKey': CLOUD_KEY})
+        self.assertEqual({model['modelName'] for model in agy['customModelsConfig']['customModels'].values()},
+                         set(models))
+        gateway = self.read_json('.gemini/config/config.json')['gateway']
+        self.assertEqual(gateway['baseUrl'], CLOUD_ROOT)
+        self.assertEqual([model['id'] for model in gateway['models']], models)
+
+        def backups():
+            return {file: file.read_bytes() for file in self.home.rglob('*.bak')}
+
+        before = backups()
+        for raw in originals.values():
+            self.assertEqual(list(before.values()).count(raw), 1)
+        self.assertTrue(all(file.name.endswith('.original.bak') for file in before))
+        # agy CLI requires the shared gateway to be disabled when it is applied.
+        updated = self.call(self.opener(extra=['adapter/new-model']), tools=['codex', 'claude', 'agy-gateway'])
+        self.assertTrue(updated['ok'], updated)
+        self.assertTrue(updated['data']['success'], updated)
+        self.assertEqual(updated['data']['modelCount'], 4)
+        self.assertEqual(backups(), before)
+        self.assertEqual([item['id'] for item in self.read_json('.claude/cache/gateway-models.json')['models']],
+                         ['adapter/new-model', *models])
+
+        restored = self.call(operation='restore')
+        self.assertTrue(restored['ok'], restored)
+        self.assertTrue(restored['data']['success'], restored)
+        self.assertTrue(all(item['data']['restored'] for item in restored['data']['results']))
+        for name, raw in originals.items():
+            self.assertEqual((self.home / name).read_bytes(), raw)
+        self.assertFalse((self.home / '.gemini/antigravity-cli/magpie-ssh-settings.json').exists())
+        self.assertTrue(set(backups()).issubset(before))
+
+    def test_partial_apply_restores_completed_agents_and_stops_before_later_agents(self):
+        codex = self.write('.codex/config.toml', b'model = "native-codex"\n')
+        claude = self.write('.claude/settings.json', b'{"model":"native-claude"}\n')
+        broken_gateway = self.write('.gemini/config/config.json', b'{broken JSON')
+        originals = {file: file.read_bytes() for file in (codex, claude, broken_gateway)}
+        result = self.call(self.opener(), tools=['codex', 'claude', 'agy-gateway', 'agy'])
+        self.assertTrue(result['ok'], result)
+        self.assertFalse(result['data']['success'])
+        self.assertEqual([(item['tool'], item['ok'], item.get('rolledBack'), item.get('notRun'))
+                          for item in result['data']['results']], [
+            ('codex', True, True, None), ('claude', True, True, None),
+            ('agy-gateway', False, None, None), ('agy', False, None, True),
+        ])
+        for file, raw in originals.items():
+            self.assertEqual(file.read_bytes(), raw)
+        self.assertFalse((self.home / '.gemini/antigravity-cli/magpie-ssh-settings.json').exists())
+
+    def test_t3_cloud_bridge_uses_one_fixed_snapshot_and_restores_with_the_agents(self):
+        original = self.setup_t3_cloud_bridge()
+        self.write('.gemini/config/config.json', b'{"theme":"original-agy"}\n')
+
+        first = self.call(self.opener(), tools=['agy'])
+        self.assertTrue(first['ok'], first)
+        self.assertTrue(first['data']['success'], first)
+        bridge = self.read_json('.t3/userdata/antigravity-magpie-cloud.json')
+        self.assertEqual(bridge, {'baseUrl': CLOUD_ROOT, 'apiKey': CLOUD_KEY, 'auth': 'bearer'})
+        state = self.read_json('.t3/userdata/antigravity-magpie-cloud.panel.json')
+        self.assertTrue(state['active'])
+        self.assertEqual(self.read_json('.t3/userdata/antigravity-magpie-cloud.original.bak'), original)
+
+        before_snapshot = (self.home / '.t3/userdata/antigravity-magpie-cloud.original.bak').read_bytes()
+        second = self.call(self.opener(extra=['new/model']), tools=['agy'])
+        self.assertTrue(second['ok'], second)
+        self.assertEqual((self.home / '.t3/userdata/antigravity-magpie-cloud.original.bak').read_bytes(), before_snapshot)
+
+        restored = self.call(operation='restore', tools=['agy'])
+        self.assertTrue(restored['ok'], restored)
+        self.assertTrue(restored['data']['success'], restored)
+        self.assertEqual(self.read_json('.t3/userdata/antigravity-magpie-cloud.json'), original)
+        self.assertFalse(self.read_json('.t3/userdata/antigravity-magpie-cloud.panel.json')['active'])
+        self.assertEqual((self.home / '.t3/userdata/antigravity-magpie-cloud.original.bak').read_bytes(), before_snapshot)
+
+    def test_t3_cloud_bridge_refuses_a_manual_edit_and_keeps_agent_configuration_intact(self):
+        self.setup_t3_cloud_bridge()
+        original_agy = self.write('.gemini/antigravity-cli/settings.json', b'{"theme":"original"}\n').read_bytes()
+        applied = self.call(self.opener(), tools=['agy'])
+        self.assertTrue(applied['data']['success'], applied)
+        bridge_file = self.home / '.t3/userdata/antigravity-magpie-cloud.json'
+        bridge_file.write_text(json.dumps({'baseUrl': 'https://manual-edit.invalid', 'apiKey': 'changed', 'auth': 'bearer'}))
+
+        restored = self.call(operation='restore', tools=['agy'])
+        self.assertTrue(restored['ok'], restored)
+        self.assertFalse(restored['data']['success'])
+        agent = restored['data']['results'][0]
+        self.assertFalse(agent['ok'])
+        self.assertIn('changed after activation', agent['error'])
+        self.assertEqual((self.home / '.gemini/antigravity-cli/settings.json').read_bytes(), original_agy)
+        self.assertEqual(json.loads(bridge_file.read_text())['apiKey'], 'changed')
+
+    def test_t3_bridge_failure_rolls_back_agent_files_and_fixed_snapshots(self):
+        self.setup_t3_cloud_bridge()
+        agy_file = self.write('.gemini/antigravity-cli/settings.json', b'{"theme":"original"}\n')
+        original = agy_file.read_bytes()
+        with patch.object(cloud, 't3_bridge_apply', side_effect=ValueError('simulated T3 bridge failure')):
+            result = self.call(self.opener(), tools=['agy'])
+        self.assertTrue(result['ok'], result)
+        self.assertFalse(result['data']['success'])
+        self.assertEqual(agy_file.read_bytes(), original)
+        self.assertFalse((self.home / '.config/magpie-panel/native/agy/record.json').exists())
+        self.assertFalse((self.home / '.t3/userdata/antigravity-magpie-cloud.panel.json').exists())
+
+    def test_gateway_key_is_not_echoed_when_catalog_authentication_fails(self):
+        result = self.call(CloudCatalogOpener(self, {('generic', None): 401}))
+        self.assertEqual(result, {'ok': False, 'error': 'Cloud Magpie gateway key was rejected'})
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_apply_and_rollback_errors_redact_gateway_key(self):
+        dispatch = Mock(side_effect=[{'applied': True},
+                                     ValueError('apply failed for ' + CLOUD_KEY)])
+        class Transaction:
+            def __enter__(self): return self
+            def __exit__(self, *_): return False
+            def rollback(self): return None
+        with patch.object(cloud, 'load_native', return_value=SimpleNamespace(dispatch=dispatch,
+                                                                             ConfigurationTransaction=Transaction)):
+            result = self.call(self.opener(), tools=['codex', 'claude'])
+        self.assertTrue(result['ok'], result)
+        self.assertFalse(result['data']['success'])
+        codex, claude = result['data']['results']
+        self.assertEqual(claude['error'], 'apply failed for [redacted]')
+        self.assertTrue(codex['rolledBack'])
+        self.assertNotIn('rollbackError', codex)
 
 
 if __name__ == '__main__':

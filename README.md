@@ -136,38 +136,32 @@ This connects **agy as a client of magpie**. It does not copy Google login token
 
 Codex and Claude integrations save one fixed snapshot of the original bytes before changing a file, without accumulating repeated backups. Use **Restore Codex** or **Restore Claude** to restore the panel-managed settings from before connecting. If the config changed, restore asks for confirmation and resets only the fields managed by the panel, preserving other current settings. Edited managed fields are replaced, and no extra current-file backup is created. Without a conflict, restore writes back the original snapshot. Restoring Codex also restarts its background app-server to clear the cached catalog. This interrupts running Codex tasks; close and reopen any Codex TUI, and reload the Codex window in VS Code, to pick up the restored list.
 
-## Magpie source switching
+## Cloud direct Agent configuration
 
-The Config sync page has one source selector for every remote Agent. Choose **Local Magpie · SSH reverse tunnel** when the servers should reach Magpie on this PC through the reverse tunnel. Choose **Cloud Magpie · direct remote access** when the servers should call your cloud deployment with its own HTTPS endpoint and key. The panel stores the selected source and uses the same synchronization detail view for both.
+The **Cloud direct** page configures selected Agents on selected SSH servers to call a cloud Magpie deployment directly. SSH is used only to deliver the configuration and model catalog. After the change, Codex, Claude Code, Antigravity CLI and the Antigravity shared gateway send model requests to the cloud Base URL without the local reverse tunnel.
 
-Choose **Apply source and sync** after changing the selector. Cloud mode verifies the credentials through the generic `/v1/models` inventory, reads the optional versioned Codex catalog with `client_version=0.180.0`, and obtains Claude Code's Anthropic-protocol model catalog independently. It then synchronizes Codex, Claude Code, OpenCode, Antigravity CLI (`agy`) and the Antigravity shared gateway on every configured SSH server. T3 Antigravity is included when that server uses this project's ACP launcher. Other T3 installations are marked as skipped.
+The page reads /v1/models before writing anything. It accepts both data and models catalog shapes, follows bounded pagination, merges the optional Codex versioned catalog, and keeps the complete model ID set consistent across the selected Agents. Codex metadata includes context limits, output limits, reasoning levels such as ultra and persistent when the cloud catalog publishes them, service tiers and supported capabilities. Claude Code receives the same complete catalog in its model cache.
 
-Use a base URL such as `https://magpie.example.com/v1`. The panel adds the protocol paths itself. Leave query parameters, credentials, `/models`, `/responses`, `/messages` and `/v1beta` out of the base URL. Cloud Magpie needs one gateway key with OpenAI Responses, Anthropic Messages and Gemini `/v1beta` compatibility. The panel sends it as `Authorization: Bearer <gateway key>`.
+### Apply cloud direct access
 
-### Step-by-step cloud switching
+1. Start the panel and add each remote SSH server on the **Servers** page.
+2. Open **Cloud direct** in the sidebar.
+3. Enter the HTTPS Base URL supplied by the cloud Magpie deployment. A URL ending in /v1 is accepted. Do not append /models, /responses, /messages, /chat/completions or /v1beta.
+4. Enter the gateway key and choose Bearer or x-api-key if the gateway requires the latter.
+5. Select the servers and Agents to change, then choose **Apply**.
+6. Review the per-server result. A failure in one Agent rolls back the changes already made during that request on the same server. The remaining Agents are marked as not run so a partial state is never presented as complete.
 
-1. Start the panel locally. On Windows, double-click `start.bat`, or run `npm start` in the project directory.
-2. Add and check each remote SSH server on the **Servers** page. Cloud mode sends model requests directly to the cloud endpoint, while the panel still uses SSH to write Agent configuration and synchronize model catalogs on the remote servers.
-3. Open **Config sync** and choose **Cloud Magpie · direct remote access** in the source selector. The Base URL and gateway key fields will appear.
-4. Enter the Base URL and gateway key supplied by the cloud Magpie deployment. The Base URL may include `/v1`, for example `https://magpie.example.com/v1`. Do not put the key in the URL or append `/models`, `/responses`, `/messages` or `/v1beta`.
-5. Click **Apply source and sync** and confirm. The panel probes `/v1/models`, attempts the versioned Codex catalog, and then synchronizes Codex, Claude Code, OpenCode, agy, the Antigravity shared gateway, and T3 Antigravity when the project launcher is configured.
-6. Review the per-server and per-Agent results in the sync details. Retry a failed target by itself when needed. The Codex background refresh is scheduled automatically. Reopen the model selector in an already open Codex TUI or VS Code window to load the new catalog.
+The key is held in the current request and cleared from the page after submission. It is not written to the panel data file or the panel event log. The selected remote Agent configuration must retain the credential so that the Agent can connect after the panel is closed. The panel uses a fixed original snapshot per configuration and never creates a timestamped backup chain.
 
-Cloud mode uses manual synchronization. When the cloud catalog changes, click **Sync all** or apply the source again. The local Magpie process and local file checks stay inactive in cloud mode.
+Codex receives a separate cloud catalog and the panel requests a verified background refresh after a real configuration or catalog change. If Codex has active turns, the refresh is deferred until it is safe. Existing TUI, VS Code or T3 Code windows may need to reopen their model picker after the daemon has refreshed.
 
-To return to local Magpie, choose **Local Magpie · SSH reverse tunnel** in the same selector and click **Apply source and sync**. The panel verifies local Magpie and moves panel-managed Agent endpoints back to the SSH tunnel. Existing login state, third-party direct providers and unrelated settings are retained. Local mode then supports the **Trigger** and **Check interval** policies in Settings.
+The project-managed T3 Antigravity bridge is updated when its managed provider is present. Its cloud endpoint has a separate fixed snapshot at ~/.t3/userdata/antigravity-magpie-cloud.original.bak. A manual edit after activation blocks overwrite or restore until the file is reviewed. An unmanaged T3 installation is left alone.
 
-Cloud mode is manual. It stops the local Magpie file watcher and polling loop, so the panel does not repeatedly inspect the local gateway while remote Agents are using the cloud source. Press **Sync all** or apply the source again after a cloud model change. A changed Codex config or catalog schedules a verified refresh of its active managed daemon. Unchanged catalogs do not restart Codex. If Codex is busy, the refresh waits and retries.
+### Restore the original configuration
 
-Switching back to local first checks that the local Magpie is reachable, then migrates the Agents managed by this panel back to the SSH tunnel. The panel preserves original login state, third-party direct providers and unrelated Agent settings. A local sync can then use trigger mode or check mode.
+Select the same servers and Agents, leave the key fields empty, and choose **Restore**. The panel restores only cloud-direct state owned by this project. It keeps unrelated edits where the file format supports a safe field-level merge. If a managed endpoint, credential, provider route or T3 bridge file was edited after activation, restore stops with a conflict and leaves the current file intact. Review the edit and run restore again only after it is safe to replace the managed fields.
 
-The cloud key stays in `cloud-magpie.json` under the panel user's local data directory. It is sent to SSH helpers through standard input and is saved in the target Agent configuration required by that client. Sync only to servers you administer and trust. The detail table reports each Agent independently, so one failed target can be retried without hiding the other results.
-
-Codex receives its separate cloud catalog and its supported reasoning levels, including `ultra` and `persistent` when both the Magpie catalog and the installed remote Codex support them. The panel also synchronizes service tiers, input types, context limits and multi-agent metadata. If either level is missing, update the remote Codex installation and confirm that the cloud versioned `/v1/models?client_version=0.180.0` response contains that level, then run **Sync all** again. Existing TUI, VS Code and T3 Code sessions can keep an older picker. The panel verifies and refreshes its managed remote Codex daemon after a real config or catalog change. A T3 Code session that owns a separate long-running Codex process may still need to be reloaded or reconnected.
-
-Codex uses the cloud OpenAI-compatible `/v1` endpoint. Claude Code uses the Anthropic API root with the same gateway key. OpenCode gets a `magpie-cloud` provider while its existing `magpie` provider remains available for migration. `agy` and the Antigravity shared gateway use the Gemini API. T3 catalog refresh also requires the project ACP launcher, Node.js 22 and a running T3 service.
-
-Codex, Claude Code, OpenCode and Antigravity keep one fixed panel snapshot for their original configuration. Repeated source changes update the managed fields without creating rolling backups. Changes to unrelated Agent settings and valid model selections are retained where the configuration format allows a safe merge. Changes to managed endpoints, authentication, provider routes or the Antigravity shell wrapper still report a conflict and stop the overwrite until the current settings are reviewed.
+Local Magpie and SSH reverse-tunnel synchronization remain available through the normal **Sync** page. They are separate from the Cloud direct page, so a local model watcher does not overwrite an active cloud-direct configuration. Use the local sync controls when the remote Agents should call the local Magpie gateway again.
 
 ## OpenCode and automatic synchronization
 

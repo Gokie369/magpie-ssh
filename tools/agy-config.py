@@ -272,7 +272,7 @@ def cloud_gateway(value):
     return {'baseUrl': base.rstrip('/'), 'apiKey': key}
 
 
-def check_cli(home):
+def check_cli(home, cloud=False):
     result = subprocess.run(['bash', '-lic', '''
 if [ -n "${AGY_LLM_GATEWAY_URL:-}" ]; then echo AGY_GATEWAY_OVERRIDE; exit 3; fi
 command -v agy >/dev/null 2>&1 || exit 4
@@ -283,7 +283,7 @@ agy --help
     if result.returncode or '--settings' not in result.stdout + result.stderr:
         raise ValueError('Antigravity CLI (agy) with --settings support is required on this server')
     shared = obj(read(path_at(home, '.gemini/config/config.json')))
-    if isinstance(shared.get('gateway'), dict) and shared['gateway'].get('enabled'):
+    if not cloud and isinstance(shared.get('gateway'), dict) and shared['gateway'].get('enabled'):
         raise ValueError('Antigravity shared gateway is enabled; disconnect it before using the separate agy configuration')
 
 
@@ -308,7 +308,7 @@ def user_model_cleanup(home, record, session):
     return selected, (USER_SETTINGS, original if current == own else encoded(current))
 
 
-def commit(home, changes, record):
+def commit(home, changes, record, transaction=None):
     before = {name: snapshot(home, name) for name in changes}
     written = []
     try:
@@ -319,11 +319,20 @@ def commit(home, changes, record):
                 raise ValueError('agy configuration changed concurrently; retry')
             if raw == old:
                 continue
-            _unlink(Path(str(path) + '.magpie-panel.bak'))
-            write(path, raw, saved['mode'])
+            mode = 0o600 if name == SETTINGS and record.get('cloud') else saved['mode']
+            if transaction is None:
+                _unlink(Path(str(path) + '.magpie-panel.bak'))
+                write(path, raw, mode)
+            else:
+                transaction.write(write, path, raw, mode)
             written.append(name)
-        write(record_at(home), encoded(record))
+        if transaction is None:
+            write(record_at(home), encoded(record))
+        else:
+            transaction.write(write, record_at(home), encoded(record))
     except Exception:
+        if transaction is not None:
+            raise
         for name in reversed(written):
             if read(path_at(home, name)) == changes[name]:
                 write(path_at(home, name), before[name][0], before[name][1]['mode'])
@@ -387,17 +396,21 @@ def status(home):
         except Exception:
             pass
     return {'active': active, 'cloud': bool(record.get('cloud')) if active else False,
-            'changed': changed, 'conflict': conflict, 'canRestore': active and not changed,
+            'changed': changed, 'conflict': conflict, 'canRestore': active and not conflict and (record.get('cloud') or not changed),
             'model': model, 'port': record.get('port') if active else None,
             'file': str(home / SETTINGS), 'profiles': [str(home / name) for name in record.get('files', {}) if name in PROFILES]}
 
 
-def dispatch(request, home):
+def dispatch(request, home, transaction=None):
     home = Path(home).resolve()
     action = request.get('action')
     record_file = record_at(home)
     record = obj(read(record_file))
     active = bool(record.get('active'))
+    if action == 'restore' and request.get('cloudOnly') and not (active and record.get('cloud')):
+        return {'skipped': True}
+    if action == 'apply' and request.get('requireCloudRestore') and active and record.get('cloud'):
+        raise ValueError('Restore the cloud Magpie configuration before enabling the SSH tunnel')
     if active and (not isinstance(record.get('files'), dict) or SETTINGS not in record['files'] or
                    not isinstance(record.get('userSettings'), dict)):
         raise ValueError('Invalid agy activation state; restore the state backup before editing')
@@ -415,7 +428,7 @@ def dispatch(request, home):
             current_raw = read(path_at(home, name))
             if digest(current_raw) == saved.get('appliedHash') or request.get('force'):
                 continue
-            if action != 'agy-catalog' or not integration_intact(name, current_raw, record):
+            if (action not in ('agy-catalog', 'agy-cloud') and not request.get('cloudOnly')) or not integration_intact(name, current_raw, record):
                 raise ValueError('Configuration changed after activation; refusing agy overwrite')
     changes = {}
     if action == 'restore':
@@ -441,7 +454,7 @@ def dispatch(request, home):
         if cleanup:
             changes[cleanup[0]] = cleanup[1]
         record['active'] = False
-        commit(home, changes, record)
+        commit(home, changes, record, transaction)
         return {'restored': True, 'native': status(home)}
     port = record.get('port') if action == 'agy-catalog' else request.get('port', 3425)
     if type(port) is not int or not 1024 <= port <= 65535:
@@ -456,7 +469,10 @@ def dispatch(request, home):
     own = obj(read(path_at(home, USER_SETTINGS)))
     gateway = cloud_gateway(request.get('gateway')) if action == 'agy-cloud' else None
     if action in ('apply', 'agy-cloud'):
-        check_cli(home)
+        if action == 'agy-cloud':
+            check_cli(home, cloud=True)
+        else:
+            check_cli(home)
         profiles = list(dict.fromkeys([name for name in record.get('files', {}) if name in PROFILES] + profile_paths(home)))
         for name in profiles:
             original = without_block(read(path_at(home, name)))
@@ -471,7 +487,10 @@ def dispatch(request, home):
             record = {'files': {}}
             user_raw, user_saved = snapshot(home, USER_SETTINGS)
             if user_raw is not None:
-                write(backup_at(home, USER_SETTINGS), user_raw)
+                if transaction is None:
+                    write(backup_at(home, USER_SETTINGS), user_raw)
+                else:
+                    transaction.write(write, backup_at(home, USER_SETTINGS), user_raw)
             record['userSettings'] = user_saved
     selected, cleanup = user_model_cleanup(home, record, current) if active else (None, None)
     key = (selected or obj(current).get('model')) if action == 'agy-catalog' else 'magpie/' + model
@@ -490,7 +509,10 @@ def dispatch(request, home):
         if name not in record['files']:
             raw, saved = snapshot(home, name)
             if raw is not None:
-                write(backup_at(home, name), raw, saved['mode'])
+                if transaction is None:
+                    write(backup_at(home, name), raw, saved['mode'])
+                else:
+                    transaction.write(write, backup_at(home, name), raw, saved['mode'])
             record['files'][name] = saved
         record['files'][name]['appliedHash'] = digest(changes[name])
         if name == SETTINGS:
@@ -499,7 +521,7 @@ def dispatch(request, home):
     entry = result_config['customModelsConfig']['customModels'].get(key, {})
     record.update(active=True, port=port, model=entry.get('modelName', model), selectedKey=key,
                   cloud=action == 'agy-cloud')
-    commit(home, changes, record)
+    commit(home, changes, record, transaction)
     result = {'applied': action in ('apply', 'agy-cloud'), 'changed': current != changes[SETTINGS],
               'model': record['model'], 'port': port, 'count': len(models), 'native': status(home)}
     return result

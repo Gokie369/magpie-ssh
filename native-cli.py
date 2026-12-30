@@ -16,6 +16,8 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextvars import ContextVar
+from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 _spec = importlib.util.spec_from_file_location("magpie_toml", os.path.join(os.path.dirname(__file__), "tools/toml-config.py"))
@@ -35,11 +37,31 @@ def read_bytes(file):
         raise ValueError("Refusing symlink configuration: " + str(file))
     if not os.path.exists(file):
         return None
+    if not os.path.isfile(file):
+        raise ValueError("Refusing non-regular configuration file")
     with open(file, "rb") as handle:
         return handle.read()
 
 
+_TRANSACTION = ContextVar("native_configuration_transaction", default=None)
+
+
 def atomic_write(file, raw):
+    transaction = _TRANSACTION.get()
+    if transaction is not None:
+        return transaction.write(_atomic_write, file, raw)
+    return _atomic_write(file, raw)
+
+
+def _atomic_write(file, raw):
+    if os.path.islink(file):
+        raise ValueError("Refusing symlink configuration")
+    if raw is None:
+        try:
+            os.unlink(file)
+        except FileNotFoundError:
+            pass
+        return
     directory = os.path.dirname(file)
     os.makedirs(directory, mode=0o700, exist_ok=True)
     if shutil.disk_usage(directory).free < len(raw) + 1024 * 1024:
@@ -54,6 +76,69 @@ def atomic_write(file, raw):
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+
+
+class ConfigurationTransaction:
+    """Undo this invocation's writes only. Original backups are never rotated."""
+
+    def __init__(self):
+        self.files = {}
+
+    def __enter__(self):
+        self.token = _TRANSACTION.set(self)
+        return self
+
+    def __exit__(self, *_):
+        _TRANSACTION.reset(self.token)
+
+    @staticmethod
+    def snapshot(file):
+        raw = read_bytes(file)
+        return raw, os.stat(file).st_mode & 0o777 if raw is not None else None
+
+    def write(self, writer, file, raw, *args):
+        path = os.path.abspath(file)
+        current = self.snapshot(path)
+        state = self.files.get(path)
+        if state is not None and current != state[1]:
+            raise ValueError("Configuration changed concurrently; retry the operation")
+        writer(file, raw, *args)
+        if state is None:
+            state = self.files[path] = [current, None]
+        state[1] = (raw, os.stat(path).st_mode & 0o777 if raw is not None else None)
+
+    def chmod(self, file, mode):
+        path = os.path.abspath(file)
+        state = self.files.get(path)
+        if state is None or self.snapshot(path) != state[1]:
+            raise ValueError("Configuration changed concurrently; retry the operation")
+        os.chmod(file, mode)
+        state[1] = (state[1][0], os.stat(file).st_mode & 0o777)
+
+    def rollback(self):
+        failed = []
+        for path, (original, written) in reversed(list(self.files.items())):
+            try:
+                current = self.snapshot(path)
+                if current == original:
+                    continue
+                if current != written:
+                    raise ValueError("Configuration was edited by another process")
+                _atomic_write(path, original[0])
+                if original[1] is not None:
+                    os.chmod(path, original[1])
+            except Exception:
+                failed.append(os.path.basename(path))
+        if failed:
+            raise ValueError("Some configuration files could not be rolled back safely: " + ", ".join(failed))
+
+
+def chmod_config(file, mode):
+    transaction = _TRANSACTION.get()
+    if transaction is None:
+        os.chmod(file, mode)
+    else:
+        transaction.chmod(file, mode)
 
 
 def load_json(raw):
@@ -73,7 +158,7 @@ def permission_default_mode(value):
 CODEX_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 
 
-def codex_reasoning(entry, variants, live_levels, matched, supported):
+def codex_reasoning(entry, variants, live_levels, matched, supported, cloud=False):
     hints = {item["effort"]: item for item in entry.get("supported_reasoning_levels", [])}
     # Explicit lists, including an empty list, take precedence over client defaults.
     if live_levels is not None:
@@ -92,7 +177,7 @@ def codex_reasoning(entry, variants, live_levels, matched, supported):
     for effort in candidates:
         if effort not in CODEX_EFFORTS or effort in levels:
             continue
-        if effort in ("ultra", "persistent") and effort not in supported:
+        if effort in ("ultra", "persistent") and effort not in supported and not (cloud and live_levels is not None):
             continue
         levels.append(effort)
     entry["supported_reasoning_levels"] = [hints.get(x, {"effort": x, "description": x}) for x in levels]
@@ -178,8 +263,12 @@ def codex_catalog(home, model, extra=None, metadata=None, codex_home=None, autho
                 templates = json.load(handle).get("models", [])
         except Exception:
             raise ValueError("Cannot load Codex model schema; catalog unchanged")
-    by_slug = {m["slug"]: m for m in templates if m.get("slug")}
-    supported = {level["effort"] for m in templates for level in m.get("supported_reasoning_levels", [])}
+    templates = [m for m in templates if isinstance(m, dict) and isinstance(m.get("slug"), str)]
+    if not templates:
+        raise ValueError("Cannot load Codex model schema; catalog unchanged")
+    by_slug = {m["slug"]: m for m in templates}
+    supported = {level["effort"] for m in templates for level in m.get("supported_reasoning_levels", [])
+                 if isinstance(level, dict) and isinstance(level.get("effort"), str)}
     # Selection belongs in config.toml. Inserting it first on apply changed
     # every following priority on the next authoritative sync.
     wanted = list(dict.fromkeys(s for s in extra or [] if isinstance(s, str) and MODEL.fullmatch(s)))
@@ -191,14 +280,15 @@ def codex_catalog(home, model, extra=None, metadata=None, codex_home=None, autho
         entry = copy.deepcopy(template or templates[0])
         entry["slug"] = slug
         entry["display_name"] = slug + " (magpie)"
-        entry["description"] = "Routed through the local magpie gateway"
+        cloud = filename == "magpie-cloud-models.json"
+        entry["description"] = "Routed through the cloud Magpie gateway" if cloud else "Routed through the local magpie gateway"
         entry["visibility"] = "list"
         entry["supported_in_api"] = True
         entry["priority"] = priority
         info = (metadata or {}).get(slug, {})
         if not isinstance(info, dict):
             info = {}
-        codex_reasoning(entry, info.get("variants"), (codex_levels or {}).get(slug), template is not None, supported)
+        codex_reasoning(entry, info.get("variants"), (codex_levels or {}).get(slug), template is not None, supported, cloud)
         limits = info.get("limit")
         live = (capabilities or {}).get(slug, {})
         apply_codex_capabilities(entry, live if isinstance(live, dict) else {}, template, templates,
@@ -326,6 +416,8 @@ def direct_config(raw, tool, model, direct, allow_existing_provider=False):
     env.update(ANTHROPIC_BASE_URL=url, ANTHROPIC_MODEL=model)
     env["ANTHROPIC_API_KEY" if direct["auth"] == "apiKey" else "ANTHROPIC_AUTH_TOKEN"] = key
     config["model"] = model
+    if direct.get("syncClaudeCatalog"):
+        env["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"] = "1"
     return (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
@@ -753,13 +845,7 @@ def prepare_t3_claude_cache(home, models):
 
 
 def restore_file_bytes(file, raw):
-    if raw is None:
-        if os.path.lexists(file):
-            if os.path.islink(file):
-                raise ValueError("Refusing symlink during rollback")
-            os.unlink(file)
-    else:
-        atomic_write(file, raw)
+    atomic_write(file, raw)
 
 
 def commit_t3_claude_cache(plan):
@@ -909,6 +995,38 @@ def state_directory(home, tool, codex_home):
     return directory
 
 
+def bridge_files(home):
+    root = Path(home).resolve()
+    userdata = root / ".t3" / "userdata"
+    if userdata.resolve() != userdata:
+        raise ValueError("Refusing symlink T3 settings directory")
+    return (userdata / "settings.json", userdata / "antigravity-magpie-cloud.json",
+            root / ".t3/tools/antigravity-magpie/bin/agy")
+
+
+def t3_agy_managed(home):
+    settings, _, binary = bridge_files(home)
+    if not binary.is_file():
+        return False
+    config = load_json(read_bytes(settings))
+    providers = config.get("providerInstances") or config.get("providers")
+    provider = providers.get("antigravity") if isinstance(providers, dict) else None
+    if not isinstance(provider, dict) or provider.get("driver") != "antigravity" or provider.get("enabled") is not True:
+        return False
+    cfg = provider.get("config")
+    path = cfg.get("binaryPath") if isinstance(cfg, dict) else None
+    return isinstance(path, str) and os.path.normcase(os.path.abspath(path)) == os.path.normcase(str(binary))
+
+
+def t3_agy_cloud(home):
+    if not t3_agy_managed(home):
+        return False
+    _, file, _ = bridge_files(home)
+    value = load_json(read_bytes(file))
+    return (isinstance(value.get("baseUrl"), str) and isinstance(value.get("apiKey"), str)
+            and value.get("auth") in ("bearer", "apiKey"))
+
+
 def status(home, tool, state_dir, codex_home=None):
     file = paths(home, tool, codex_home)
     read_error = False
@@ -952,6 +1070,7 @@ def status(home, tool, state_dir, codex_home=None):
         compatible = False
         parse_error = True
     conflict = (parse_error or managed_mismatch or (changed and not direct and not compatible))
+    cloud = direct and record.get("provider") == "magpie-cloud"
     provider_name = direct_state["provider"] or (record.get("provider") if direct else None)
     base_url = direct_state["baseUrl"] or (record.get("baseUrl") if direct else None)
     return {
@@ -961,7 +1080,7 @@ def status(home, tool, state_dir, codex_home=None):
             "configurationMismatch": managed_mismatch} if direct else {}),
         "changed": changed,
         "conflict": conflict,
-        "canRestore": bool(active and digest(raw) == record.get("appliedHash") and not managed_mismatch and not parse_error),
+        "canRestore": bool(active and not conflict and (cloud or digest(raw) == record.get("appliedHash"))),
         "file": file,
         "port": record.get("port") if active else None,
         "model": model if active else None,
@@ -1019,9 +1138,9 @@ def dispatch(request, home=None):
     agygw = importlib.util.module_from_spec(agygw_spec)
     agygw_spec.loader.exec_module(agygw)
     if request.get('tool') == 'agy' or action in ('agy-catalog', 'agy-cloud'):
-        return agy.dispatch(request, home)
+        return agy.dispatch(request, home, _TRANSACTION.get())
     if request.get('tool') == 'agy-gateway' or action in ('agy-gateway-catalog', 'agy-gateway-cloud'):
-        return agygw.dispatch(request, home)
+        return agygw.dispatch(request, home, _TRANSACTION.get())
     if action in ("opencode-catalog", "opencode-cloud"):
         spec = importlib.util.spec_from_file_location("sync_opencode", os.path.join(os.path.dirname(__file__), "tools/sync-opencode.py"))
         helper = importlib.util.module_from_spec(spec)
@@ -1043,6 +1162,11 @@ def dispatch(request, home=None):
         result = {tool: status(home, tool, state_directory(home, tool, codex_home), codex_home) for tool in ("codex", "claude")}
         result['agy'] = agy.status(home)
         result['agy-gateway'] = agygw.status(home)
+        try:
+            result['t3AgyCloud'] = t3_agy_cloud(home)
+        except (ValueError, OSError):
+            # A present but edited bridge configuration must not be refreshed by a tunnel sync.
+            result['t3AgyCloud'] = os.path.lexists(os.path.join(home, '.t3/userdata/antigravity-magpie-cloud.json'))
         return result
     if action == "claude-catalog":
         state_dir = state_directory(home, "claude", codex_home)
@@ -1164,12 +1288,18 @@ def dispatch(request, home=None):
     record_file = os.path.join(state_dir, tool + ".json")
     record_raw = read_bytes(record_file)
     record = load_json(record_raw)
+    cloud_active = bool(record.get("active") and record.get("mode") == "direct" and record.get("provider") == "magpie-cloud")
+    if action == "restore" and request.get("cloudOnly") and not cloud_active:
+        return {"skipped": True}
+    if action == "apply" and request.get("requireCloudRestore") and cloud_active and not request.get("direct"):
+        raise ValueError("Restore the cloud Magpie configuration before enabling the SSH tunnel")
     force = bool(request.get("force"))
     if record.get("active") and digest(raw) != record.get("appliedHash") and not force:
         managed_fields_unchanged = False
-        if action == "apply":
-            if tool == "codex" and record.get("managedHash"):
-                managed_fields_unchanged = codex_managed_hash(raw, record.get("mode") == "direct") == record.get("managedHash")
+        if action == "apply" or (action == "restore" and request.get("cloudOnly") and cloud_active):
+            if tool == "codex":
+                managed_fields_unchanged = (codex_direct_state(raw, record)["managedMatch"] if record.get("mode") == "direct"
+                                            else codex_catalog_compatible(raw, record, codex_home))
             elif tool == "claude" and record.get("mode") == "direct" and record.get("managedHash"):
                 managed_fields_unchanged = claude_managed_hash(raw) == record.get("managedHash")
             elif tool == "claude" and record.get("mode") != "direct":
@@ -1199,15 +1329,15 @@ def dispatch(request, home=None):
             if has_content:
                 atomic_write(file, restored)
                 mode = record.get("originalMode", 0o600) if record.get("originalExists") else current_mode
-                os.chmod(file, mode)
+                chmod_config(file, mode)
             elif os.path.exists(file):
-                os.unlink(file)
+                restore_file_bytes(file, None)
         elif original is None:
             if os.path.exists(file):
-                os.unlink(file)
+                restore_file_bytes(file, None)
         else:
             atomic_write(file, original)
-            os.chmod(file, record.get("originalMode", 0o600))
+            chmod_config(file, record.get("originalMode", 0o600))
         record["active"] = False
         record.pop("mode", None)
         atomic_write(record_file, json.dumps(record).encode("utf-8"))
@@ -1373,6 +1503,8 @@ def dispatch(request, home=None):
                     raise ValueError("T3 Claude model cache verification failed")
             atomic_write(record_file, record_encoded)
         except Exception as error:
+            if _TRANSACTION.get() is not None:
+                raise  # The caller rolls back all agents, including this one's partial writes.
             rollback_failed = False
             rollback_files = [(file, raw), (direct_claude_cache["file"], direct_claude_cache["previous"])]
             if direct_t3_claude_cache is not None:
@@ -1399,7 +1531,7 @@ def dispatch(request, home=None):
         cache_count, cache_changed = direct_claude_cache["count"], direct_claude_cache["changed"]
     if direct_t3_claude_cache is not None:
         t3_cache_count, t3_cache_changed = direct_t3_claude_cache["count"], direct_t3_claude_cache["changed"]
-    return {"applied": True, "changed": updated != raw or cache_changed or t3_cache_changed, "file": file, "backup": record["backup"], "port": port, "model": model,
+    return {"applied": True, "changed": updated != raw or cache_changed or t3_cache_changed or direct_codex_catalog_changed, "file": file, "backup": record["backup"], "port": port, "model": model,
             "cacheCount": cache_count, "cacheChanged": cache_changed,
             "t3CacheCount": t3_cache_count, "t3CacheChanged": t3_cache_changed,
             "catalogChanged": direct_codex_catalog_changed,

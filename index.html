@@ -228,13 +228,6 @@
   .seg button:hover:not(:disabled) { color: var(--fg); background: var(--bg-subtle); }
   .seg button.active { background: var(--surface-2); color: var(--fg); font-weight: 600; border: 1px solid var(--line); }
   .seg button.active.gw { background: var(--ok); color: #fff; border-color: transparent; }
-  .seg button.active.direct { background: var(--accent); color: var(--accent-fg); border-color: transparent; }
-  .local-routes { margin-top: 12px; padding: 12px 18px; }
-  #directDialog { max-height: calc(100dvh - 32px); overflow: auto; width: min(510px, calc(100vw - 32px)); }
-  #directDialog fieldset { border: none; padding: 0; margin: 0; min-width: 0; display: grid; gap: 12px; }
-  #directDialog .direct-switch { padding: 10px 12px; background: var(--bg-subtle); border-radius: 10px; }
-  #directDialog .direct-switch .hint { margin-top: 0; }
-  #directDialog input[readonly] { background: var(--bg-subtle); }
   @media (max-width: 520px) { .mode-actions { flex-wrap: wrap; } .seg button { padding-inline: 7px; } }
 
   /* Diagnostics Strip & Host Footer */
@@ -383,6 +376,29 @@
   .sync-target-status.working { color: var(--info); background: var(--info-soft); }
   .sync-target-status.failed { color: var(--err-fg); background: var(--err-soft); }
   .sync-target-status.skipped { color: var(--muted); background: var(--bg-subtle); }
+  .cloud-direct-card { padding: 0; overflow: hidden; }
+  .cloud-direct-head { display: flex; align-items: center; gap: 14px; padding: 18px; background: linear-gradient(115deg, var(--surface), var(--accent-soft)); border-bottom: 1px solid var(--line); }
+  .cloud-direct-head h2, .cloud-direct-result-head h2 { margin: 0; }
+  .cloud-direct-head p { margin: 3px 0 0; color: var(--muted); font-size: 12px; }
+  .cloud-direct-fields, .cloud-direct-targets { display: grid; gap: 14px; padding: 16px 18px; }
+  .cloud-direct-fields { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, .8fr); }
+  .cloud-direct-targets { grid-template-columns: repeat(2, minmax(0, 1fr)); border-top: 1px solid var(--line); }
+  .cloud-direct-group { min-width: 0; border: 0; margin: 0; padding: 0; }
+  .cloud-direct-group legend { padding: 0 0 8px; color: var(--fg-2); font-weight: 650; font-size: 12px; }
+  .cloud-direct-options { display: grid; align-content: start; gap: 6px; }
+  #cloudDirectHosts { max-height: 184px; overflow: auto; padding: 2px; margin: -2px; }
+  .cloud-direct-option { display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 8px; color: var(--fg-2); font-size: 12px; overflow-wrap: anywhere; cursor: pointer; }
+  .cloud-direct-option:has(input:checked) { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); color: var(--fg); }
+  .cloud-direct-option input { margin: 0; flex: none; }
+  .cloud-direct-option:focus-within { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .cloud-direct-foot { padding: 12px 18px; border-top: 1px solid var(--line); background: var(--surface-2); }
+  .cloud-direct-message { margin: 10px 0 0; }
+  .cloud-direct-result-head { display: flex; justify-content: space-between; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 20px; }
+  .cloud-direct-outcome { padding: 11px 18px; overflow-wrap: anywhere; }
+  .cloud-direct-outcome .sync-detail-note { max-width: none; }
+  .cloud-direct-agents { display: grid; gap: 0 18px; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 0; padding: 0; list-style: none; }
+  .cloud-direct-agents li { min-width: 0; padding: 7px 0; }
+  .cloud-direct-agents + .cloud-direct-daemon { border-top: 1px solid var(--line); margin-top: 5px; padding-top: 10px; }
   .sync-activity-grid { display: grid; grid-template-columns: 1.15fr .85fr; gap: 14px; margin-top: 14px; }
   .sync-activity-item { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 11px; }
   .sync-activity-item:last-child { border-bottom: 0; }
@@ -433,6 +449,9 @@
     .sync-source-card { align-items: flex-start; }
     .sync-host-head .row { width: 100%; }
   }
+  @media (max-width: 820px) {
+    .cloud-direct-fields, .cloud-direct-targets, .cloud-direct-agents { grid-template-columns: 1fr; }
+  }
 </style>
 </head>
 <body>
@@ -443,6 +462,7 @@
     <nav class="side-nav" aria-label="Sections">
       <button class="active" type="button" data-view="dashboard"><span class="side-ico">⌂</span><span data-i18n="navDashboard"></span></button>
       <button type="button" data-view="sync"><span class="side-ico">⇄</span><span data-i18n="navSync"></span><span id="syncIssueCount" class="nav-count" hidden></span></button>
+      <button type="button" data-view="cloud-direct"><span class="side-ico" aria-hidden="true">↗</span><span data-i18n="cloudDirectNav"></span></button>
       <button type="button" data-view="logs"><span class="side-ico">▤</span><span data-i18n="navLogs"></span></button>
       <button type="button" data-view="settings"><span class="side-ico">⚙</span><span data-i18n="navSettings"></span></button>
       <button type="button" data-view="usage"><span class="side-ico">?</span><span data-i18n="usageTitle"></span></button>
@@ -452,7 +472,7 @@
       <div class="server-list" id="sidebarHosts"></div>
     </div>
     <div class="side-grow"></div>
-    <div class="sidebar-status"><div class="sidebar-status-head"><span id="sidebarMagpieDot" class="dot"></span><span id="sidebarMagpieLabel" data-i18n="magpieSourceActive"></span></div><div id="sidebarMagpieInfo" class="sidebar-status-meta"></div></div>
+    <div class="sidebar-status"><div class="sidebar-status-head"><span id="sidebarMagpieDot" class="dot"></span><span data-i18n="localMagpieLabel"></span></div><div id="sidebarMagpieInfo" class="sidebar-status-meta"></div></div>
     <div class="sidebar-tools"><button id="theme" class="icon-btn" type="button" data-i18n-title="themeToggle" aria-label="Theme">◐</button><button id="lang" type="button" aria-label="Language"></button><button id="shutdown" class="danger small" type="button" data-i18n="shutdown"></button></div>
   </aside>
   <div class="app-main">
@@ -466,7 +486,7 @@
     <div class="card stat-card" id="magpieCard">
       <div class="stat-icon"><span class="dot" id="magpieDot"></span></div>
       <div class="grow">
-        <div class="stat-title"><span id="magpieLabel" data-i18n="magpieSourceActive"></span> <span class="badge mono" id="magpieAddr"></span></div>
+        <div class="stat-title"><span data-i18n="localMagpieLabel"></span> <span class="badge mono" id="magpieAddr"></span></div>
         <div class="stat-meta" id="magpieInfo"></div>
       </div>
       <button id="magpieStart" class="primary" hidden data-i18n="startMagpie"></button>
@@ -483,10 +503,6 @@
     </div>
   </div>
 
-  <div class="card row local-routes">
-    <div class="grow"><div class="stat-title" data-i18n="localDirect"></div><div class="stat-meta" data-i18n="localDirectHint"></div></div>
-    <button id="directCodex">Codex</button><button id="directClaude">Claude Code</button>
-  </div>
   <div id="externalBox"></div>
 
   <section id="sec-servers">
@@ -495,21 +511,52 @@
   </section>
   </section>
   <section class="view" id="view-sync" data-view="sync" hidden>
-    <section class="card" style="margin-bottom:18px">
-      <div class="row"><div class="grow"><h2 style="margin:0" data-i18n="magpieSourceTitle"></h2><p class="hint" data-i18n="magpieSourceHint"></p></div><span class="badge" id="cloudMagpieStatus"></span></div>
-      <div class="form-grid" style="margin-top:12px">
-        <label class="f"><span data-i18n="magpieSourceLabel"></span><select id="magpieSource"><option value="local" data-i18n="magpieSourceLocal"></option><option value="cloud" data-i18n="magpieSourceCloud"></option></select></label>
-        <label class="f grow"><span data-i18n="cloudMagpieBase"></span><input id="cloudMagpieBase" type="url" placeholder="https://magpie.example.com/v1" autocomplete="url"></label>
-        <label class="f grow"><span data-i18n="cloudMagpieKey"></span><input id="cloudMagpieKey" type="password" autocomplete="new-password" data-i18n-ph="cloudMagpieKeyPlaceholder"></label>
-      </div>
-      <div class="row" style="margin-top:12px"><span class="small muted grow" id="cloudMagpieInfo"></span><button class="accent" id="cloudMagpieApply" data-i18n="magpieSourceApply"></button></div>
-    </section>
     <div class="sync-summary-grid">
-      <div class="card sync-source-card"><div class="sync-source-icon">M</div><div class="sync-source-main"><div class="row"><strong id="syncSourceLabel" data-i18n="magpieSourceActive"></strong><span id="syncSourceBadge" class="badge"></span></div><div id="syncSourceInfo" class="sync-source-meta"></div></div><div class="small muted" id="syncSourceChanged"></div></div>
+      <div class="card sync-source-card"><div class="sync-source-icon">M</div><div class="sync-source-main"><div class="row"><strong data-i18n="localMagpieTunnelLabel"></strong><span id="syncSourceBadge" class="badge"></span></div><div id="syncSourceInfo" class="sync-source-meta"></div></div><div class="small muted" id="syncSourceChanged"></div></div>
       <div class="card sync-policy-card"><div class="row"><strong data-i18n="syncPolicyTitle"></strong><label class="row small"><span data-i18n="quickSyncToggle"></span><input type="checkbox" id="quickAutoSync"></label></div><div class="hint" id="syncDetailsSummary"></div><div class="sync-rule" id="syncParallelRule"></div><div class="sync-rule" id="syncSkipRule"></div></div>
     </div>
     <section><h2 class="section-head"><span data-i18n="syncPathTitle"></span><span class="small muted" id="syncPathSubtitle"></span></h2><div id="syncDetailsHosts" class="sync-host-list"></div></section>
     <section><div class="sync-activity-grid"><div class="card"><h2 style="margin-top:0" data-i18n="syncActivityTitle"></h2><div id="syncActivity"></div></div><div class="card"><h2 style="margin-top:0" data-i18n="syncPolicyTitle"></h2><div id="syncPolicyDetails"></div></div></div></section>
+  </section>
+
+  <section class="view" id="view-cloud-direct" data-view="cloud-direct" hidden>
+    <section class="card cloud-direct-card" aria-labelledby="cloudDirectSetupTitle">
+      <header class="cloud-direct-head">
+        <span class="sync-source-icon" aria-hidden="true">↗</span>
+        <div><h2 id="cloudDirectSetupTitle" data-i18n="cloudDirectSetupTitle"></h2><p data-i18n="cloudDirectSetupHint"></p></div>
+      </header>
+      <form id="cloudDirectForm" autocomplete="off" novalidate>
+        <div class="cloud-direct-fields">
+          <label class="f"><span data-i18n="cloudDirectBase"></span><input id="cloudDirectBase" type="url" maxlength="512" placeholder="https://magpie.example.com/v1" spellcheck="false" autocomplete="off"></label>
+          <label class="f"><span data-i18n="cloudDirectKey"></span><input id="cloudDirectKey" type="password" maxlength="4096" spellcheck="false" autocomplete="new-password" aria-describedby="cloudDirectKeyHint"></label>
+          <label class="f"><span data-i18n="cloudDirectAuth"></span><select id="cloudDirectAuth"><option value="bearer">Authorization · Bearer</option><option value="apiKey">x-api-key</option></select></label>
+        </div>
+        <div class="cloud-direct-targets">
+          <fieldset id="cloudDirectServerGroup" class="cloud-direct-group">
+            <legend data-i18n="cloudDirectServers"></legend>
+            <div class="cloud-direct-options" id="cloudDirectHosts"></div>
+            <div class="hint" id="cloudDirectNoHosts" data-i18n="cloudDirectNoHosts" hidden></div>
+          </fieldset>
+          <fieldset id="cloudDirectAgentGroup" class="cloud-direct-group">
+            <legend data-i18n="cloudDirectAgents"></legend>
+            <div class="cloud-direct-options">
+              <label class="cloud-direct-option"><input type="checkbox" value="codex"><span data-i18n="codexLabel"></span></label>
+              <label class="cloud-direct-option"><input type="checkbox" value="claude"><span data-i18n="claudeLabel"></span></label>
+              <label class="cloud-direct-option"><input type="checkbox" value="agy"><span data-i18n="agyCliLabel"></span></label>
+              <label class="cloud-direct-option"><input type="checkbox" value="agy-gateway"><span data-i18n="cloudDirectAgyGateway"></span></label>
+            </div>
+          </fieldset>
+        </div>
+        <div class="cloud-direct-foot">
+          <div class="row"><span class="hint grow" id="cloudDirectKeyHint" data-i18n="cloudDirectKeyHint"></span><button type="button" id="cloudDirectRestore" data-i18n="cloudDirectRestore" disabled></button><button type="submit" id="cloudDirectApply" class="accent" data-i18n="cloudDirectApply" disabled></button></div>
+          <p id="cloudDirectMessage" class="cloud-direct-message small" role="status" hidden></p>
+        </div>
+      </form>
+    </section>
+    <section id="cloudDirectResults" aria-labelledby="cloudDirectResultsTitle" hidden>
+      <div class="cloud-direct-result-head"><h2 id="cloudDirectResultsTitle" data-i18n="cloudDirectResultsTitle"></h2><span id="cloudDirectSummary" class="badge" role="status"></span></div>
+      <div id="cloudDirectResultList" class="sync-host-list"></div>
+    </section>
   </section>
 
   <section class="view" id="view-add" data-view="add" hidden>
@@ -601,24 +648,6 @@
   </div>
 </div>
 <div id="toast" role="status" aria-live="polite"></div>
-<dialog id="directDialog" aria-labelledby="directHeading">
-  <h2 id="directHeading"></h2>
-  <p id="directCurrent" class="muted mono"></p>
-  <fieldset id="directFields" disabled>
-    <label class="f"><span data-i18n="directProvider"></span><select id="directProvider"></select></label>
-    <div id="directSwitchBox" class="row direct-switch" hidden>
-      <span class="grow hint" id="directSwitchInfo"></span><button class="small" id="directSwitch"></button>
-    </div>
-    <label class="f"><span id="directUrlLabel"></span><input type="url" id="directUrl" maxlength="512" spellcheck="false" autocomplete="off"></label>
-    <label class="f"><span data-i18n="directModel"></span><input id="directModel" list="directModels" maxlength="128" spellcheck="false" autocomplete="off"></label>
-    <datalist id="directModels"></datalist>
-    <label class="f" id="directAuthRow"><span data-i18n="directAuth"></span><select id="directAuth"><option value="apiKey">x-api-key</option><option value="bearer">Authorization · Bearer</option></select></label>
-    <label class="f"><span data-i18n="directKey"></span><input id="directKey" type="password" maxlength="4096" autocomplete="new-password" spellcheck="false"></label>
-    <div class="hint" id="directNotice"></div>
-  </fieldset>
-  <p class="err-text" id="directError" role="alert"></p>
-  <div class="row"><button id="directClose" data-i18n="cancel"></button><button id="directRestore" data-i18n="directRestore" hidden></button><span class="grow"></span><button id="directApply" class="primary" data-i18n="directApply" disabled></button></div>
-</dialog>
 <dialog id="authDialog" aria-labelledby="authHeading">
   <h2 id="authHeading" data-i18n="sshAuthTitle"></h2>
   <p id="authHost" class="muted"></p>
@@ -686,6 +715,7 @@ const busy = new Set();
 const VIEW_COPY = {
   dashboard: ['dashboardTitle', 'dashboardSubtitle'],
   sync: ['syncPageTitle', 'syncPageSubtitle'],
+  'cloud-direct': ['cloudDirectTitle', 'cloudDirectSubtitle'],
   add: ['addPageTitle', 'addPageSubtitle'],
   settings: ['settingsPageTitle', 'settingsPageSubtitle'],
   usage: ['usagePageTitle', 'usagePageSubtitle'],
@@ -693,7 +723,8 @@ const VIEW_COPY = {
 };
 let activeView = 'dashboard';
 let selectedHostAlias = '';
-let sourceDraft = null;
+let cloudDirectHostSignature = null;
+let cloudDirectPending = false, cloudDirectReport = null, cloudDirectMessage = null;
 
 function el(tag, attrs, ...kids) {
   const e = document.createElement(tag);
@@ -786,7 +817,12 @@ function activateView(view) {
   $('pageTitle').textContent = t(titleKey);
   $('pageSubtitle').textContent = t(subtitleKey);
   $('pageEyebrow').textContent = t(view === 'sync' ? 'syncEyebrow' : 'workspaceLabel');
+  $('allStart').hidden = $('allStop').hidden = $('syncAll').hidden = view === 'cloud-direct';
   if (view === 'sync' && state) { syncDetailsSignature = null; renderSyncDetails(); }
+  if (view === 'cloud-direct') {
+    renderCloudDirectHosts();
+    renderCloudDirectResults();
+  }
 }
 
 function ago(ts) {
@@ -815,7 +851,7 @@ function hostCard(h) {
       !c.tools.opencode ? t('ocMissing') : c.opencodeConfigured ? t('ocConfigured') : t('ocNotConfigured')));
     for (const [tool, label] of [['codex', 'Codex'], ['claude', 'Claude Code'], ['agy', 'Antigravity CLI']]) {
       const n = native[tool];
-      if (n && n.active) checks.push(el('span', { class: 'badge ' + (n.conflict ? 'warn' : 'ok') }, t(n.conflict ? 'nativeChanged' : n.mode === 'direct' ? 'directActive' : 'nativeActive', { label })));
+      if (n && n.active) checks.push(el('span', { class: 'badge ' + (n.conflict || n.mode === 'direct' ? 'info' : 'ok') }, t(n.conflict ? 'nativeChanged' : n.mode === 'direct' ? 'directActive' : 'nativeActive', { label })));
     }
     checks.push(el('span', { class: 'small muted' }, t('checkedAgo', { ago: ago(c.at) })));
   } else if (c && !c.ok) {
@@ -894,10 +930,6 @@ function hostCard(h) {
             onclick: () => act(h.alias + ':native', () => nativeMode(h.alias, tool, 'apply', label),
               t(tool === 'agy' ? 'applyDoneAgy' : 'applyDone', { alias: h.alias, label, tool })),
           }, t('modeGateway')),
-          ['codex', 'claude'].includes(tool) ? el('button', {
-            class: direct ? 'active direct' : '', disabled: working,
-            onclick: () => openDirect(h.alias, tool, n),
-          }, t('modeDirect')) : null,
         ),
       ),
     );
@@ -1076,8 +1108,7 @@ function syncStatusText(status) {
 function renderSyncDetails() {
   if (!state) return;
   const sync = state.sync || {};
-  const activeSource = sync.source || state.settings.magpieSource || 'local';
-  const automatic = activeSource !== 'cloud' && sync.auto;
+  const automatic = sync.auto;
   const magpie = state.magpie || {};
   const failures = state.hosts.reduce((count, host) => count + Object.values(host.magpieSync?.targets || {}).filter(target => target.status === 'failed').length, 0);
   $('syncIssueCount').hidden = failures === 0;
@@ -1089,14 +1120,10 @@ function renderSyncDetails() {
   if (signature === syncDetailsSignature) return;
   syncDetailsSignature = signature;
   const fingerprint = (state.hosts || []).map(host => host.magpieSync?.fingerprint).find(Boolean) || '';
-  $('syncSourceLabel').textContent = t(activeSource === 'cloud' ? 'magpieSourceCloud' : 'magpieSourceLocal');
   $('syncSourceBadge').className = 'badge ' + (magpie.up ? 'ok' : 'err');
   $('syncSourceBadge').textContent = t(magpie.up ? 'syncSourceUp' : 'syncSourceDown');
-  $('syncSourceInfo').textContent = t(activeSource === 'cloud' ? 'syncCloudSourceModelCount' : 'syncSourceModelCount',
-    activeSource === 'cloud' ? { baseUrl: state.cloudMagpie?.baseUrl || '—', n: magpie.models?.length || 0, fingerprint: fingerprint ? fingerprint.slice(0, 8) : '—' }
-      : { port: state.settings.localPort, n: magpie.models?.length || 0, fingerprint: fingerprint ? fingerprint.slice(0, 8) : '—' });
-  $('syncSourceChanged').textContent = t(sync.changed ? (activeSource === 'cloud' ? 'syncCloudSourceChanged' : 'syncSourceChanged')
-    : (activeSource === 'cloud' ? 'syncCloudSourceStable' : 'syncSourceStable'));
+  $('syncSourceInfo').textContent = t('syncSourceModelCount', { port: state.settings.localPort, n: magpie.models?.length || 0, fingerprint: fingerprint ? fingerprint.slice(0, 8) : '—' });
+  $('syncSourceChanged').textContent = t(sync.changed ? 'syncSourceChanged' : 'syncSourceStable');
   $('syncDetailsSummary').textContent = sync.syncing ? t('syncSummaryRunning')
     : sync.changed ? t('syncSummaryPending')
       : sync.lastAt ? t('syncSummaryLast', { ago: ago(sync.lastAt), n: sync.modelCount }) : t('syncSummaryNever');
@@ -1178,33 +1205,11 @@ function renderSyncDetails() {
 
   $('syncPolicyDetails').replaceChildren(
     el('div', { class: 'sync-rule' }, t('syncAutoPolicy'), el('strong', {}, t(automatic ? 'syncModeAuto' : 'syncModeManual'))),
-    el('div', { class: 'sync-rule' }, t(activeSource === 'cloud' ? 'syncScheduleManual' : sync.mode === 'trigger' ? 'syncScheduleTrigger' : 'syncScheduleInterval', { n: sync.pollIntervalSeconds || 60 })),
+    el('div', { class: 'sync-rule' }, t(sync.mode === 'trigger' ? 'syncScheduleTrigger' : 'syncScheduleInterval', { n: sync.pollIntervalSeconds || 60 })),
     el('div', { class: 'sync-rule' }, t('syncParallelRule', { n: 3 })),
     el('div', { class: 'sync-rule' }, t('syncSkipRule')),
   );
 }
-function renderCloudMagpie() {
-  if (!state) return;
-  const source = state.cloudMagpie || {};
-  const activeSource = state.settings.magpieSource || state.sync?.source || 'local';
-  const selected = sourceDraft || activeSource;
-  const selector = $('magpieSource');
-  const base = $('cloudMagpieBase');
-  if (document.activeElement !== selector || selector.value !== selected) selector.value = selected;
-  if (document.activeElement !== base && base.value !== (source.baseUrl || '')) base.value = source.baseUrl || '';
-  const cloudActive = selected === 'cloud';
-  base.closest('.f').hidden = !cloudActive;
-  $('cloudMagpieKey').closest('.f').hidden = !cloudActive;
-  $('cloudMagpieStatus').className = 'badge ' + (activeSource === 'cloud' && source.configured ? 'ok' : activeSource === 'cloud' ? 'err' : '');
-  $('cloudMagpieStatus').textContent = activeSource === 'cloud'
-    ? t(source.configured ? 'cloudMagpieConfigured' : 'cloudMagpieNoSource') : t('magpieSourceLocalActive');
-  $('cloudMagpieInfo').textContent = cloudActive
-    ? (source.configured ? t('cloudMagpieSource', { baseUrl: source.baseUrl, n: source.modelCount || 0 }) : t('cloudMagpieNoSource'))
-    : t('magpieSourceLocalInfo', { port: state.settings.localPort });
-  $('cloudMagpieApply').disabled = busy.has('cloudMagpie') || !state.hosts.length;
-  $('cloudMagpieApply').textContent = busy.has('cloudMagpie') ? t('syncing') : t('magpieSourceApply');
-}
-
 let emptyHostNode = null;
 function renderHostCards() {
   const box = $('hosts');
@@ -1244,15 +1249,10 @@ function render() {
   const m = state.magpie;
   $('magpieDot').className = 'dot ' + (m.up ? 'ok' : 'err');
   $('sidebarMagpieDot').className = 'dot ' + (m.up ? 'ok' : 'err');
-  const activeSource = state.settings.magpieSource || state.sync?.source || 'local';
-  const sourceLabel = t(activeSource === 'cloud' ? 'magpieSourceCloud' : 'magpieSourceLocal');
-  $('magpieLabel').textContent = $('sidebarMagpieLabel').textContent = sourceLabel;
-  $('magpieAddr').textContent = activeSource === 'cloud' ? (state.cloudMagpie?.baseUrl || '—') : '127.0.0.1:' + state.settings.localPort;
-  $('magpieInfo').textContent = m.up ? t(activeSource === 'cloud' ? 'cloudMagpieUp' : 'magpieUp', { n: m.models.length })
-    : t(activeSource === 'cloud' ? 'cloudMagpieDown' : 'magpieDownInfo', { error: m.error === 'timeout' ? t('magpieTimeoutShort') : m.error });
-  $('sidebarMagpieInfo').textContent = m.up ? t(activeSource === 'cloud' ? 'cloudMagpieUp' : 'magpieUp', { n: m.models.length })
-    : t(activeSource === 'cloud' ? 'cloudMagpieDown' : 'magpieDownInfo', { error: m.error === 'timeout' ? t('magpieTimeoutShort') : m.error });
-  $('magpieStart').hidden = activeSource === 'cloud' || m.up;
+  $('magpieAddr').textContent = '127.0.0.1:' + state.settings.localPort;
+  $('magpieInfo').textContent = $('sidebarMagpieInfo').textContent = m.up ? t('magpieUp', { n: m.models.length })
+    : t('magpieDownInfo', { error: m.error === 'timeout' ? t('magpieTimeoutShort') : m.error });
+  $('magpieStart').hidden = m.up;
   $('magpieStart').disabled = busy.has('magpie');
   $('allStart').disabled = $('allStop').disabled = busy.has('all');
   $('addBtn').disabled = busy.has('add');
@@ -1261,11 +1261,11 @@ function render() {
   $('hostHeading').textContent = t('hostHeading', { running: state.hosts.filter(h => h.tunnel.status === 'running').length, total: state.hosts.length });
   const sy = state.sync || {};
   const autoOn = state.settings.autoSyncMagpie !== false;
-  $('quickAutoSync').checked = activeSource !== 'cloud' && autoOn;
-  $('quickAutoSync').disabled = busy.has('settings') || activeSource === 'cloud';
+  $('quickAutoSync').checked = autoOn;
+  $('quickAutoSync').disabled = busy.has('settings');
   $('syncAll').disabled = busy.has('syncAll') || sy.syncing || state.hosts.some(h => h.busy || [...busy].some(k => k.startsWith(h.alias + ':')));
   $('syncAll').textContent = sy.syncing ? t('syncing') : t('syncAll');
-  $('syncInfo').textContent = sy.changed ? t(activeSource === 'cloud' ? 'syncCloudPending' : 'syncPending')
+  $('syncInfo').textContent = sy.changed ? t('syncPending')
     : sy.lastAt ? t('syncLast', { ago: ago(sy.lastAt), n: sy.modelCount }) : t('syncNever');
   $('backendUpdate').hidden = !state.restartRequired;
 
@@ -1286,7 +1286,7 @@ function render() {
   renderSidebarHosts();
   renderHostCards();
   renderSyncDetails();
-  renderCloudMagpie();
+  if (activeView === 'cloud-direct') renderCloudDirectHosts();
 
   const nextSshSignature = JSON.stringify(state.sshConfigHosts) + LANG;
   if (nextSshSignature !== sshSignature) {
@@ -1311,34 +1311,149 @@ function render() {
   }
   updateAliasHint();
 }
-async function applyCloudMagpie() {
-  if (!state?.hosts?.length) { toast(t('cloudMagpieNoHosts'), 'err'); return; }
-  const source = $('magpieSource').value;
-  const baseUrl = $('cloudMagpieBase').value.trim();
-  const apiKey = $('cloudMagpieKey').value.trim();
-  if (source === 'cloud' && (!baseUrl || !apiKey && !state.cloudMagpie?.configured)) { toast(t('cloudMagpieInvalid'), 'err'); return; }
-  if (!confirm(t(source === 'cloud' ? 'cloudMagpieConfirm' : 'localMagpieConfirm', { n: state.hosts.length }))) return;
-  $('cloudMagpieKey').value = '';
-  await act('cloudMagpie', async () => {
-    const result = await api('POST', '/api/magpie/source', { source, baseUrl, apiKey });
-    const ok = result.results.filter(item => item.ok).length;
-    if (result.results.some(item => !item.ok)) {
-      const failures = result.results.filter(item => !item.ok).map(item => {
-        const entries = Object.entries(item.targets || {}).filter(([, value]) => !value.ok);
-        return item.alias + ': ' + (entries.length ? entries.map(([target, value]) => target + ' ' + t(value.code || 'cloudMagpieTargetFailed', value.params)).join(', ') : item.error || t('cloudMagpieTargetFailed'));
-      });
-      toast(t('cloudMagpieDone', { ok, total: result.results.length, count: result.modelCount }) + ' ' + failures.join(' · '), 'err');
-    } else toast(t('cloudMagpieDone', { ok, total: result.results.length, count: result.modelCount }), 'ok');
-    if (result.source) {
-      sourceDraft = null;
-      $('cloudMagpieBase').value = result.source.baseUrl;
-      state.cloudMagpie = result.source;
-    }
-    refresh(true);
-  });
+const CLOUD_DIRECT_AGENT_LABELS = {
+  codex: 'codexLabel', claude: 'claudeLabel', agy: 'agyCliLabel', 'agy-gateway': 'cloudDirectAgyGateway',
+};
+const CLOUD_DIRECT_DAEMON = {
+  done: ['ok', 'cloudDirectDaemonDone'], waiting: ['info', 'cloudDirectDaemonWaiting'],
+  unsupported: ['', 'cloudDirectDaemonUnsupported'], failed: ['err', 'cloudDirectDaemonFailed'],
+};
+const CLOUD_DIRECT_T3 = {
+  done: ['ok', 'cloudDirectT3Done'], skipped: ['', 'cloudDirectT3Skipped'], failed: ['err', 'cloudDirectT3Failed'],
+};
+const cloudDirectSelection = id => Array.from($(id).querySelectorAll('input:checked'), input => input.value);
+
+function renderCloudDirectControls() {
+  const ready = cloudDirectSelection('cloudDirectHosts').length && cloudDirectSelection('cloudDirectAgentGroup').length;
+  $('cloudDirectApply').disabled = $('cloudDirectRestore').disabled = cloudDirectPending || !ready;
+  for (const id of ['cloudDirectBase', 'cloudDirectKey', 'cloudDirectAuth', 'cloudDirectServerGroup', 'cloudDirectAgentGroup']) {
+    $(id).disabled = cloudDirectPending;
+  }
+  $('cloudDirectForm').setAttribute('aria-busy', String(cloudDirectPending));
 }
-$('cloudMagpieApply').onclick = applyCloudMagpie;
-$('magpieSource').onchange = () => { sourceDraft = $('magpieSource').value; renderCloudMagpie(); };
+
+function renderCloudDirectHosts() {
+  const aliases = (state?.hosts || []).map(host => host.alias);
+  const signature = JSON.stringify(aliases);
+  if (signature === cloudDirectHostSignature) return;
+  cloudDirectHostSignature = signature;
+  const box = $('cloudDirectHosts');
+  const selected = new Set(cloudDirectSelection('cloudDirectHosts'));
+  box.replaceChildren(...aliases.map(alias => el('label', { class: 'cloud-direct-option' },
+    el('input', { type: 'checkbox', value: alias, checked: selected.has(alias) }), el('span', {}, alias))));
+  $('cloudDirectNoHosts').hidden = !state || aliases.length > 0;
+  renderCloudDirectControls();
+}
+
+function renderCloudDirectResults() {
+  const message = $('cloudDirectMessage');
+  message.hidden = !cloudDirectMessage;
+  message.className = 'cloud-direct-message small ' + (cloudDirectMessage?.kind || '');
+  message.textContent = cloudDirectMessage ? t(cloudDirectMessage.key) + (cloudDirectMessage.detail ? ' ' + cloudDirectMessage.detail : '') : '';
+  const report = cloudDirectReport;
+  $('cloudDirectResults').hidden = !report;
+  if (!report) return;
+  const restore = report.operation === 'restore';
+  const successful = report.results.filter(host => host.success).length;
+  const summary = $('cloudDirectSummary');
+  summary.className = 'badge ' + (report.success ? 'ok' : successful ? 'info' : 'err');
+  summary.textContent = t(restore ? 'cloudDirectRestoreSummary' : 'cloudDirectApplySummary', { ok: successful, total: report.results.length });
+  $('cloudDirectResultList').replaceChildren(...report.results.map(host => {
+    const agents = host.results.map(agent => {
+      const [kind, key] = agent.rollbackError ? ['err', 'cloudDirectRollbackFailed']
+        : agent.rolledBack ? ['info', 'cloudDirectRolledBack']
+          : agent.notRun ? ['', 'cloudDirectNotRun']
+            : agent.skipped ? ['', 'cloudDirectSkipped']
+              : agent.ok ? ['ok', restore ? 'cloudDirectRestored' : 'cloudDirectApplied'] : ['err', 'cloudDirectFailed'];
+      const detail = agent.rollbackError || agent.error;
+      return el('li', {}, el('div', { class: 'row' },
+        el('span', { class: 'grow sync-agent-name' }, t(CLOUD_DIRECT_AGENT_LABELS[agent.tool])),
+        el('span', { class: 'badge ' + kind }, t(key))),
+      detail ? el('span', { class: 'sync-detail-note err-text' }, detail) : null);
+    });
+    const [daemonKind, daemonKey] = CLOUD_DIRECT_DAEMON[host.daemon?.status] || [];
+    const daemonDetail = host.daemon?.code ? t(host.daemon.code, host.daemon.params) : '';
+    const [t3Kind, t3Key] = CLOUD_DIRECT_T3[host.t3?.status] || [];
+    return el('article', { class: 'card sync-host-card' },
+      el('div', { class: 'sync-host-head' },
+        el('div', { class: 'sync-host-title' }, el('strong', {}, host.alias)),
+        Number.isInteger(host.modelCount) ? el('span', { class: 'small muted' }, t('cloudDirectModelCount', { n: host.modelCount })) : null,
+        el('span', { class: 'badge ' + (host.success ? 'ok' : 'err') }, t(host.success ? (restore ? 'cloudDirectRestoreDone' : 'cloudDirectApplyDone') : 'cloudDirectIncomplete'))),
+      el('div', { class: 'cloud-direct-outcome' },
+        host.error ? el('div', { class: 'small err-text' }, host.error) : null,
+        agents.length ? el('ul', { class: 'cloud-direct-agents' }, agents) : null,
+        daemonKey ? el('div', { class: 'cloud-direct-daemon' },
+          el('div', { class: 'row small' }, el('span', { class: 'grow' }, t('cloudDirectDaemon')), el('span', { class: 'badge ' + daemonKind }, t(daemonKey))),
+          daemonDetail && daemonDetail !== host.daemon.code && !daemonDetail.includes('{')
+            ? el('span', { class: 'sync-detail-note' }, daemonDetail) : null) : null,
+        t3Key ? el('div', { class: 'cloud-direct-daemon' },
+          el('div', { class: 'row small' }, el('span', { class: 'grow' }, t('cloudDirectT3Bridge')), el('span', { class: 'badge ' + t3Kind }, t(t3Key))),
+          host.t3.error ? el('span', { class: 'sync-detail-note err-text' }, host.t3.error) : null) : null));
+  }));
+}
+
+async function submitCloudDirect(operation) {
+  if (cloudDirectPending || exited) return;
+  const aliases = cloudDirectSelection('cloudDirectHosts');
+  const tools = cloudDirectSelection('cloudDirectAgentGroup');
+  if (!aliases.length || !tools.length) return;
+  const keyField = $('cloudDirectKey');
+  const apiKey = operation === 'apply' ? keyField.value.trim() : '';
+  const baseUrl = $('cloudDirectBase').value.trim();
+  if (operation === 'apply') {
+    let url;
+    try { url = new URL(baseUrl); } catch { /* Report the invalid address below. */ }
+    if (!url || url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || !/^[!-~]{1,4096}$/.test(apiKey)) {
+      cloudDirectMessage = { key: 'cloudDirectInvalid', kind: 'err-text' };
+      renderCloudDirectResults();
+      return;
+    }
+  }
+  const redact = value => typeof value === 'string' && apiKey ? value.replaceAll(apiKey, '[redacted]') : value;
+  const body = operation === 'apply' ? { aliases, tools, baseUrl, apiKey, auth: $('cloudDirectAuth').value } : { aliases, tools };
+  keyField.value = '';
+  cloudDirectPending = true;
+  cloudDirectReport = null;
+  cloudDirectMessage = { key: operation === 'apply' ? 'cloudDirectApplying' : 'cloudDirectRestoring', kind: 'info-text' };
+  renderCloudDirectControls();
+  renderCloudDirectResults();
+  try {
+    const reply = await api('POST', '/api/cloud-direct/' + operation, body);
+    if (!Array.isArray(reply.results)) throw Object.assign(new Error(t('cloudDirectTransport')), { code: 'cloudDirectTransport' });
+    const results = aliases.map(alias => {
+      const host = reply.results.find(item => item.alias === alias);
+      if (!host) return { alias, success: false, results: [], error: t('cloudDirectTransport') };
+      const results = Array.isArray(host.results) ? tools.map(tool => {
+        const agent = host.results.find(item => item.tool === tool);
+        return agent ? { tool, ok: agent.ok, skipped: agent.skipped, rolledBack: agent.rolledBack,
+          error: redact(agent.error), rollbackError: redact(agent.rollbackError) } : { tool, notRun: true };
+      }) : [];
+      const daemon = Object.hasOwn(CLOUD_DIRECT_DAEMON, host.daemon?.status) ? {
+        status: host.daemon.status, code: redact(host.daemon.code),
+        params: Object.fromEntries(Object.entries(host.daemon.params || {}).map(([key, value]) => [key, redact(value)])),
+      } : null;
+      const t3 = Object.hasOwn(CLOUD_DIRECT_T3, host.t3?.status)
+        ? { status: host.t3.status, error: redact(host.t3.error) } : null;
+      return { alias, success: host.success, modelCount: host.modelCount, error: redact(host.error), results, daemon, t3 };
+    });
+    cloudDirectReport = { operation, success: reply.success && results.every(host => host.success), results };
+    cloudDirectMessage = null;
+  } catch (error) {
+    const key = error.code === 'cloudDirectInvalid' ? 'cloudDirectInvalid'
+      : error.code === 'cloudDirectTransport' ? 'cloudDirectTransport' : 'cloudDirectRequestFailed';
+    cloudDirectMessage = { key, kind: 'err-text', detail: key === 'cloudDirectInvalid' ? '' : redact(error.message) };
+  } finally {
+    cloudDirectPending = false;
+    renderCloudDirectControls();
+    renderCloudDirectResults();
+    await refresh();
+  }
+}
+
+$('cloudDirectForm').addEventListener('change', renderCloudDirectControls);
+$('cloudDirectForm').addEventListener('submit', event => { event.preventDefault(); submitCloudDirect('apply'); });
+$('cloudDirectRestore').onclick = () => submitCloudDirect('restore');
+
 function renderLogs() {
   const signature = JSON.stringify(latestLogs) + LANG;
   if (signature === logSignature) return;
@@ -1378,129 +1493,6 @@ function updateAliasHint() {
   $('addAliasHint').textContent = known ? t('aliasKnown', { alias: a }) : t('aliasHint');
   $('addPasswordField').hidden = $('addAuth').value !== 'password';
 }
-
-let directTarget = null;
-function directBusy(pending) {
-  if (!directTarget) return;
-  directTarget.pending = pending;
-  $('directFields').disabled = $('directApply').disabled = pending;
-  $('directRestore').disabled = $('directClose').disabled = pending;
-}
-function selectedDirectProvider() {
-  return directTarget.choices.find(p => p.provider === $('directProvider').value);
-}
-function showProviderSwitch() {
-  const p = selectedDirectProvider();
-  $('directSwitchBox').hidden = !p;
-  if (!p) return;
-  $('directSwitchInfo').textContent = t(p.temporary ? 'directTimed' : p.off ? 'directOff' : 'directOn') +
-    (p.otherEntries ? ' ' + t('directSharedHost', { n: p.otherEntries }) : '');
-  $('directSwitch').textContent = t(p.off && !p.temporary ? 'directEnable' : 'directDisable');
-}
-function chooseDirectProvider(current) {
-  const p = selectedDirectProvider();
-  $('directKey').value = '';
-  $('directUrl').readOnly = !!p;
-  $('directUrl').value = p?.baseUrl || current?.baseUrl || '';
-  $('directModels').replaceChildren(...(p?.models || []).map(value => el('option', { value })));
-  $('directModel').value = current?.model || p?.models[0] || '';
-  $('directAuth').value = current?.auth || 'apiKey';
-  $('directError').textContent = '';
-  showProviderSwitch();
-}
-async function openDirect(alias, tool, current) {
-  if (directTarget) return;
-  const label = t(tool === 'codex' ? 'codexLabel' : 'claudeLabel');
-  const target = alias === LOCAL_TARGET ? t('localCodexTarget') : 'SSH · ' + alias;
-  directTarget = { alias, tool, label, target, choices: [] };
-  $('directHeading').textContent = t('directTitle', { label, target });
-  $('directCurrent').textContent = $('directError').textContent = '';
-  $('directNotice').textContent = t(alias === LOCAL_TARGET ? 'directLocalNotice' : 'directRemoteNotice', { target });
-  $('directAuthRow').hidden = tool !== 'claude';
-  $('directUrlLabel').textContent = t(tool === 'codex' ? 'directResponses' : 'directAnthropic');
-  $('directRestore').hidden = $('directSwitchBox').hidden = true;
-  $('directProvider').replaceChildren();
-  chooseDirectProvider();
-  directBusy(true);
-  $('directDialog').showModal();
-  try {
-    if (alias === LOCAL_TARGET) current = await api('GET', '/api/local/native/' + tool);
-    const active = current?.mode === 'direct' && current.active ? current : null;
-    $('directRestore').hidden = !current?.active;
-    $('directCurrent').textContent = current?.conflict ? t('nativeChanged', { label })
-      : active ? [t('modeDirect'), active.provider, active.model, active.baseUrl].join(' · ')
-      : current?.active ? t('modeGateway') : t('directOriginal');
-    const choices = await api('GET', '/api/direct/providers/' + tool);
-    directTarget.choices = choices;
-    $('directProvider').replaceChildren(el('option', { value: '' }, t('directManual')),
-      ...choices.map(p => el('option', { value: p.provider }, p.provider + ' · ' + new URL(p.baseUrl).host)));
-    const match = choices.find(p => p.provider === active?.provider && p.baseUrl === active.baseUrl);
-    $('directProvider').value = match?.provider || '';
-    chooseDirectProvider(active);
-    directBusy(false);
-    $('directProvider').focus();
-  } catch (e) {
-    directBusy(false);
-    $('directFields').disabled = $('directApply').disabled = true;
-    $('directError').textContent = e.message;
-  }
-}
-$('directCodex').onclick = () => openDirect(LOCAL_TARGET, 'codex');
-$('directClaude').onclick = () => openDirect(LOCAL_TARGET, 'claude');
-$('directProvider').onchange = () => chooseDirectProvider();
-$('directClose').onclick = () => $('directDialog').close();
-$('directDialog').addEventListener('cancel', event => { if (directTarget?.pending) event.preventDefault(); });
-$('directDialog').addEventListener('close', () => {
-  $('directKey').value = '';
-  directTarget = null;
-});
-$('directSwitch').onclick = async () => {
-  const p = selectedDirectProvider();
-  if (!p || directTarget.pending) return;
-  const off = !p.off || p.temporary;
-  if (!confirm(t(off ? 'directConfirmOff' : 'directConfirmOn', { provider: p.provider }))) return;
-  directBusy(true);
-  $('directError').textContent = '';
-  try {
-    const result = await api('POST', '/api/local/provider-switch', { tool: directTarget.tool,
-      provider: p.provider, baseUrl: p.baseUrl, off, confirm: true });
-    Object.assign(p, result);
-    showProviderSwitch();
-    const refreshed = await api('GET', '/api/direct/providers/' + directTarget.tool);
-    for (const entry of directTarget.choices) {
-      const updated = refreshed.find(item => item.provider === entry.provider && item.baseUrl === entry.baseUrl);
-      if (updated) Object.assign(entry, updated);
-    }
-    showProviderSwitch();
-  } catch (e) { $('directError').textContent = e.message; }
-  finally { directBusy(false); }
-};
-async function saveDirect(restore) {
-  if (!directTarget || directTarget.pending) return;
-  const { alias, tool, label, target } = directTarget;
-  const p = selectedDirectProvider();
-  const baseUrl = $('directUrl').value.trim();
-  const model = $('directModel').value.trim();
-  if (!restore && (!baseUrl || !model || !$('directKey').value.trim())) {
-    $('directError').textContent = t('directInvalid'); return;
-  }
-  const prompt = restore ? 'directConfirmRestore' : p && (!p.off || p.temporary || p.otherEntries) ? 'directConfirmActive' : 'directConfirm';
-  if (!confirm(t(prompt, { target, label, baseUrl, model }))) return;
-  directBusy(true);
-  $('directError').textContent = '';
-  try {
-    const result = await nativeMode(alias, tool, restore ? 'restore' : 'direct', label, restore ? {} : {
-      provider: p?.provider ?? null, baseUrl, model, apiKey: $('directKey').value.trim(), auth: $('directAuth').value, confirm: true,
-    });
-    $('directDialog').close();
-    if (result.daemonError) toast(t('restoreDoneWarning', { alias, label, error: R(result.daemonError) }), 'err');
-    else toast(t(restore ? 'directRestored' : 'directDone', { label, target, model }), 'ok');
-    refresh(true);
-  } catch (e) { $('directError').textContent = e.message; }
-  finally { $('directKey').value = ''; directBusy(false); }
-}
-$('directApply').onclick = () => saveDirect(false);
-$('directRestore').onclick = () => saveDirect(true);
 
 async function refresh(force = false) {
   if (refreshing || exited) return;

@@ -15,7 +15,6 @@ const APP_DIR = __dirname;
 const SERVER_BOOT_STAT = (() => { try { const s = fs.statSync(__filename); return { size: s.size, mtimeMs: s.mtimeMs }; } catch { return null; } })();
 const LOCAL_DIR = path.join(process.platform === 'win32' ? process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local') : process.env.XDG_STATE_HOME || path.join(HOME, '.local', 'state'), 'magpie-ssh-panel');
 const DATA_FILE = path.join(LOCAL_DIR, 'hosts.json');
-const CLOUD_MAGPIE_FILE = path.join(LOCAL_DIR, 'cloud-magpie.json');
 const LEGACY_DATA_FILE = path.join(APP_DIR, 'hosts.json');
 const SSH_DIR = path.join(HOME, '.ssh');
 const SSH_CONFIG = path.join(SSH_DIR, 'config');
@@ -106,7 +105,6 @@ function defaults() {
       codexModel: '',
       claudeModel: '',
       agyModel: '',
-      magpieSource: 'local',
       autoSyncMagpie: true,
       magpieSyncMode: 'trigger',
       magpiePollIntervalSeconds: DEFAULT_MAGPIE_POLL_INTERVAL_SECONDS,
@@ -127,7 +125,8 @@ function loadData() {
     if (!localPort) throw new Error(I18N.format(CONSOLE_LANG, 'hostsBadPort'));
     if (localPort === PANEL_PORT) throw new Error(I18N.format(CONSOLE_LANG, 'localPortConflict', { port: PANEL_PORT }));
     settings.localPort = localPort;
-    settings.magpieSource = ['local', 'cloud'].includes(settings.magpieSource) ? settings.magpieSource : 'local';
+    if (settings.magpieSource === 'cloud') settings.lastMagpieHash = '';
+    delete settings.magpieSource;
     settings.magpieSyncMode = MAGPIE_SYNC_MODES.includes(settings.magpieSyncMode) ? settings.magpieSyncMode : 'trigger';
     settings.magpiePollIntervalSeconds = validMagpiePollInterval(settings.magpiePollIntervalSeconds)
       || DEFAULT_MAGPIE_POLL_INTERVAL_SECONDS;
@@ -137,6 +136,7 @@ function loadData() {
       const remotePort = validPort(h.remotePort);
       if (!ALIAS_RE.test(h.alias) || !remotePort || aliases.has(h.alias.toLowerCase()) ||
           (h.authMode !== undefined && !['key', 'password'].includes(h.authMode))) throw new Error(I18N.format(CONSOLE_LANG, 'hostsBadHost'));
+      delete h.cloudMagpieSync;
       h.remotePort = remotePort;
       h.codexHome = validCodexHome(h.codexHome);
       if (h.magpieSync?.syncing) {
@@ -162,35 +162,6 @@ function validCloudBase(value) {
         /\/(?:models|responses|messages|chat\/completions|v1beta)(?:\/.*)?$/i.test(url.pathname)) return '';
     return url.href.replace(/\/+$/, '');
   } catch { return ''; }
-}
-function loadCloudMagpie() {
-  try {
-    const value = JSON.parse(fs.readFileSync(CLOUD_MAGPIE_FILE, 'utf8'));
-    const baseUrl = validCloudBase(value.baseUrl);
-    if (!baseUrl || !['bearer', 'apiKey'].includes(value.auth) || typeof value.apiKey !== 'string' || !/^[!-~]{1,4096}$/.test(value.apiKey)) return null;
-    const models = Array.isArray(value.models) ? value.models.filter(id => typeof id === 'string' && MODEL_RE.test(id)) : [];
-    const liveModels = value.liveModels && typeof value.liveModels === 'object' && !Array.isArray(value.liveModels)
-      ? Object.fromEntries(Object.entries(value.liveModels)
-        .filter(([id, model]) => MODEL_RE.test(id) && model && typeof model === 'object' && !Array.isArray(model))) : {};
-    return { baseUrl, auth: value.auth, apiKey: value.apiKey, models, fingerprint: typeof value.fingerprint === 'string' ? value.fingerprint : '',
-      liveModels, catalogHash: typeof value.catalogHash === 'string' ? value.catalogHash : hashText(JSON.stringify(models)),
-      updatedAt: Number(value.updatedAt) || 0 };
-  } catch { return null; }
-}
-let cloudMagpie = loadCloudMagpie();
-let cloudMagpieStatusCache = null;
-let cloudSyncing = false;
-function publicCloudMagpie(value = cloudMagpie) {
-  return value ? { configured: true, baseUrl: value.baseUrl, auth: value.auth, modelCount: value.models?.length || 0,
-    models: value.models || [], updatedAt: value.updatedAt || 0, fingerprint: value.fingerprint || '' } : { configured: false, baseUrl: '', auth: 'bearer', modelCount: 0, models: [], updatedAt: 0, fingerprint: '' };
-}
-function saveCloudMagpie(value) {
-  fs.mkdirSync(LOCAL_DIR, { recursive: true, mode: 0o700 });
-  fs.chmodSync(LOCAL_DIR, 0o700);
-  atomicWrite(CLOUD_MAGPIE_FILE, JSON.stringify({ baseUrl: value.baseUrl, auth: value.auth, apiKey: value.apiKey,
-    models: value.models || [], liveModels: value.liveModels || {}, catalogHash: value.catalogHash || '',
-    fingerprint: value.fingerprint || '', updatedAt: value.updatedAt }), 0o600);
-  fs.chmodSync(CLOUD_MAGPIE_FILE, 0o600);
 }
 function atomicWrite(file, text, mode = 0o600) {
   let existingMode = mode;
@@ -284,7 +255,7 @@ function redactPasswords(text, extra) {
   return text;
 }
 
-function run(cmd, args, { input, timeout = 60000, env } = {}) {
+function run(cmd, args, { input, timeout = 60000, env, maxOutput = 1024 * 1024 } = {}) {
   return new Promise(resolve => {
     let out = '', err = '', done = false, timedOut = false;
     let timer;
@@ -296,7 +267,7 @@ function run(cmd, args, { input, timeout = 60000, env } = {}) {
     timer = setTimeout(() => { timedOut = true; err += '\n[timeout]'; terminateChild(child).then(() => finish(-1)); }, timeout);
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
-    child.stdout.on('data', d => { out = (out + d).slice(-1024 * 1024); });
+    child.stdout.on('data', d => { out = (out + d).slice(-maxOutput); });
     child.stderr.on('data', d => { err = (err + d).slice(-65536); });
     child.on('error', e => { err += e.code === 'ENOENT' ? 'ENOENT ' + cmd : e.message; finish(-1); });
     child.on('close', code => finish(timedOut ? -1 : code));
@@ -317,9 +288,9 @@ function sshConnection(alias, auth) {
     '-o', 'PreferredAuthentications=password,keyboard-interactive', '-o', 'NumberOfPasswordPrompts=1'],
     env: { SSH_ASKPASS: secret.askpass, SSH_ASKPASS_REQUIRE: 'force', DISPLAY: process.env.DISPLAY || 'magpie-panel:0', MAGPIE_PANEL_PW: secret.password } };
 }
-function remoteScript(alias, script, timeout = 60000) {
+function remoteScript(alias, script, timeout = 60000, maxOutput) {
   const connection = sshConnection(alias);
-  return run('ssh', [...connection.args, alias, 'sh -s'], { input: script.replace(/\r/g, ''), timeout, env: connection.env });
+  return run('ssh', [...connection.args, alias, 'sh -s'], { input: script.replace(/\r/g, ''), timeout, maxOutput, env: connection.env });
 }
 const encodedBuffers = new WeakMap();
 function b64(s) {
@@ -866,110 +837,6 @@ function normalizedMagpieCatalog(items) {
     codex: codexCapabilities(model),
   }));
 }
-function cloudOpenAIBase(value) { return /\/v1$/i.test(value) ? value : value + '/v1'; }
-function cloudProtocolRoot(value) { return value.replace(/\/v1$/i, ''); }
-function cloudAuthHeaders(value) {
-  const headers = { Accept: 'application/json', 'anthropic-version': '2023-06-01' };
-  if (value.auth === 'bearer') headers.Authorization = 'Bearer ' + value.apiKey;
-  else headers['x-api-key'] = value.apiKey;
-  return headers;
-}
-async function probeCloudMagpie(value) {
-  const baseUrl = validCloudBase(value.baseUrl);
-  if (!baseUrl || !['bearer', 'apiKey'].includes(value.auth) || typeof value.apiKey !== 'string' || !/^[!-~]{1,4096}$/.test(value.apiKey)) {
-    throw httpError(400, 'cloudMagpieInvalid');
-  }
-  const headers = cloudAuthHeaders(value);
-  let response;
-  try {
-    response = await fetch(cloudOpenAIBase(baseUrl) + '/models', { headers, redirect: 'error', signal: AbortSignal.timeout(12000) });
-  } catch { throw httpError(502, 'cloudMagpieUnreachable'); }
-  if (!response.ok) {
-    if (response.status === 401 || response.status === 403) throw httpError(401, 'cloudMagpieAuthFailed');
-    throw httpError(502, 'cloudMagpieCatalogFailed', { detail: 'HTTP ' + response.status });
-  }
-  let body;
-  try { body = await response.json(); } catch { throw httpError(502, 'cloudMagpieCatalogFailed', { detail: M('cloudMagpieInvalidJson') }); }
-  const rows = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : null;
-  if (!rows || rows.length > 10000) throw httpError(502, 'cloudMagpieCatalogFailed', { detail: M('cloudMagpieInvalidCatalog') });
-  const seen = new Set();
-  const catalog = [];
-  for (const item of rows) {
-    const id = typeof item === 'string' ? item : item?.id || item?.name;
-    if (typeof id !== 'string' || !MODEL_RE.test(id)) continue;
-    if (seen.has(id)) continue;
-    seen.add(id);
-    const metadata = typeof item === 'object' && item ? { ...item, id, display_name: item.display_name || item.name || id } : { id, display_name: id };
-    catalog.push(metadata);
-  }
-  if (!catalog.length) throw httpError(502, 'cloudMagpieNoModels');
-  const models = normalizedMagpieCatalog(catalog);
-  const sorted = models.slice().sort((a, b) => a.id.localeCompare(b.id));
-  const fingerprint = hashText(baseUrl + '\0' + value.auth + '\0' + value.apiKey + '\0' + JSON.stringify(sorted));
-  return { ...value, baseUrl, models: sorted.map(model => model.id), liveModels: Object.fromEntries(sorted.map(model => [model.id, model])),
-    catalogHash: hashText(JSON.stringify(sorted)), fingerprint, updatedAt: Date.now() };
-}
-
-// Cloud Magpie may expose a Codex-specific subset or use aliases in the
-// versioned client query. The ordinary inventory remains authoritative for the
-// model IDs used by every Agent, while matching Codex entries only enrich those
-// models with version-specific capabilities.
-async function enrichCloudCodexCatalog(value) {
-  const version = '0.180.0';
-  let response;
-  try {
-    response = await fetch(cloudOpenAIBase(value.baseUrl) + '/models?client_version=' + version, {
-      headers: { ...cloudAuthHeaders(value), 'User-Agent': 'codex_cli_rs/' + version },
-      redirect: 'error', signal: AbortSignal.timeout(6000),
-    });
-  } catch { return value; }
-  if ([400, 404, 405].includes(response.status)) return value;
-  if (!response.ok) return value;
-  let body;
-  try { body = await response.json(); } catch { return value; }
-  if (!Array.isArray(body?.models)) return value;
-  const baseIds = new Set(value.models);
-  const versionedById = new Map();
-  const matchBaseId = candidates => {
-    const exact = candidates.find(id => baseIds.has(id));
-    if (exact) return exact;
-    const suffixMatches = new Set();
-    for (const candidate of candidates) {
-      for (const baseId of baseIds) {
-        if (baseId.endsWith('/' + candidate) || candidate.endsWith('/' + baseId)) suffixMatches.add(baseId);
-      }
-    }
-    return suffixMatches.size === 1 ? [...suffixMatches][0] : null;
-  };
-  for (const item of body.models) {
-    const raw = typeof item === 'string' ? { id: item } : item;
-    if (!raw || typeof raw !== 'object') continue;
-    const candidates = [raw.id, raw.slug, raw.name].filter(id => typeof id === 'string' && MODEL_RE.test(id));
-    const id = matchBaseId(candidates);
-    if (id && !versionedById.has(id)) versionedById.set(id, { ...raw, id });
-  }
-  const versioned = [...versionedById.values()];
-  if (!versioned.length) return value;
-  const liveModels = { ...value.liveModels };
-  for (const item of versioned) {
-    const current = liveModels[item.id] || { id: item.id, display_name: item.id };
-    const enriched = normalizedMagpieCatalog([item])[0];
-    if (!enriched) continue;
-    liveModels[item.id] = { ...current, ...enriched,
-      display_name: enriched.display_name || current.display_name || item.id,
-      reasoning_levels: enriched.reasoning_levels.length ? enriched.reasoning_levels : current.reasoning_levels || [],
-      supported_reasoning_levels: enriched.supported_reasoning_levels.length ? enriched.supported_reasoning_levels : current.supported_reasoning_levels || [],
-      max_output_tokens: enriched.max_output_tokens || current.max_output_tokens || null,
-      codex: { ...(current.codex || {}), ...(enriched.codex || {}) },
-    };
-  }
-  const sorted = value.models.slice().sort().map(id => liveModels[id]);
-  const catalogHash = hashText(JSON.stringify(sorted));
-  return { ...value, liveModels, catalogHash,
-    fingerprint: hashText(value.baseUrl + '\0' + value.auth + '\0' + value.apiKey + '\0' + JSON.stringify(sorted)),
-    updatedAt: Date.now() };
-}
-
 let magpieStatusCache = null;
 let magpieFingerprintCache = null;
 async function magpieStatus(force = true) {
@@ -1199,32 +1066,6 @@ async function magpieFingerprint(status) {
   return result;
 }
 
-function cloudFingerprint(value = cloudMagpie) {
-  if (!value || !Array.isArray(value.models) || !value.models.length) {
-    return { up: false, error: 'cloud-not-configured', modelCount: 0, models: [], catalogHash: '',
-      codexLevels: {}, codexCapabilities: {}, liveModels: {}, hash: '' , at: Date.now() };
-  }
-  const models = value.models.slice().sort();
-  const liveModels = value.liveModels && typeof value.liveModels === 'object' ? value.liveModels :
-    Object.fromEntries(models.map(id => [id, { id, display_name: id, reasoning_levels: [] }]));
-  return { up: true, modelCount: models.length, models, catalogHash: value.catalogHash || hashText(JSON.stringify(models)),
-    codexLevels: Object.fromEntries(models.map(id => [id, liveModels[id]?.codex?.supported_reasoning_levels || liveModels[id]?.supported_reasoning_levels || []])),
-    codexCapabilities: Object.fromEntries(models.map(id => [id, liveModels[id]?.codex || {}])), liveModels,
-    hash: value.fingerprint || hashText(JSON.stringify(models)), at: value.updatedAt || Date.now() };
-}
-async function activeMagpieStatus(force = true) {
-  if (data.settings.magpieSource === 'cloud') {
-    const source = cloudMagpieStatusCache || cloudMagpie;
-    const fp = cloudFingerprint(source);
-    return fp.up ? { up: true, models: fp.models, codexLevels: fp.codexLevels,
-      codexCapabilities: fp.codexCapabilities, liveModels: fp.liveModels, catalogHash: fp.catalogHash } : fp;
-  }
-  return magpieStatus(force);
-}
-async function activeMagpieFingerprint(force = true) {
-  return data.settings.magpieSource === 'cloud' ? cloudFingerprint(cloudMagpieStatusCache || cloudMagpie) : magpieFingerprint(force ? await magpieStatus(true) : undefined);
-}
-
 let magpieSyncing = false;
 let activeMagpieHash = '';
 let magpieSyncPending = false;
@@ -1241,7 +1082,7 @@ function resetTriggerRetries() {
   triggerRetries = 0;
 }
 function retryMagpieTrigger() {
-  if (!server.listening || closing || data.settings.magpieSource === 'cloud' || !data.settings.autoSyncMagpie ||
+  if (!server.listening || closing || !data.settings.autoSyncMagpie ||
       data.settings.magpieSyncMode !== 'trigger' || magpieTriggerTimer) return;
   const delay = [31000, 90000, 300000][triggerRetries];
   if (!delay) return;
@@ -1289,12 +1130,12 @@ function magpieWatchSpecs() {
   return specs;
 }
 function scheduleMagpieTriggerCheck(delay = 1000) {
-  if (closing || data.settings.magpieSource === 'cloud' || data.settings.autoSyncMagpie === false || data.settings.magpieSyncMode !== 'trigger') return;
+  if (closing || data.settings.autoSyncMagpie === false || data.settings.magpieSyncMode !== 'trigger') return;
   clearTimeout(magpiePollTimeout);
   const nextDelay = isMagpieQuietHours() ? magpiePollDelay() : Math.max(0, delay);
   magpiePollTimeout = setTimeout(() => {
     magpiePollTimeout = null;
-    if (closing || data.settings.magpieSource === 'cloud' || data.settings.autoSyncMagpie === false || data.settings.magpieSyncMode !== 'trigger') return;
+    if (closing || data.settings.autoSyncMagpie === false || data.settings.magpieSyncMode !== 'trigger') return;
     if (isMagpieQuietHours()) { scheduleMagpieTriggerCheck(magpiePollDelay()); return; }
     if (magpiePolling || magpieSyncing) { scheduleMagpieTriggerCheck(5000); return; }
     pollMagpieConfig().catch(error => log('', 'logPollFailed', { error: errMsg(error) }));
@@ -1309,7 +1150,7 @@ function startMagpieWatchers() {
         const name = filename ? path.basename(String(filename)) : '';
         if (filename && !names.has(name)) return;
         if (name === 'magpie' || name === 'opencode') startMagpieWatchers();
-        if (data.settings.magpieSource === 'cloud' || data.settings.autoSyncMagpie === false || data.settings.magpieSyncMode !== 'trigger') return;
+        if (data.settings.autoSyncMagpie === false || data.settings.magpieSyncMode !== 'trigger') return;
         resetTriggerRetries();
         scheduleMagpieTriggerCheck(isMagpieQuietHours() ? magpiePollDelay() : 1000);
       });
@@ -1369,7 +1210,6 @@ function applyCatalogResult(host, result) {
 }
 
 async function syncAllMagpie(reason = 'manual', selection = null, autoRefresh = reason === 'auto') {
-  if (data.settings.magpieSource === 'cloud') return syncCloudMagpie({}, reason, selection, autoRefresh);
   if (magpieSyncing) {
     if (reason === 'auto') { magpieSyncPending = true; return { queued: true, results: [] }; }
     throw httpError(409, 'syncBusy');
@@ -1380,7 +1220,7 @@ async function syncAllMagpie(reason = 'manual', selection = null, autoRefresh = 
     if (!fp.up) throw httpError(503, 'magpieDown');
     lastSyncAttempt = { hash: fp.hash, at: Date.now() };
     const opencodeConfig = readOpencodeConfig();
-    const hasOpencode = !!(opencodeMagpie(opencodeConfig) || opencodeMagpie(opencodeConfig, 'magpie-cloud'));
+    const hasOpencode = !!opencodeMagpie(opencodeConfig);
     const metadata = modelMetadata(fp);
     let codexFields;
     activeMagpieHash = fp.hash;
@@ -1400,18 +1240,7 @@ async function syncAllMagpie(reason = 'manual', selection = null, autoRefresh = 
         let activeTargets = ['codex', 'claude', 'agy', 'agyGateway', 't3'];
         if (hasOpencode) activeTargets.unshift('opencode');
         const previousTargets = h.magpieSync?.targets || {};
-        let native = h.native || {};
-        const mayNeedCloudMigration = Object.values(native).some(item => item?.active &&
-          ((item.mode === 'direct' && item.provider === 'magpie-cloud') || item.cloud));
-        if (mayNeedCloudMigration) {
-          try {
-            const currentNative = await nativeStatus(h.alias);
-            if (!currentNative.error) {
-              native = currentNative;
-              h.native = currentNative;
-            }
-          } catch { /* catalog sync can still use the last verified state */ }
-        }
+        const native = h.native || {};
         if (selection?.target && !activeTargets.includes(selection.target)) throw httpError(400, 'syncTargetUnavailable');
         if (selection?.target) activeTargets = activeTargets.filter(target => target === selection.target);
         const targetStates = selection?.target ? { ...previousTargets } : {};
@@ -1440,27 +1269,15 @@ async function syncAllMagpie(reason = 'manual', selection = null, autoRefresh = 
           if (nativeTargets.includes('codex')) {
             try {
               codexFields ??= codexSyncFields(fp);
-              const cloudManaged = native.codex?.active && native.codex.mode === 'direct' && native.codex.provider === 'magpie-cloud';
-              requests.push(cloudManaged ? { action: 'apply', syncTarget: 'codex', tool: 'codex', port: h.remotePort, force: false,
-                model: codexModel, extra: fp.models, metadata,
-                ...await codexFields } : { action: 'catalog', activeOnly: true,
-                model: codexModel,
+              requests.push({ action: 'catalog', activeOnly: true, model: codexModel,
                 extra: fp.models, metadata, ...await codexFields, authoritative: true,
                 updateModel: !!data.settings.codexModel && fp.models.includes(data.settings.codexModel) });
             } catch (error) { codexError = error; }
           }
-          if (nativeTargets.includes('claude')) {
-            const cloudManaged = native.claude?.active && native.claude.mode === 'direct' && native.claude.provider === 'magpie-cloud';
-            requests.push(cloudManaged ? { action: 'apply', syncTarget: 'claude', tool: 'claude', port: h.remotePort, force: false,
-              model: selectedModel('claude', fp.models, native.claude?.model || claudeModel), extra: fp.models, metadata, contextWindow, windows,
-            } : { action: 'claude-catalog', model: claudeModel, extra: fp.models, metadata, contextWindow, windows });
-          }
-          if (nativeTargets.includes('agy')) requests.push(native.agy?.active && native.agy.cloud
-            ? { action: 'apply', syncTarget: 'agy', tool: 'agy', port: h.remotePort, model: selectedModel('agy', fp.models, native.agy.model || ''), extra: fp.models, metadata, force: false }
-            : { action: 'agy-catalog', extra: fp.models, metadata });
-          if (nativeTargets.includes('agyGateway')) requests.push(native['agy-gateway']?.active && native['agy-gateway'].cloud
-            ? { action: 'apply', syncTarget: 'agyGateway', tool: 'agy-gateway', port: h.remotePort, model: selectedModel('agy-gateway', fp.models, native['agy-gateway'].model || ''), extra: fp.models, metadata, force: false }
-            : { action: 'agy-gateway-catalog', extra: fp.models, metadata });
+          if (nativeTargets.includes('claude')) requests.push({ action: 'claude-catalog', model: claudeModel,
+            extra: fp.models, metadata, contextWindow, windows });
+          if (nativeTargets.includes('agy')) requests.push({ action: 'agy-catalog', extra: fp.models, metadata });
+          if (nativeTargets.includes('agyGateway')) requests.push({ action: 'agy-gateway-catalog', extra: fp.models, metadata });
 
           let batch;
           try {
@@ -1516,14 +1333,8 @@ async function syncAllMagpie(reason = 'manual', selection = null, autoRefresh = 
           }
         }
         try {
-          const cloudT3 = h.cloudMagpieSync?.targets?.t3?.status;
-          if (pendingTargets.includes('t3') && reason === 'auto' && ['done', 'failed'].includes(cloudT3)) {
-            setTargetSync(h, 't3', fp.hash, 'skipped', { changed: false });
-            result.t3AntigravityCatalog = false;
-            result.t3AntigravityCatalogChanged = false;
-          } else if (pendingTargets.includes('t3')) {
+          if (pendingTargets.includes('t3')) {
             const t3Catalog = await syncT3AntigravityCatalog(h.alias, fp);
-            if (!t3Catalog.skipped && h.cloudMagpieSync?.targets) delete h.cloudMagpieSync.targets.t3;
             result.t3AntigravityCatalog = !t3Catalog.skipped;
             result.t3AntigravityCatalogChanged = !!t3Catalog.changed;
             setTargetSync(h, 't3', fp.hash, t3Catalog.skipped ? 'skipped' : 'done', { changed: !!t3Catalog.changed });
@@ -1602,219 +1413,8 @@ async function syncAllMagpie(reason = 'manual', selection = null, autoRefresh = 
 function needsClaudeVerification(target, record) {
   return target === 'claude' && record?.status === 'done' && record.cacheCount === undefined;
 }
-const CLOUD_SYNC_TARGETS = ['codex', 'claude', 'opencode', 'agy', 'agyGateway', 't3'];
-function cloudModelFor(kind, models) {
-  return pickModel(kind, models);
-}
-function cloudMetadata(fp) {
-  const result = {};
-  for (const [id, model] of Object.entries(fp.liveModels || {})) {
-    const limit = {};
-    if (model.codex?.context_window) limit.context = model.codex.context_window;
-    if (model.max_output_tokens) limit.output = model.max_output_tokens;
-    const item = {};
-    if (Object.keys(limit).length) item.limit = limit;
-    const efforts = gatewayEfforts(model);
-    if (efforts.length) item.variants = Object.fromEntries(efforts.map(level => [level, { reasoningEffort: level }]));
-    result[id] = item;
-  }
-  return result;
-}
-function cloudOpenCodeRequest(fp, config, metadata) {
-  const options = { baseURL: cloudOpenAIBase(config.baseUrl) };
-  if (config.auth === 'bearer') options.apiKey = config.apiKey;
-  else options.headers = { 'x-api-key': config.apiKey };
-  const models = Object.fromEntries(fp.models.map(id => {
-    const item = { name: fp.liveModels[id]?.display_name || id };
-    const limit = metadata[id]?.limit;
-    if (limit?.context && limit?.output) item.limit = { context: limit.context, output: limit.output };
-    if (metadata[id]?.variants && Object.keys(metadata[id].variants).length) item.variants = metadata[id].variants;
-    return [id, item];
-  }));
-  return { action: 'opencode-cloud', syncTarget: 'opencode', section: 'providers', providerName: 'magpie-cloud', legacyProviderName: 'magpie', authoritative: true,
-    provider: { name: 'Magpie Cloud', npm: '@ai-sdk/openai-compatible', options, models } };
-}
-function cloudNativeRequests(fp, config, native = {}) {
-  const metadata = cloudMetadata(fp);
-  const models = fp.models;
-  const codexModel = selectedModel('codex', models, native.codex?.model || '');
-  const claudeModel = selectedModel('claude', models, native.claude?.model || '');
-  const geminiModel = selectedModel('agy', models, native.agy?.model || native['agy-gateway']?.model || '');
-  const anthropicBase = cloudProtocolRoot(config.baseUrl);
-  const openaiBase = cloudOpenAIBase(config.baseUrl);
-  const direct = (provider, baseUrl, model, extra = {}) => ({ provider, baseUrl, apiKey: config.apiKey, auth: config.auth, model, models, metadata,
-    codexLevels: fp.codexLevels, codexCapabilities: fp.codexCapabilities, ...extra });
-  const requests = [
-    { action: 'apply', syncTarget: 'codex', tool: 'codex', model: codexModel, force: false,
-      direct: { ...direct('magpie-cloud', openaiBase, codexModel) } },
-    { action: 'apply', syncTarget: 'claude', tool: 'claude', model: claudeModel, force: false,
-      direct: { ...direct('magpie-cloud', anthropicBase, claudeModel, { syncClaudeCatalog: true }) } },
-    cloudOpenCodeRequest(fp, config, metadata),
-    { action: 'agy-cloud', syncTarget: 'agy', tool: 'agy', model: geminiModel, extra: models, metadata, force: false,
-      gateway: { baseUrl: anthropicBase, apiKey: config.apiKey } },
-    { action: 'agy-gateway-cloud', syncTarget: 'agyGateway', tool: 'agy-gateway', model: geminiModel, extra: models, metadata, force: false,
-      gateway: { baseUrl: anthropicBase, apiKey: config.apiKey } },
-  ];
-  requests[0].direct = direct('magpie-cloud', openaiBase, codexModel);
-  requests[1].direct = direct('magpie-cloud', anthropicBase, claudeModel, { syncClaudeCatalog: true });
-  return requests;
-}
-async function syncCloudMagpie(body = {}, reason = 'manual', selection = null, autoRefresh = reason === 'auto') {
-  if (cloudSyncing) throw httpError(409, 'syncBusy');
-  cloudSyncing = true;
-  try {
-    const baseUrl = validCloudBase(String(body.baseUrl ?? cloudMagpie?.baseUrl ?? '').trim());
-    const auth = body.auth ?? cloudMagpie?.auth ?? 'bearer';
-    const submittedKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
-    const apiKey = submittedKey || cloudMagpie?.apiKey || '';
-    const probed = await enrichCloudCodexCatalog(await probeCloudMagpie({ baseUrl, auth, apiKey }));
-    cloudMagpie = probed;
-    cloudMagpieStatusCache = probed;
-    saveCloudMagpie(probed);
-    if (data.settings.magpieSource !== 'cloud') {
-      data.settings.magpieSource = 'cloud';
-      saveData();
-      configureMagpieSync();
-    }
-    const fp = { up: true, models: probed.models, modelCount: probed.models.length, catalogHash: probed.catalogHash,
-      liveModels: probed.liveModels, fingerprint: probed.fingerprint,
-      codexLevels: Object.fromEntries(probed.models.map(id => [id, probed.liveModels[id]?.supported_reasoning_levels || []])),
-      codexCapabilities: Object.fromEntries(probed.models.map(id => [id, probed.liveModels[id]?.codex || {}])) };
-    const metadata = cloudMetadata(fp);
-    const hosts = selection?.alias ? [getHost(selection.alias)] : data.hosts.slice();
-    const validTargets = new Set(CLOUD_SYNC_TARGETS);
-    if (selection?.target && !validTargets.has(selection.target)) throw httpError(400, 'syncTargetInvalid');
-    const results = new Array(hosts.length);
-    let next = 0;
-    async function syncHost(host, index) {
-      const result = { alias: host.alias, targets: {} };
-      if (operationLocks.has(host.alias)) { result.error = I18N.format(CONSOLE_LANG, 'opBusy'); results[index] = result; return; }
-      operationLocks.add(host.alias);
-      const agySkipReason = host.lastCheck?.tools?.agy === false ? 'agy is not installed'
-        : host.native?.['agy-gateway']?.active ? 'the Antigravity shared gateway is already active' : '';
-      const requests = cloudNativeRequests(fp, probed, host.native || {})
-        .filter(request => !selection?.target || request.syncTarget === selection.target)
-        .filter(request => request.syncTarget !== 'agy' || !agySkipReason);
-      host.cloudMagpieSync = { fingerprint: fp.fingerprint, modelCount: fp.modelCount, startedAt: Date.now(), syncing: true, targets: {} };
-      const selectedTargets = selection?.target ? [selection.target] : CLOUD_SYNC_TARGETS;
-      for (const target of selectedTargets) host.cloudMagpieSync.targets[target] = { status: 'working', fingerprint: fp.fingerprint, at: Date.now() };
-      saveData();
-      try {
-        let batch;
-        try { batch = await syncNativeBatch(host.alias, requests); }
-        catch (error) {
-          const code = error.msg?.key || 'cloudMagpieApplyFailed';
-          for (const target of selectedTargets.filter(name => name !== 't3')) {
-            host.cloudMagpieSync.targets[target] = { status: 'failed', code, fingerprint: fp.fingerprint, at: Date.now() };
-            result.targets[target] = { ok: false, code };
-          }
-          batch = {};
-        }
-        for (const target of selectedTargets.filter(name => name !== 't3')) {
-          if (target === 'agy' && agySkipReason) {
-            result.targets[target] = { ok: true, skipped: true, reason: agySkipReason };
-            host.cloudMagpieSync.targets[target] = { status: 'skipped', ok: true, reason: agySkipReason,
-              fingerprint: fp.fingerprint, at: Date.now() };
-            continue;
-          }
-          const item = batch[target];
-          if (item?.ok) {
-            const value = item.data || {};
-            const changed = !!(value.changed || value.catalogChanged);
-            result.targets[target] = { ok: true, changed, count: value.count ?? fp.modelCount };
-            host.cloudMagpieSync.targets[target] = { status: value.skipped ? 'skipped' : 'done', ok: true,
-              changed, count: value.count ?? fp.modelCount, fingerprint: fp.fingerprint, at: Date.now() };
-            if (value.native && target === 'agy') host.native = { ...(host.native || {}), agy: value.native };
-            if (value.native && target === 'agyGateway') host.native = { ...(host.native || {}), 'agy-gateway': value.native };
-            if (target === 'codex' && value.native) {
-              host.native = { ...(host.native || {}), codex: value.native };
-              if (changed) {
-                host.codexCatalogPending = true;
-                host.codexCatalogEmpty = false;
-                host.codexCatalogRefreshDeferred = false;
-              }
-            }
-            if (target === 'claude' && value.native) host.native = { ...(host.native || {}), claude: value.native };
-          } else {
-            const error = item?.error;
-            const code = error?.msg?.key || 'cloudMagpieApplyFailed';
-            const failure = code === 'raw' ? { code: 'raw', params: { text: redactPasswords(error.msg?.params?.text || error.message || '', probed.apiKey).split(probed.baseUrl).join('[cloud Magpie]') } }
-              : { code, ...(error?.msg?.params ? { params: error.msg.params } : {}) };
-            result.targets[target] = { ok: false, ...failure };
-            host.cloudMagpieSync.targets[target] = { status: 'failed', ...failure, fingerprint: fp.fingerprint, at: Date.now() };
-          }
-        }
-        try {
-          if (selection?.target && selection.target !== 't3') throw new Error('__skip_t3__');
-          const t3 = await syncT3AntigravityCatalog(host.alias, fp, probed);
-          result.targets.t3 = { ok: true, changed: !!t3.changed, skipped: !!t3.skipped, count: fp.modelCount };
-          host.cloudMagpieSync.targets.t3 = { status: t3.skipped ? 'skipped' : 'done', ok: true, changed: !!t3.changed,
-            count: fp.modelCount, fingerprint: fp.fingerprint, at: Date.now() };
-        } catch (error) {
-          if (error.message === '__skip_t3__') {
-            result.targets.t3 = { ok: true, skipped: true };
-            host.cloudMagpieSync.targets.t3 = { status: 'skipped', ok: true, fingerprint: fp.fingerprint, at: Date.now() };
-          } else {
-          const code = error.msg?.key || 'cloudMagpieApplyFailed';
-          const params = code === 'raw' ? { text: redactPasswords(error.msg?.params?.text || error.message || '', probed.apiKey).split(probed.baseUrl).join('[cloud Magpie]') }
-            : error.msg?.params;
-          result.targets.t3 = { ok: false, code, ...(params ? { params } : {}) };
-          host.cloudMagpieSync.targets.t3 = { status: 'failed', code, ...(params ? { params } : {}), fingerprint: fp.fingerprint, at: Date.now() };
-          }
-        }
-        if (autoRefresh && result.targets.codex?.ok && result.targets.codex.changed && host.native?.codex?.active) {
-          const refresh = await refreshCodexAfterSync(host.alias, true);
-          if (refresh.status === 'waiting' || refresh.status === 'failed') {
-            const details = { status: refresh.status, ok: false, code: refresh.code, fingerprint: fp.fingerprint, at: Date.now(),
-              ...(refresh.params ? { params: refresh.params } : {}) };
-            host.cloudMagpieSync.targets.codex = { ...host.cloudMagpieSync.targets.codex, ...details };
-            result.targets.codex = { ...result.targets.codex, ok: false, code: refresh.code,
-              ...(refresh.params ? { params: refresh.params } : {}) };
-          }
-        }
-        result.ok = Object.values(result.targets).every(item => item.ok);
-        host.cloudMagpieSync.syncing = false;
-        host.cloudMagpieSync.completedAt = Date.now();
-        host.cloudMagpieSync.ok = result.ok;
-      } finally {
-        host.cloudMagpieSync.syncing = false;
-        host.cloudMagpieSync.completedAt = Date.now();
-        saveData();
-        operationLocks.delete(host.alias);
-      }
-      results[index] = result;
-    }
-    await Promise.all(Array.from({ length: Math.min(3, hosts.length) }, async () => {
-      while (next < hosts.length) { const index = next++; await syncHost(hosts[index], index); }
-    }));
-    if (!selection) {
-      const ok = results.every(item => item?.ok);
-      if (ok) data.settings.lastMagpieHash = fp.fingerprint;
-      data.settings.lastMagpieSyncAt = Date.now();
-      saveData();
-    }
-    return { source: publicCloudMagpie(probed), results, modelCount: fp.modelCount, at: Date.now() };
-  } finally { cloudSyncing = false; }
-}
-
-async function switchMagpieSource(body = {}) {
-  const source = String(body.source || '').trim();
-  if (!['local', 'cloud'].includes(source)) throw httpError(400, 'settingInvalid', { name: 'magpieSource' });
-  // A source switch is an explicit synchronization. Keep Codex's managed
-  // daemon in step with the new catalog just like the regular manual sync
-  // endpoint, so users do not need to restart it themselves.
-  if (source === 'cloud') return syncCloudMagpie({ baseUrl: body.baseUrl, auth: body.auth, apiKey: body.apiKey }, 'manual', null, true);
-  if (magpieSyncing || cloudSyncing) throw httpError(409, 'syncBusy');
-  const local = await magpieStatus(true);
-  if (!local.up) throw httpError(503, 'magpieDown');
-  data.settings.magpieSource = 'local';
-  data.settings.lastMagpieHash = '';
-  saveData();
-  configureMagpieSync();
-  return syncAllMagpie('manual', null, true);
-}
 async function pollMagpieConfig() {
-  if (magpiePolling || closing || data.settings.magpieSource === 'cloud') return;
+  if (magpiePolling || closing) return;
   magpiePolling = true;
   try {
     const fp = await magpieFingerprint();
@@ -1859,12 +1459,12 @@ async function pollMagpieConfig() {
   finally { magpiePolling = false; }
 }
 function scheduleMagpiePoll(delay) {
-  if (closing || data.settings.magpieSource === 'cloud' || data.settings.autoSyncMagpie === false || data.settings.magpieSyncMode === 'trigger') return;
+  if (closing || data.settings.autoSyncMagpie === false || data.settings.magpieSyncMode === 'trigger') return;
   clearTimeout(magpiePollTimeout);
   const nextDelay = Number.isFinite(delay) && delay >= 0 ? delay : magpiePollDelay();
   magpiePollTimeout = setTimeout(() => {
     magpiePollTimeout = null;
-    if (closing || data.settings.magpieSource === 'cloud' || data.settings.autoSyncMagpie === false || data.settings.magpieSyncMode === 'trigger') return;
+    if (closing || data.settings.autoSyncMagpie === false || data.settings.magpieSyncMode === 'trigger') return;
     if (isMagpieQuietHours()) { scheduleMagpiePoll(); return; }
     Promise.resolve(pollMagpieConfig())
       .catch(error => log('', 'logPollFailed', { error: errMsg(error) }))
@@ -1880,7 +1480,7 @@ function configureMagpieSync() {
   clearTimeout(magpiePollTimeout);
   magpiePollTimeout = null;
   stopMagpieWatchers();
-  if (closing || !server.listening || data.settings.autoSyncMagpie === false || data.settings.magpieSource === 'cloud') return;
+  if (closing || !server.listening || data.settings.autoSyncMagpie === false) return;
   if (data.settings.magpieSyncMode === 'trigger') {
     startMagpieWatchers();
     scheduleMagpieTriggerCheck(2000);
@@ -1999,9 +1599,8 @@ function opencodeProvider(alias, live, section, magpie) {
   return provider;
 }
 async function syncOpencode(alias) {
-  const live = await activeMagpieStatus(true);
-  const request = data.settings.magpieSource === 'cloud' ? cloudOpenCodeRequest(activeMagpieFingerprint(false), cloudMagpie, cloudMetadata(activeMagpieFingerprint(false))) : opencodeSyncRequest(alias, live);
-  if (data.settings.magpieSource !== 'cloud') request.providerName = 'magpie';
+  const live = await magpieStatus(true);
+  const request = opencodeSyncRequest(alias, live);
   const result = await nativeCall(alias, request);
   log(alias, result.changed ? 'logOpencodeSynced' : 'logOpencodeUnchanged', {
     count: result.count, added: result.added, removed: result.removed });
@@ -2042,80 +1641,6 @@ echo "ELAPSED=$(( (end - start) / 1000000 ))"
 }
 
 // ---------- native CLI integration ----------
-// Only public endpoint metadata goes to the picker. No gateway lookup or key export.
-function directBase(value) {
-  if (typeof value !== 'string' || value.length > 512 || !/^https:\/\/[A-Za-z0-9.-]+(?::\d+)?(?:\/[A-Za-z0-9._~/-]*)?$/.test(value)) return '';
-  try {
-    const url = new URL(value);
-    if (url.port === '0' || /^(?:localhost\.?$|127\.|0\.0\.0\.0$)/i.test(url.hostname) || value.split('/').some(s => s === '.' || s === '..')) return '';
-    if (/\/(?:responses|messages|chat\/completions)\/*$/i.test(url.pathname)) return '';
-    return url.href.replace(/\/+$/, '');
-  } catch { return ''; }
-}
-function directProviders(tool) {
-  if (!['codex', 'claude'].includes(tool)) throw httpError(400, 'unknownCli');
-  let providers;
-  try {
-    providers = JSON.parse(fs.readFileSync(path.join(MAGPIE_DIR, 'providers.json'), 'utf8').replace(/^\uFEFF/, '')).providers;
-    if (!Array.isArray(providers)) throw new Error();
-  } catch (e) {
-    if (e.code === 'ENOENT') return [];
-    throw httpError(409, 'directCatalogError');
-  }
-  // Count active entries across protocols without exposing their URLs or names.
-  const byHost = new Map();
-  for (const p of providers) {
-    if (!p || (p.off && !p.offUntil)) continue;
-    for (const endpoint of [p.responses, p.chat, p.anthropic, p.gemini, p.modelsURL]) {
-      if (typeof endpoint !== 'string') continue;
-      let host;
-      try { host = new URL(endpoint).hostname; } catch { continue; }
-      if (!byHost.has(host)) byHost.set(host, new Set());
-      byHost.get(host).add(p);
-    }
-  }
-  const choices = [];
-  for (const p of providers) {
-    if (!p || typeof p.id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(p.id)) continue;
-    const baseUrl = directBase(tool === 'codex' ? p.responses : p.anthropic);
-    // A private tenant or token can be embedded in a custom path.
-    if (!baseUrl || !/^\/(?:v1|anthropic|api(?:\/v1)?|openai(?:\/v1)?)?$/.test(new URL(baseUrl).pathname)) continue;
-    const models = Array.isArray(p.models) ? p.models.filter(m => typeof m === 'string' && MODEL_RE.test(m)) : [];
-    const related = byHost.get(new URL(baseUrl).hostname);
-    const otherEntries = related ? related.size - Number(related.has(p)) : 0;
-    choices.push({ provider: p.id, baseUrl, models: [...new Set(models)], off: p.off === true, temporary: !!p.offUntil, otherEntries });
-  }
-  return choices;
-}
-function directChoice(body) {
-  const found = directProviders(body.tool).find(p => p.provider === body.provider);
-  if (!found || found.baseUrl !== body.baseUrl) throw httpError(409, 'directChanged');
-  return found;
-}
-async function setProviderOff(body) {
-  const current = directChoice(body);
-  if (typeof body.off !== 'boolean' || body.confirm !== true) throw httpError(400, 'directInvalid');
-  if (current.off === body.off && !current.temporary) return current;
-  const exe = findMagpieExe();
-  if (!exe) throw httpError(400, 'magpieExeUnset');
-  const result = await run(exe, ['provider', body.off ? 'off' : 'on', current.provider], { timeout: 30000 });
-  const updated = directChoice(body);
-  if (result.code !== 0 || updated.off !== body.off || updated.temporary) throw httpError(409, 'directToggleFailed');
-  return updated;
-}
-function directRequest(body) {
-  const { tool, model, apiKey } = body;
-  if (!['codex', 'claude'].includes(tool)) throw httpError(400, 'unknownCli');
-  const choice = body.provider === null ? { provider: 'custom', baseUrl: directBase(body.baseUrl) } : directChoice(body);
-  const auth = tool === 'codex' ? 'bearer' : body.auth;
-  if (!choice.baseUrl || !['bearer', 'apiKey'].includes(auth) || typeof model !== 'string' || !MODEL_RE.test(model) ||
-      typeof apiKey !== 'string' || !/^[!-~]{1,4096}$/.test(apiKey) || apiKey === 'magpie' || body.confirm !== true) {
-    throw httpError(400, 'directInvalid');
-  }
-  return { action: 'apply', tool, model, force: body.force === true,
-    direct: { provider: choice.provider, baseUrl: choice.baseUrl, apiKey, auth } };
-}
-
 async function nativeCall(alias, request) {
   if (alias === LOCAL_TARGET) {
     const r = await run(process.platform === 'win32' ? 'python' : 'python3',
@@ -2126,6 +1651,7 @@ async function nativeCall(alias, request) {
     return nativeResponse(r, request);
   }
   getHost(alias);
+  const cloudDirect = request.action === 'cloud-direct';
   const helper = cachedAppFile('native-cli.py').buffer;
   const tomlHelper = cachedAppFile('tools/toml-config.py').buffer;
   const agyHelper = cachedAppFile('tools/agy-config.py').buffer;
@@ -2136,10 +1662,12 @@ async function nativeCall(alias, request) {
   const daemonStage = request.action === 'daemon-restart' ? ['tools/codex-daemon.py', 'tools/codex-history-repair/codex_rpc.py']
     .map(name => `printf '%s' '${b64(fs.readFileSync(path.join(APP_DIR, name)))}' | base64 -d > "$d/${name}"`).join('\n') : '';
   // A direct credential travels only on SSH stdin, never in argv or a staged request file.
-  const includesDirectSecret = !!request.direct || request.action === 'sync-batch' &&
+  const includesDirectSecret = cloudDirect || !!request.direct || request.action === 'sync-batch' &&
     Array.isArray(request.requests) && request.requests.some(item => !!item?.direct || !!item?.gateway?.apiKey ||
       !!item?.provider?.options?.apiKey || !!item?.provider?.options?.headers?.['x-api-key']);
-  const invoke = includesDirectSecret
+  const invoke = cloudDirect
+    ? `python3 -B -X utf8 "$d/tools/cloud-direct.py" <<'PANEL_JSON'\n${JSON.stringify(request)}\nPANEL_JSON`
+    : includesDirectSecret
     ? `python3 "$d/native.py" <<'PANEL_JSON'\n${JSON.stringify(request)}\nPANEL_JSON`
     : `echo '${b64(JSON.stringify(request))}' | base64 -d > "$d/request"\npython3 "$d/native.py" < "$d/request"`;
   const script = `set -e
@@ -2149,6 +1677,7 @@ d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT HUP INT TERM
 mkdir -p "$d/tools/vendor/tomli" "$d/tools/codex-history-repair"
 echo '${b64(helper)}' | base64 -d > "$d/native.py"
+${cloudDirect ? `mv "$d/native.py" "$d/native-cli.py"\nprintf '%s' '${cachedAppFile('tools/cloud-direct.py').base64}' | base64 -d > "$d/tools/cloud-direct.py"` : ''}
 echo '${b64(tomlHelper)}' | base64 -d > "$d/tools/toml-config.py"
 echo '${b64(agyHelper)}' | base64 -d > "$d/tools/agy-config.py"
 echo '${b64(agyGwHelper)}' | base64 -d > "$d/tools/agy-gateway.py"
@@ -2157,7 +1686,19 @@ ${tomliStage}
 ${daemonStage}
 ${invoke}
 `;
-  const r = await remoteScript(alias, script, request.action === 'daemon-restart' ? 150000 : 60000);
+  const r = await remoteScript(alias, script, cloudDirect || request.action === 'daemon-restart' ? 150000 : 60000,
+    cloudDirect ? 8 * 1024 * 1024 : undefined);
+  if (cloudDirect) {
+    // Transport diagnostics may quote SSH stdin. Use only a structured reply.
+    const line = r.out.trimEnd().split(/\r?\n/).at(-1);
+    if (r.code !== 0 || !line?.startsWith('{')) {
+      throw httpError(502, /NEED_PYTHON3/.test(r.out) ? 'helperNoPython' : 'cloudDirectTransport');
+    }
+    let response;
+    try { response = JSON.parse(line); } catch { throw httpError(502, 'helperBad'); }
+    if (response.ok !== true) throw httpError(502, 'raw', { text: directErrorText(response.error, request.apiKey) });
+    return response.data;
+  }
   return nativeResponse(r, request);
 }
 function nativeResponse(r, request) {
@@ -2208,16 +1749,17 @@ async function syncCodexCatalog(alias, fp, metadata = modelMetadata(fp)) {
   if (!result.skipped) log(alias, h.codexCatalogEmpty ? 'logCatalogEmpty' : result.changed ? 'logCatalogUpdated' : 'logCatalogUnchanged', { count: fp.modelCount });
   return result;
 }
-async function syncT3AntigravityCatalog(alias, fp, cloud = null) {
+async function syncT3AntigravityCatalog(alias, fp, { cloudDirect = false } = {}) {
   getHost(alias);
   const helper = fs.readFileSync(path.join(APP_DIR, 'tools/sync-t3-antigravity.mjs'));
   const bridge = fs.readFileSync(path.join(APP_DIR, 'tools/agy-magpie-acp.mjs'));
-  const catalogHash = cloud ? hashText(fp.catalogHash + '\0' + cloud.baseUrl + '\0' + cloud.auth + '\0' + cloud.apiKey) : fp.catalogHash;
-  const request = JSON.stringify({ modelIds: fp.models, catalogHash, cloud });
+  const request = JSON.stringify({ modelIds: fp.models, catalogHash: fp.catalogHash });
   const lines = [
     '# MAGPIE_T3_CATALOG_SYNC',
     'set -eu',
     'umask 077',
+    ...(cloudDirect ? [] : ['if [ -e "$HOME/.t3/userdata/antigravity-magpie-cloud.json" ]; then',
+      "  printf '%s\\n' '{\"status\":\"skipped\"}'", '  exit 0', 'fi']),
     'if [ ! -x "$HOME/.t3/tools/antigravity-magpie/bin/agy" ] || [ ! -f "$HOME/.t3/userdata/settings.json" ] || ! grep -Fq "antigravity-magpie/bin/agy" "$HOME/.t3/userdata/settings.json"; then',
     "  printf '%s\\n' '{\"status\":\"skipped\"}'",
     '  exit 0',
@@ -2275,12 +1817,13 @@ function scheduleCodexDaemonRefresh(alias, delay = 1500) {
     codexRefreshTimers.delete(alias);
     autoRefreshCodexDaemon(alias).catch(error => log(alias, 'logDaemonAutoRefreshFailed', { error: errMsg(error) }));
   }, delay);
+  timer.unref?.();
   codexRefreshTimers.set(alias, timer);
 }
 async function autoRefreshCodexDaemon(alias) {
   if (closing) return;
   const h = getHost(alias);
-  if (!h.codexCatalogPending || !h.native?.codex?.active) return;
+  if (!h.codexCatalogPending) return;
   if (operationLocks.has(alias)) {
     scheduleCodexDaemonRefresh(alias, 5000);
     return;
@@ -2297,7 +1840,8 @@ async function autoRefreshCodexDaemon(alias) {
       return;
     }
     log(alias, 'logDaemonAutoRefreshed', { version: result.appServerVersion || '?', n: result.modelCount });
-    for (const sync of [h.cloudMagpieSync, h.magpieSync]) {
+    {
+      const sync = h.magpieSync;
       const target = sync?.targets?.codex;
       if (target && target.fingerprint === sync.fingerprint && ['waiting', 'failed'].includes(target.status)) {
         target.status = 'done';
@@ -2311,10 +1855,31 @@ async function autoRefreshCodexDaemon(alias) {
     }
     saveData();
   } catch (error) {
+    if (['daemonUnsupported', 'daemonUnmanaged'].includes(error.msg?.key)) {
+      h.codexCatalogPending = h.codexCatalogRefreshDeferred = false;
+      saveData();
+      log(alias, 'logDaemonAutoRefreshFailed', { error: M(error.msg.key) });
+      return;
+    }
     scheduleCodexDaemonRefresh(alias, 60000);
     throw error;
   } finally {
     operationLocks.delete(alias);
+  }
+}
+async function refreshCloudCodex(alias) {
+  const host = getHost(alias);
+  try {
+    const result = await restartCodexDaemon(alias, false, false, true);
+    if (!result.deferred) return { status: 'done' };
+    host.codexCatalogRefreshDeferred = true;
+    scheduleCodexDaemonRefresh(alias, 30000);
+    return { status: 'waiting', code: 'daemonRefreshWaiting', params: { activeThreads: result.activeThreads || 0 } };
+  } catch (error) {
+    host.codexCatalogPending = false;
+    const code = error.msg?.key;
+    if (code === 'daemonUnsupported' || code === 'daemonUnmanaged') return { status: 'unsupported', code };
+    return { status: 'failed', ...(code === 'daemonCatalogEmpty' ? { code } : {}) };
   }
 }
 function codexRefreshFailure(error) {
@@ -2338,51 +1903,19 @@ async function refreshCodexAfterSync(alias, autoRefresh) {
 function nativeToolLabel(tool) {
   return tool === 'codex' ? 'Codex' : tool === 'agy' ? 'Antigravity CLI' : tool === 'agy-gateway' ? 'Antigravity Gateway' : 'Claude Code';
 }
-async function directApply(alias, body) {
-  const h = alias === LOCAL_TARGET ? null : getHost(alias);
-  const request = directRequest(body);
-  const { tool, model, direct } = request;
-  const result = await nativeCall(alias, request);
-  if (!result?.applied || result.native?.mode !== 'direct' || result.native.provider !== direct.provider ||
-      result.native.baseUrl !== direct.baseUrl || result.native.model !== model || result.native.conflict ||
-      result.native.configurationMismatch) {
-    throw httpError(502, 'directWriteFailed');
-  }
-  // Build the response from known fields. Never cache a request or an arbitrary helper response.
-  const native = { active: true, canRestore: true, mode: 'direct', provider: direct.provider,
-    model, baseUrl: direct.baseUrl, auth: direct.auth, port: null, conflict: false, changed: false };
-  if (h) {
-    h.native = { ...h.native, [tool]: native };
-    if (h.magpieSync?.targets) delete h.magpieSync.targets[tool];
-    if (tool === 'codex') {
-      h.codexDaemon = null;
-      h.codexCatalogEmpty = h.codexCatalogRefreshDeferred = false;
-      h.codexCatalogPending = true;
-      scheduleCodexDaemonRefresh(alias, 1500);
-    }
-    saveData();
-  }
-  log(alias, 'logDirectApplied', { tool: nativeToolLabel(tool) });
-  return { applied: true, native };
-}
 async function nativeApply(alias, tool, force) {
   const h = getHost(alias);
   if (!['codex', 'claude', 'agy', 'agy-gateway'].includes(tool)) throw httpError(400, 'unknownCli');
-  const fp = await activeMagpieFingerprint(true);
+  const fp = await magpieFingerprint(await magpieStatus(true));
   const model = pickModel(tool, fp.models);
-  const metadata = data.settings.magpieSource === 'cloud' ? cloudMetadata(fp) : modelMetadata(fp);
+  const metadata = modelMetadata(fp);
   const contextWindow = Number(metadata[model]?.limit?.context) || 400000;
   const windows = Object.fromEntries(Object.entries(metadata).filter(([id]) => /claude/i.test(id)).map(([id, m]) => [id, m?.limit?.context]).filter(([, v]) => v));
-  let request = {
-    action: 'apply', tool, port: h.remotePort, model, force: !!force,
-    ...(tool === 'codex' && data.settings.magpieSource !== 'cloud' ? await codexSyncFields(fp) : {}),
+  const request = {
+    action: 'apply', tool, port: h.remotePort, model, force: !!force, requireCloudRestore: true,
+    ...(tool === 'codex' ? await codexSyncFields(fp) : {}),
     extra: fp.models, metadata, contextWindow, windows, bypass: !!data.settings.claudeBypass,
   };
-  if (data.settings.magpieSource === 'cloud') {
-    const cloudRequest = cloudNativeRequests(fp, cloudMagpie).find(item => item.syncTarget === (tool === 'agy-gateway' ? 'agyGateway' : tool));
-    if (!cloudRequest) throw httpError(400, 'cloudMagpieNoModels');
-    request = { ...cloudRequest, force: !!force };
-  }
   const result = await nativeCallSafe(alias, request);
   h.native = { ...(h.native || {}), [tool]: result.native || { active: true, changed: false, canRestore: true, port: result.port, model: result.model, backup: result.backup } };
   if (h.magpieSync?.targets) delete h.magpieSync.targets[tool];
@@ -2762,11 +2295,6 @@ function updateSettings(body) {
     s.localPort = p;
   }
   if ('magpieExe' in body) s.magpieExe = String(body.magpieExe).trim();
-  if ('magpieSource' in body) {
-    const source = String(body.magpieSource || '').trim();
-    if (!['local', 'cloud'].includes(source)) throw httpError(400, 'settingInvalid', { name: 'magpieSource' });
-    s.magpieSource = source;
-  }
   if ('autoSyncMagpie' in body) s.autoSyncMagpie = !!body.autoSyncMagpie;
   if ('magpieSyncMode' in body) {
     const mode = String(body.magpieSyncMode || '').trim();
@@ -2808,8 +2336,7 @@ function hostView(h, entries) {
     authMode: h.authMode || 'key', passwordReady: sshPasswords.has(h.alias),
     ssh: e ? { hostname: e.hostname, user: e.user, port: e.port } : null,
     native: h.native || null,
-    magpieSync: (data.settings.magpieSource === 'cloud' ? h.cloudMagpieSync || h.magpieSync : h.magpieSync) || null,
-    cloudMagpieSync: h.cloudMagpieSync || null,
+    magpieSync: h.magpieSync || null,
     nativeStale: Object.values(h.native || {}).some(n => n?.active && n.port && n.port !== h.remotePort),
     busy: operationLocks.has(h.alias),
     codexCatalogPending: !!h.codexCatalogPending,
@@ -2827,15 +2354,111 @@ function hostView(h, entries) {
 const routes = [];
 function route(method, pattern, handler) { routes.push({ method, re: new RegExp('^' + pattern + '$'), handler }); }
 
+const CLOUD_DIRECT_TOOLS = ['codex', 'claude', 'agy', 'agy-gateway'];
+const countValue = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+function directErrorText(value, key) {
+  const message = typeof value === 'string' && value.trim() ? value : say('helperBad');
+  return (key ? message.split(key).join('[redacted]') : message).slice(0, 800);
+}
+function cloudNativeView(value, key) {
+  if (!value || typeof value.active !== 'boolean') return null;
+  return Object.fromEntries(['active', 'canRestore', 'conflict', 'configurationMismatch', 'changed', 'cloud',
+    'provider', 'baseUrl', 'auth', 'mode', 'port', 'model', 'count'].filter(name => value[name] === null ||
+      ['boolean', 'string', 'number'].includes(typeof value[name])).map(name => [name,
+      typeof value[name] === 'string' && key ? value[name].split(key).join('[redacted]') : value[name]]));
+}
+async function cloudDirect(operation, body) {
+  const { aliases, tools, auth = 'bearer' } = body || {};
+  const aliasKeys = Array.isArray(aliases) ? aliases.map(alias => typeof alias === 'string' ? alias.toLowerCase() : alias) : [];
+  if (!Array.isArray(aliases) || !aliases.length || aliases.length > data.hosts.length ||
+      !aliases.every(alias => typeof alias === 'string' && ALIAS_RE.test(alias)) || new Set(aliasKeys).size !== aliases.length ||
+      !Array.isArray(tools) || !tools.length || new Set(tools).size !== tools.length || !tools.every(tool => CLOUD_DIRECT_TOOLS.includes(tool))) {
+    throw httpError(400, 'cloudDirectInvalid');
+  }
+  const hosts = aliases.map(getHost);
+  const request = { action: 'cloud-direct', operation, tools };
+  if (operation === 'apply') {
+    const baseUrl = validCloudBase(typeof body.baseUrl === 'string' ? body.baseUrl.trim() : '');
+    if (!baseUrl || typeof body.apiKey !== 'string' || !/^[!-~]{1,4096}$/.test(body.apiKey) ||
+        !['bearer', 'apiKey'].includes(auth)) throw httpError(400, 'cloudDirectInvalid');
+    Object.assign(request, { baseUrl, apiKey: body.apiKey, auth });
+  }
+  const results = new Array(hosts.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(3, hosts.length) }, async () => {
+    while (next < hosts.length) {
+      const index = next++;
+      const host = hosts[index];
+      const alias = host.alias;
+      const result = results[index] = { alias, success: false };
+      if (operationLocks.has(alias)) { result.error = say('opBusy'); continue; }
+      operationLocks.add(alias);
+      try {
+        const reply = await nativeCall(alias, request);
+        if (reply?.operation !== operation || typeof reply.success !== 'boolean' || !Array.isArray(reply.results) ||
+            !reply.results.length || reply.results.length > tools.length || new Set(reply.results.map(item => item?.tool)).size !== reply.results.length ||
+            !reply.results.every(item => tools.includes(item?.tool) && typeof item.ok === 'boolean')) throw httpError(502, 'helperBad');
+        result.modelCount = countValue(reply.modelCount);
+        result.results = reply.results.map(item => {
+          const entry = { tool: item.tool, ok: item.ok };
+          if (item.skipped === true) entry.skipped = true;
+          if (item.rolledBack === true) entry.rolledBack = true;
+          if (item.rollbackError) entry.rollbackError = directErrorText(item.rollbackError, request.apiKey);
+          if (item.error) entry.error = directErrorText(item.error, request.apiKey);
+          if (item.ok && !item.skipped && !item.rolledBack && !item.rollbackError) {
+            const value = item.data || {};
+            const native = cloudNativeView(value.native, request.apiKey);
+            entry.data = { count: countValue(value.count), cacheCount: countValue(value.cacheCount),
+              t3CacheCount: countValue(value.t3CacheCount),
+              changed: operation === 'restore' || !!(value.changed || value.catalogChanged) };
+            if (native) host.native = { ...host.native, [entry.tool]: native };
+            else if (operation === 'restore' && value.restored) host.native = { ...host.native, [entry.tool]: { active: false } };
+            if (host.magpieSync?.targets) {
+              delete host.magpieSync.targets[entry.tool === 'agy-gateway' ? 'agyGateway' : entry.tool];
+              if (value.t3Bridge?.changed) delete host.magpieSync.targets.t3;
+            }
+          }
+          return entry;
+        });
+        result.success = reply.success && result.results.length === tools.length &&
+          result.results.every(item => item.ok && !item.rolledBack && !item.rollbackError);
+        const codex = result.results.find(item => item.tool === 'codex' && item.data);
+        if (codex && (codex.data.changed || host.codexCatalogPending)) {
+          host.codexCatalogPending = true;
+          host.codexCatalogRefreshDeferred = false;
+          host.codexCatalogEmpty = false;
+          host.codexDaemon = null;
+          result.daemon = await refreshCloudCodex(alias);
+        }
+        if (operation === 'apply' && reply.results.some(item => item.ok && !item.skipped && !item.rolledBack &&
+            !item.rollbackError && item.data?.t3Bridge?.cloud) && Array.isArray(reply.modelIds) &&
+            reply.modelIds.length === result.modelCount && reply.modelIds.every(id => typeof id === 'string' && MODEL_RE.test(id))) {
+          try {
+            const t3 = await syncT3AntigravityCatalog(alias, { models: reply.modelIds, catalogHash: reply.catalogHash }, { cloudDirect: true });
+            result.t3 = { status: t3.skipped ? 'skipped' : 'done' };
+          } catch (error) {
+            result.t3 = { status: 'failed', error: directErrorText(I18N.render(CONSOLE_LANG, errMsg(error)), request.apiKey) };
+          }
+        }
+        saveData();
+        log(alias, 'logCloudDirect', { operation, status: result.success ? 'OK' : 'FAILED' });
+      } catch (error) {
+        result.error = directErrorText(I18N.render(CONSOLE_LANG, errMsg(error)), request.apiKey);
+        log(alias, 'logCloudDirect', { operation, status: 'FAILED' });
+      } finally { operationLocks.delete(alias); }
+    }
+  }));
+  return { operation, success: results.every(result => result.success), results };
+}
+
 route('GET', '/api/state', async (_m, _b, url) => {
   const probe = url?.searchParams.get('probe') === '1';
-  const magpie = await activeMagpieStatus(probe);
-  const fp = await activeMagpieFingerprint(probe);
+  const magpie = await magpieStatus(probe);
+  const fp = await magpieFingerprint(magpie);
   const ssh = stateSshConfig();
   const available = ssh.entries.filter(e => !data.hosts.some(h => h.alias.toLowerCase() === e.alias.toLowerCase()));
   return {
     magpie: { ...magpie, codexLevels: undefined, codexCapabilities: undefined, liveModels: undefined },
-    cloudMagpie: { ...publicCloudMagpie(cloudMagpieStatusCache || cloudMagpie), active: data.settings.magpieSource === 'cloud' },
     settings: data.settings,
     magpieExeFound: findMagpieExe(),
     hosts: data.hosts.map(h => hostView(h, ssh.entries)),
@@ -2846,10 +2469,9 @@ route('GET', '/api/state', async (_m, _b, url) => {
     sync: {
       auto: data.settings.autoSyncMagpie !== false,
       changed: !!data.settings.lastMagpieHash && fp.hash !== data.settings.lastMagpieHash,
-      syncing: magpieSyncing || cloudSyncing,
+      syncing: magpieSyncing,
       lastAt: data.settings.lastMagpieSyncAt || 0,
       modelCount: fp.modelCount,
-      source: data.settings.magpieSource,
       mode: data.settings.magpieSyncMode,
       pollIntervalSeconds: magpiePollIntervalSeconds(),
       quietHours: { start: '23:00', end: '09:00', paused: isMagpieQuietHours() },
@@ -2858,9 +2480,7 @@ route('GET', '/api/state', async (_m, _b, url) => {
   };
 });
 route('POST', '/api/sync/all', async () => syncAllMagpie('manual', null, true));
-route('GET', '/api/cloud-magpie', async () => publicCloudMagpie(cloudMagpieStatusCache || cloudMagpie));
-route('POST', '/api/cloud-magpie/sync', async (_m, b) => syncCloudMagpie(b));
-route('POST', '/api/magpie/source', async (_m, b) => switchMagpieSource(b));
+route('POST', '/api/cloud-direct/(apply|restore)', async (m, b) => cloudDirect(m[1], b));
 route('POST', '/api/hosts/([^/]+)/sync-target', async (m, b) => syncAllMagpie('manual', { alias: m[1], target: String(b.target || '') }, true));
 route('POST', '/api/logs/clear', async () => clearLogs());
 route('POST', '/api/ssh/rescan', async () => {
@@ -2891,15 +2511,11 @@ route('POST', '/api/hosts/([^/]+)/key', async (m, b) => {
   return {};
 });
 route('POST', '/api/hosts/([^/]+)/sync', async m => syncOpencode(m[1]));
-route('GET', '/api/direct/providers/(codex|claude)', async m => directProviders(m[1]));
-route('POST', '/api/local/provider-switch', async (_m, b) => setProviderOff(b));
 route('GET', '/api/local/native/(codex|claude)', async m => nativeCall(LOCAL_TARGET, { action: 'cli-status', tool: m[1] }));
-route('POST', '/api/local/native/direct', async (_m, b) => directApply(LOCAL_TARGET, b));
 route('POST', '/api/local/native/restore', async (_m, b) => {
   if (!['codex', 'claude'].includes(b.tool)) throw httpError(400, 'unknownCli');
   return nativeRestore(LOCAL_TARGET, b.tool, b.force === true);
 });
-route('POST', '/api/hosts/([^/]+)/native/direct', async (m, b) => directApply(getHost(m[1]).alias, b));
 route('POST', '/api/hosts/([^/]+)/native/(apply|restore)', async (m, b) => {
   getHost(m[1]);
   const tool = String(b.tool || '');
@@ -2987,10 +2603,8 @@ const server = http.createServer(async (req, res) => {
     catch { return fail(400, 'aliasInvalid'); }
     const body = req.method === 'POST' ? await readBody(req) : {};
     const lock = req.method === 'POST' && url.pathname === '/api/hosts' ? 'add-host' :
-      req.method === 'POST' && url.pathname === '/api/cloud-magpie/sync' ? '@cloud-magpie' :
-      req.method === 'POST' && url.pathname === '/api/magpie/source' ? '@cloud-magpie' :
       req.method === 'DELETE' && /^\/api\/hosts\/[^/]+$/.test(url.pathname) ? m[1] :
-      req.method === 'POST' && /\/(update|sync|auth|key|test|check|codex-daemon|codex-repair|provider-switch|native\/(?:apply|restore|direct)|codex-backups\/(?:preview|cleanup|clear|policy))$/.test(url.pathname) ? url.pathname.startsWith('/api/local/') ? LOCAL_TARGET : m[1] : null;
+      req.method === 'POST' && /\/(update|sync|auth|key|test|check|codex-daemon|codex-repair|native\/(?:apply|restore)|codex-backups\/(?:preview|cleanup|clear|policy))$/.test(url.pathname) ? url.pathname.startsWith('/api/local/') ? LOCAL_TARGET : m[1] : null;
     if (lock && operationLocks.has(lock)) throw httpError(409, 'opBusy');
     if (lock) operationLocks.add(lock);
     try { send(res, 200, (await r.handler(m, body, url)) || {}); }
@@ -3090,4 +2704,4 @@ if (require.main === module) {
   else if (process.argv.includes('--status')) panelCommand('status');
   else startPanel();
 }
-module.exports = { parseSshConfig, scanSshConfig, setHostAuth, validPort, forwardSpec, portCleanupScript, cleanupRemotePort, updateSettings, updateHost, getHost, startTunnel, stopTunnel, restartTunnel, hostView, tstate, data: () => data, server, startPanel, PANEL_PORT, ALIAS_RE, HOSTNAME_RE, ensureAskpass, keyInstallScript, nativeCall, nativeStatus, nativeApply, nativeRestore, pickModel, appendCapped, sanitizeOpencodeProvider, sanitizeModelMetadata, normalizedMagpieCatalog, magpieFingerprint, probeCloudMagpie, syncCloudMagpie, publicCloudMagpie, syncT3AntigravityCatalog, I18N, validSessionRef, codexRepair, codexRepairScript, parseCodexRepairResult, historyBackupPolicy, saveHistoryBackupPolicy, previewHistoryBackups, cleanHistoryBackups, LOCAL_TARGET, terminateChild, startMagpie, syncOpencode, remoteCodexEnv, eventRecord, pollMagpieConfig, syncAllMagpie, restartCodexDaemon, isMagpieQuietHours, magpiePollDelay };
+module.exports = { parseSshConfig, scanSshConfig, setHostAuth, validPort, forwardSpec, portCleanupScript, cleanupRemotePort, updateSettings, updateHost, getHost, startTunnel, stopTunnel, restartTunnel, hostView, tstate, data: () => data, server, startPanel, PANEL_PORT, ALIAS_RE, HOSTNAME_RE, ensureAskpass, keyInstallScript, nativeCall, nativeStatus, nativeApply, nativeRestore, pickModel, appendCapped, sanitizeOpencodeProvider, sanitizeModelMetadata, normalizedMagpieCatalog, magpieFingerprint, syncT3AntigravityCatalog, I18N, validSessionRef, codexRepair, codexRepairScript, parseCodexRepairResult, historyBackupPolicy, saveHistoryBackupPolicy, previewHistoryBackups, cleanHistoryBackups, LOCAL_TARGET, terminateChild, startMagpie, syncOpencode, remoteCodexEnv, eventRecord, pollMagpieConfig, syncAllMagpie, restartCodexDaemon, isMagpieQuietHours, magpiePollDelay };

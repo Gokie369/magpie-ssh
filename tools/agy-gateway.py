@@ -189,7 +189,7 @@ def status(home):
         'cloud': bool(record.get('cloud')) if active else False,
         'changed': bool(changed),
         'conflict': conflict,
-        'canRestore': active and not changed,
+        'canRestore': active and not conflict and (record.get('cloud') or not changed),
         'model': record.get('model') if active else None,
         'port': record.get('port') if active else None,
         'count': count,
@@ -197,7 +197,7 @@ def status(home):
     }
 
 
-def dispatch(request, home):
+def dispatch(request, home, transaction=None):
     home = Path(home).resolve()
     action = request.get('action')
     if action not in ('apply', 'agy-gateway-cloud', 'restore', 'agy-gateway-catalog'):
@@ -205,6 +205,15 @@ def dispatch(request, home):
     rec_path = record_at(home)
     record = load_obj(read_bytes(rec_path))
     active = bool(record.get('active'))
+    if action == 'restore' and request.get('cloudOnly') and not (active and record.get('cloud')):
+        return {'skipped': True}
+    if action == 'apply' and request.get('requireCloudRestore') and active and record.get('cloud'):
+        raise ValueError('Restore the cloud Magpie configuration before enabling the SSH tunnel')
+    def persist(path, raw, mode=0o600):
+        if transaction is None:
+            atomic_write(path, raw, mode)
+        else:
+            transaction.write(atomic_write, path, raw, mode)
     cfg_path = path_at(home)
     current_raw = read_bytes(cfg_path)
 
@@ -237,18 +246,18 @@ def dispatch(request, home):
                 restored_raw = original_raw if cur_obj == orig_obj else encoded(cur_obj)
             else:
                 restored_raw = original_raw
-            atomic_write(cfg_path, restored_raw, record.get('originalMode', 0o600))
+            persist(cfg_path, restored_raw, record.get('originalMode', 0o600))
         else:
             if current_raw is not None:
                 cur_obj = load_obj(current_raw)
                 cur_obj.pop('gateway', None)
                 if cur_obj:
-                    atomic_write(cfg_path, encoded(cur_obj), record.get('originalMode', 0o600))
+                    persist(cfg_path, encoded(cur_obj), record.get('originalMode', 0o600))
                 else:
-                    atomic_write(cfg_path, None)
-        _unlink(backup_at(home))
+                    persist(cfg_path, None)
+        persist(backup_at(home), None)
         record['active'] = False
-        atomic_write(rec_path, encoded(record))
+        persist(rec_path, encoded(record))
         return {'restored': True, 'native': status(home)}
 
     port = record.get('port') if action == 'agy-gateway-catalog' else request.get('port', 3425)
@@ -270,7 +279,7 @@ def dispatch(request, home):
     if not active:
         mode = stat.S_IMODE(cfg_path.stat().st_mode) if current_raw is not None else 0o600
         if current_raw is not None:
-            atomic_write(backup_at(home), current_raw, mode)
+            persist(backup_at(home), current_raw)
         record = {
             'originalExists': current_raw is not None,
             'originalHash': digest(current_raw),
@@ -294,7 +303,7 @@ def dispatch(request, home):
     if changed:
         if read_bytes(cfg_path) != current_raw:
             raise ValueError('Configuration changed after activation; refusing concurrent gateway update')
-        atomic_write(cfg_path, updated, mode)
+        persist(cfg_path, updated, 0o600 if action == 'agy-gateway-cloud' else mode)
     record.update(
         active=True,
         port=port,
@@ -304,9 +313,9 @@ def dispatch(request, home):
         appliedHash=record['appliedHash'] if edited and compatible else digest(updated),
         gatewayHash=gateway_hash(updated),
     )
-    atomic_write(rec_path, encoded(record))
+    persist(rec_path, encoded(record))
     return {
-        'applied': action == 'apply',
+        'applied': action in ('apply', 'agy-gateway-cloud'),
         'changed': changed,
         'model': model,
         'port': port,

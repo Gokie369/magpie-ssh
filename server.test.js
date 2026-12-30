@@ -26,7 +26,7 @@ fs.copyFileSync(path.join(__dirname, 'i18n.js'), path.join(dir, 'i18n.js'));
 fs.mkdirSync(path.join(dir, 'tools/codex-history-repair'), { recursive: true });
 for (const file of ['repair.py', 'codex_rpc.py', 'backups.py', 'local.py', 'windows_io.py']) fs.copyFileSync(path.join(__dirname, 'tools/codex-history-repair', file), path.join(dir, 'tools/codex-history-repair', file));
 fs.copyFileSync(path.join(__dirname, 'tools/codex-history-repair/discovery.py'), path.join(dir, 'tools/codex-history-repair/discovery.py'));
-for (const file of ['toml-config.py', 'sync-opencode.py', 'codex-daemon.py', 'agy-config.py', 'agy-gateway.py', 'agy-magpie-acp.mjs', 'sync-t3-antigravity.mjs']) fs.copyFileSync(path.join(__dirname, 'tools', file), path.join(dir, 'tools', file));
+for (const file of ['toml-config.py', 'sync-opencode.py', 'codex-daemon.py', 'agy-config.py', 'agy-gateway.py', 'cloud-direct.py', 'agy-magpie-acp.mjs', 'sync-t3-antigravity.mjs']) fs.copyFileSync(path.join(__dirname, 'tools', file), path.join(dir, 'tools', file));
 fs.mkdirSync(path.join(dir, 'tools/vendor/tomli'), { recursive: true });
 for (const file of ['__init__.py', '_parser.py', '_re.py', '_types.py', 'LICENSE']) fs.copyFileSync(path.join(__dirname, 'tools/vendor/tomli', file), path.join(dir, 'tools/vendor/tomli', file));
 fs.copyFileSync(path.join(__dirname, 'native-cli.py'), path.join(dir, 'native-cli.py'));
@@ -37,19 +37,18 @@ let remoteReply = null;
 let t3Reply = null;
 let loginReply = null;
 let localReply = null;
-let providerReply = null;
 let nativeBatchCalls = 0;
-async function runNativeScript(script) {
+async function runNativeScript(script, child) {
   const match = script.match(/echo '([A-Za-z0-9+/=]+)' \| base64 -d > "\$d\/request"/);
-  if (!match) return remoteReply(script);
+  if (!match) return remoteReply(script, child);
   const request = JSON.parse(Buffer.from(match[1], 'base64').toString());
-  if (request.action !== 'sync-batch') return remoteReply(script);
+  if (request.action !== 'sync-batch') return remoteReply(script, child);
   nativeBatchCalls++;
   const results = [];
   for (const item of request.requests) {
     const encoded = Buffer.from(JSON.stringify(item)).toString('base64');
     const nestedScript = script.replace(match[1], encoded);
-    const response = await remoteReply(nestedScript);
+    const response = await remoteReply(nestedScript, child);
     const line = (response.out || '').split(/\r?\n/).find(value => value.startsWith('{'));
     let parsed;
     try { parsed = JSON.parse(line || '{}'); } catch { parsed = {}; }
@@ -71,10 +70,7 @@ cp.spawn = (cmd, args, options) => {
   p.unref = () => {};
   p.kill = () => { p.killed = true; process.nextTick(() => p.emit('close', 0)); return true; };
   children.push(p);
-  if (cmd === path.join(dir, 'synthetic-magpie.exe')) process.nextTick(() => {
-    p.emit('spawn');
-    if (args[0] === 'provider') p.emit('close', providerReply ? providerReply(args) : 1);
-  });
+  if (cmd === path.join(dir, 'synthetic-magpie.exe')) process.nextTick(() => p.emit('spawn'));
   if (cmd === 'python' || cmd === 'python3') process.nextTick(async () => {
     const result = localReply ? await localReply(JSON.parse(p.input), args, options) : { out: '{}', code: 0 };
     p.stdout.end(result.out || ''); p.stderr.end(result.err || ''); p.emit('close', result.code || 0);
@@ -87,7 +83,7 @@ cp.spawn = (cmd, args, options) => {
     try {
       const isT3Catalog = p.input.includes('# MAGPIE_T3_CATALOG_SYNC');
       const result = isT3Catalog ? (t3Reply ? await t3Reply(p.input) : { out: '{"status":"skipped"}\n', code: 0 })
-        : remoteReply ? await runNativeScript(p.input) : { out: 'MAGPIE_CLEANUP_UNSAFE\n', code: 0 };
+        : remoteReply ? await runNativeScript(p.input, p) : { out: 'MAGPIE_CLEANUP_UNSAFE\n', code: 0 };
       p.stdout.end(result.out || ''); p.stderr.end(result.err || ''); p.emit('close', result.code || 0);
     } catch (error) {
       p.stdout.end(''); p.stderr.end(error.stack || error.message); p.emit('close', 1);
@@ -643,7 +639,6 @@ test('Magpie sync refreshes the managed T3 Antigravity catalog with the full loc
       return { out: JSON.stringify({ ok: true, data: { skipped: true, native: { active: false } } }) };
     };
     t3Reply = script => {
-      assert.match(script, /bridge_file\.before-cloud-sync\.bak/);
       const encoded = script.match(/printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d > "\$d\/request\.json"/)[1];
       const request = JSON.parse(Buffer.from(encoded, 'base64').toString());
       assert.deepEqual(request.modelIds, models.map(model => model.id).sort());
@@ -664,23 +659,31 @@ test('Magpie sync refreshes the managed T3 Antigravity catalog with the full loc
 test('automatic local Magpie sync leaves a cloud-managed T3 endpoint and catalog untouched', async () => {
   const host = app.getHost('test-host'), original = structuredClone(host), settings = { ...app.data().settings };
   const previousFetch = global.fetch, actions = [];
-  host.cloudMagpieSync = { targets: { t3: { status: 'done', fingerprint: 'cloud-source' } } };
   global.fetch = async () => ({ ok: true, json: async () => ({ data: [{ id: 'local/model' }] }) });
   remoteReply = script => {
-    if (script.includes('# MAGPIE_T3_CATALOG_SYNC')) throw new Error('local sync attempted to replace the cloud T3 endpoint');
     const request = nativeRequest(script);
     actions.push(request.action);
     return { out: JSON.stringify({ ok: true, data: { skipped: true, native: { active: false } } }) };
+  };
+  let t3Attempts = 0;
+  t3Reply = script => {
+    t3Attempts++;
+    // Simulate the shell's early exit on a host with an active cloud bridge.
+    const guard = script.match(/if \[ -e "\$HOME\/\.t3\/userdata\/antigravity-magpie-cloud\.json" \]; then\r?\n +printf [^\n]*'\{"status":"skipped"\}'\r?\n +exit 0\r?\nfi/);
+    assert.ok(guard, 'local T3 sync must stop when the remote cloud bridge exists');
+    assert.ok(guard.index < script.indexOf('"$d/sync.mjs"'));
+    return { out: '{"status":"skipped"}\n' };
   };
   try {
     await app.syncAllMagpie('auto', null, false);
     assert.ok(actions.includes('agy-catalog'));
     assert.ok(actions.includes('agy-gateway-catalog'));
+    assert.equal(t3Attempts, 1);
     assert.equal(host.magpieSync.targets.t3.status, 'skipped');
   } finally {
     for (const key of Object.keys(host)) delete host[key]; Object.assign(host, original);
-    Object.assign(app.data().settings, settings);
-    global.fetch = previousFetch; remoteReply = null;
+    app.data().settings = settings;
+    global.fetch = previousFetch; remoteReply = null; t3Reply = null;
   }
 });
 
@@ -1827,179 +1830,6 @@ test('HTTP API rejects missing token, foreign origin, invalid JSON and SSH optio
   assert.equal(fs.readFileSync(path.join(home, '.ssh/config'), 'utf8'), sshAfter);
 });
 
-test('direct dialog separates gateway switches, local changes and SSH credentials', async () => {
-  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
-  const nodes = {}, calls = [], confirmations = [];
-  for (const [, id] of html.matchAll(/id="(direct\w+)"/g)) {
-    nodes[id] = { value: '', replaceChildren(...items) { this.items = items; }, focus() {},
-      addEventListener(name, handler) { this['on' + name] = handler; }, showModal() {}, close() { this.onclose(); } };
-  }
-  const vendor = { provider: 'vendor', baseUrl: 'https://example.invalid/v1', models: ['raw'], off: false, otherEntries: 1 };
-  let accept = false;
-  const context = { URL, $: id => nodes[id], t: key => key, toast() {}, refresh() {}, el: (_tag, props) => props,
-    confirm(prompt) { confirmations.push(prompt); return accept; },
-    async api(method, route, body) {
-      if (method === 'GET') return route.includes('/providers/') ? [{ ...vendor }] : { active: false };
-      calls.push({ route, body });
-      if (route.endsWith('provider-switch')) { vendor.off = body.off; return { ...vendor }; }
-      if (route === '/api/local/native/direct' && !body.force) throw Object.assign(new Error('changed'), { code: 'nativeConflict' });
-      return {};
-    } };
-  vm.runInNewContext(html.slice(html.indexOf('async function nativeMode'), html.indexOf('function targetOptions')) +
-    html.slice(html.indexOf('let directTarget'), html.indexOf('async function refresh(')), context);
-  await nodes.directCodex.onclick();
-  nodes.directKey.value = 'previous';
-  nodes.directProvider.value = 'vendor';
-  nodes.directProvider.onchange();
-  assert.equal(nodes.directKey.value, '');
-  assert.equal(nodes.directModel.value, 'raw');
-  assert.equal(nodes.directUrl.readOnly, true);
-  assert.equal(nodes.directAuthRow.hidden, true);
-  nodes.directKey.value = 'test-key';
-  await nodes.directApply.onclick();
-  await nodes.directSwitch.onclick();
-  assert.equal(calls.length, 0);
-  accept = true;
-  await nodes.directSwitch.onclick();
-  assert.equal(calls[0].route, '/api/local/provider-switch');
-  assert.equal(calls[0].body.off, true);
-  assert.ok(!Object.hasOwn(calls[0].body, 'apiKey'));
-  assert.match(nodes.directSwitchInfo.textContent, /directOff.*directSharedHost/);
-  await nodes.directApply.onclick();
-  assert.equal(calls[1].route, '/api/local/native/direct');
-  assert.equal(calls[2].body.force, true);
-  assert.equal(calls[2].body.apiKey, 'test-key');
-  assert.equal(confirmations.at(-1), 'nativeForceConfirm');
-  assert.equal(nodes.directKey.value, '');
-  await context.openDirect('server', 'claude', { active: true, mode: 'gateway' });
-  assert.equal(nodes.directAuthRow.hidden, false);
-  nodes.directAuth.value = 'bearer';
-  nodes.directUrl.value = 'https://other.invalid';
-  nodes.directModel.value = 'model';
-  nodes.directKey.value = 'ssh-test-key';
-  await nodes.directApply.onclick();
-  assert.equal(calls[3].route, '/api/hosts/server/native/direct');
-  assert.equal(calls[3].body.auth, 'bearer');
-  assert.equal(calls[3].body.provider, null);
-  assert.equal(nodes.directKey.value, '');
-  await context.openDirect('server', 'claude', { active: true, mode: 'direct', ...vendor });
-  assert.equal(nodes.directRestore.hidden, false);
-  await nodes.directRestore.onclick();
-  assert.equal(calls[4].route, '/api/hosts/server/native/restore');
-  assert.ok(!Object.hasOwn(calls[4].body, 'apiKey'));
-});
-
-test('direct providers use protocol-specific public fields, confirm global changes and reject stale addresses', async () => {
-  const base = 'http://127.0.0.1:' + app.server.address().port;
-  const html = await (await fetch(base)).text();
-  const headers = { 'X-Panel-Token': html.match(/const TOKEN = '([a-f0-9]+)'/)[1], 'Content-Type': 'application/json' };
-  const post = (route, body) => fetch(base + route, { method: 'POST', headers, body: JSON.stringify(body) });
-  const file = path.join(home, '.config/magpie/providers.json');
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const vendor = { id: 'vendor', responses: 'https://example.invalid/v1/', anthropic: 'https://example.invalid/anthropic',
-    models: ['raw/model', 'bad model', 'raw/model'], key: 'private', keys: ['private2'], headers: { 'X-Test': 'hidden-value' } };
-  const write = () => fs.writeFileSync(file, JSON.stringify({ providers: [vendor, { id: 'only-chat', chat: vendor.responses },
-    { id: 'untrusted', responses: 'https://example.invalid/private4' }, { id: 'bad', responses: 'https://example.invalid/?key=private5' }] }));
-  write();
-  const original = app.data().settings.magpieExe;
-  app.data().settings.magpieExe = path.join(dir, 'synthetic-magpie.exe');
-  fs.writeFileSync(app.data().settings.magpieExe, 'synthetic executable');
-  const calls = [];
-  providerReply = args => { calls.push(args); vendor.off = args[1] === 'off'; write(); return 0; };
-  try {
-    assert.equal((await fetch(base + '/api/direct/providers/codex')).status, 401);
-    const list = async tool => (await fetch(base + '/api/direct/providers/' + tool, { headers })).json();
-    const choice = { provider: 'vendor', baseUrl: 'https://example.invalid/v1', models: ['raw/model'], off: false, temporary: false, otherEntries: 3 };
-    assert.deepEqual(await list('codex'), [choice]);
-    assert.deepEqual(await list('claude'), [{ ...choice, baseUrl: vendor.anthropic }]);
-    const request = { tool: 'codex', provider: choice.provider, baseUrl: choice.baseUrl, off: true, confirm: true };
-    const route = '/api/local/provider-switch';
-    assert.equal((await post(route, { ...request, confirm: false })).status, 400);
-    assert.equal((await post(route, { ...request, baseUrl: 'https://other.invalid' })).status, 409);
-    assert.equal((await post(route, request)).status, 200);
-    assert.deepEqual(await list('codex'), [{ ...choice, off: true }]);
-    assert.equal((await post(route, { ...request, off: false })).status, 200);
-    assert.deepEqual(calls, [['provider', 'off', 'vendor'], ['provider', 'on', 'vendor']]);
-    providerReply = () => 0;
-    assert.equal((await post(route, request)).status, 409, 'successful process exit alone cannot verify a toggle');
-    vendor.responses = 'https://other.invalid/v1'; write();
-    assert.equal((await post('/api/local/native/direct', { ...request, model: 'raw/model', apiKey: 'fake' })).status, 409);
-    assert.equal((await post('/api/hosts/%40local/native/direct', request)).status, 404);
-  } finally {
-    app.data().settings.magpieExe = original;
-    providerReply = null;
-    fs.unlinkSync(file);
-  }
-});
-
-test('local and remote direct routes use only the selected credential on stdin, survive sync and restore', async () => {
-  const base = 'http://127.0.0.1:' + app.server.address().port;
-  const token = (await (await fetch(base)).text()).match(/const TOKEN = '([a-f0-9]+)'/)[1];
-  const headers = { 'X-Panel-Token': token, 'Content-Type': 'application/json' };
-  const post = (route, body) => fetch(base + route, { method: 'POST', headers, body: JSON.stringify(body) });
-  const host = app.getHost('test-host'), original = structuredClone(host);
-  const fixture = path.join(dir, 'direct-test');
-  const body = { tool: 'codex', provider: null, baseUrl: 'https://vendor.invalid/v1', model: 'test/model',
-    apiKey: "test-only-$'secret", confirm: true };
-  const runHelper = (where, request) => {
-    const root = path.join(fixture, where);
-    const result = cp.spawnSync(process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
-      ['-I', '-S', '-B', '-X', 'utf8', path.join(dir, 'native-cli.py')], { input: JSON.stringify(request), encoding: 'utf8',
-        windowsHide: true, env: { ...process.env, MAGPIE_NATIVE_HOME: root, CODEX_HOME: path.join(root, '.codex') } });
-    return { out: result.stdout, err: result.stderr, code: result.status };
-  };
-  localReply = (request, args, options) => {
-    assert.equal(options.env.MAGPIE_NATIVE_HOME, home);
-    assert.equal(args.at(-1), path.join(dir, 'native-cli.py'));
-    assert.ok(!JSON.stringify(args).includes(body.apiKey));
-    return runHelper('pc', request);
-  };
-  remoteReply = script => {
-    const here = script.match(/<<'PANEL_JSON'\n(.*)\nPANEL_JSON/);
-    if (here) assert.ok(!script.includes('"$d/request"'));
-    return runHelper('ssh', here ? JSON.parse(here[1]) : nativeRequest(script));
-  };
-  try {
-    const before = children.length;
-    for (const fields of [{ baseUrl: 'http://example.invalid' }, { baseUrl: 'https://example.invalid/v1/responses/' },
-      { baseUrl: 'https://example.invalid/v1/messages', tool: 'claude', auth: 'apiKey' },
-      { apiKey: 'magpie' }, { confirm: false }, { tool: 'agy' }]) {
-      assert.equal((await post('/api/local/native/direct', { ...body, ...fields })).status, 400);
-    }
-    assert.equal(children.length, before);
-    const local = await post('/api/local/native/direct', body);
-    assert.equal(local.status, 200);
-    assert.ok(!(await local.text()).includes(body.apiKey));
-    const current = await (await fetch(base + '/api/local/native/codex', { headers })).json();
-    assert.equal(current.mode, 'direct');
-    assert.equal(current.model, body.model);
-    assert.equal((await post('/api/local/native/restore', { tool: 'codex' })).status, 200);
-    assert.equal(fs.existsSync(path.join(fixture, 'pc/.codex/config.toml')), false);
-    const remote = await post('/api/hosts/test-host/native/direct', { ...body, tool: 'claude', auth: 'apiKey' });
-    assert.equal(remote.status, 200);
-    assert.equal(host.native.claude.mode, 'direct');
-    assert.ok(!JSON.stringify(children.at(-1).args).includes(body.apiKey));
-    const saved = path.join(fixture, 'ssh/.claude/settings.json');
-    assert.equal(JSON.parse(fs.readFileSync(saved)).env.ANTHROPIC_API_KEY, body.apiKey);
-    const sync = await app.nativeCall('test-host', { action: 'claude-catalog', extra: ['gateway/another'] });
-    assert.equal(sync.skipped, true);
-    assert.equal(sync.native.mode, 'direct');
-    for (const value of [await remote.text(), JSON.stringify(host), fs.readFileSync(dataFile, 'utf8'),
-      fs.readFileSync(path.join(runtime, 'events.jsonl'), 'utf8'), await (await fetch(base + '/api/logs', { headers })).text()]) {
-      assert.ok(!value.includes(body.apiKey));
-    }
-    assert.equal((await post('/api/hosts/test-host/native/restore', { tool: 'claude' })).status, 200);
-    assert.equal(fs.existsSync(saved), false);
-    remoteReply = () => ({ out: '', err: body.apiKey, code: 1 });
-    const error = await post('/api/hosts/test-host/native/direct', body);
-    assert.equal(error.status, 502);
-    assert.ok(!(await error.text()).includes(body.apiKey));
-  } finally {
-    localReply = remoteReply = null;
-    Object.assign(host, original);
-  }
-});
-
 test('HTTP inference handles text, truncation, API errors and malformed responses without external requests', async () => {
   const base = 'http://127.0.0.1:' + app.server.address().port;
   const html = await (await fetch(base)).text();
@@ -2224,198 +2054,253 @@ test('HTTP local history routes require a token, return local sessions and share
   } finally { release(); localReply = null; }
 });
 
-test('cloud Magpie verifies credentials, syncs protocol configs to every Agent and keeps secrets off responses and argv', async () => {
+
+async function cloudDirectPanel() {
   const base = 'http://127.0.0.1:' + app.server.address().port;
   const html = await (await fetch(base)).text();
   const headers = { 'X-Panel-Token': html.match(/const TOKEN = '([a-f0-9]+)'/)[1], 'Content-Type': 'application/json' };
-  const previousFetch = global.fetch;
-  const cloudKey = 'synthetic-cloud-key-for-sync';
-  const cloudUrl = 'https://cloud-magpie.invalid/v1';
-  const host = app.getHost('test-host');
-  const previousCloudSync = host.cloudMagpieSync;
-  const previousSettings = { ...app.data().settings };
-  let nativeRequests;
-  global.fetch = async (url, options) => {
-    if (String(url).startsWith(base)) return previousFetch(url, options);
-    assert.ok([cloudUrl + '/models', cloudUrl + '/models?client_version=0.180.0'].includes(String(url)));
-    assert.equal(options.headers.Authorization, 'Bearer ' + cloudKey);
-    if (String(url).includes('?client_version=')) return { ok: true, json: async () => ({ models: [
-      { slug: 'gpt-cloud', supported_reasoning_levels: [{ effort: 'low' }, { effort: 'ultra' }, { effort: 'persistent' }] },
-      { slug: 'codex-only-extra', supported_reasoning_levels: [{ effort: 'high' }] },
-    ] }) };
-    return { ok: true, json: async () => ({ data: [
-      { id: 'omni/gpt-cloud', reasoning_levels: ['low', 'high'], context_length: 128000, max_output_tokens: 16000 },
-      { id: 'claude-cloud', reasoning_levels: ['high'] }, { id: 'gemini-cloud' },
-    ] }) };
-  };
-  remoteReply = script => {
-    if (script.includes('# MAGPIE_T3_CATALOG_SYNC')) return { out: '{"status":"skipped"}\n' };
-    const match = script.match(/<<'PANEL_JSON'\n([\s\S]*?)\nPANEL_JSON/);
-    assert.ok(match, 'cloud credentials are sent over SSH stdin');
-    assert.doesNotMatch(JSON.stringify(children.at(-1).args), new RegExp(cloudKey));
-    const request = JSON.parse(match[1]);
-    assert.equal(request.action, 'sync-batch');
-    nativeRequests = request.requests;
-    assert.equal(JSON.stringify(request).includes(cloudKey), true);
-    return { out: JSON.stringify({ ok: true, data: { results: request.requests.map(item => ({ ok: true,
-      action: item.action, syncTarget: item.syncTarget,
-      data: item.syncTarget === 'opencode' ? { changed: true, count: 3 } :
-        { applied: true, changed: true, model: item.model, count: 3,
-          native: { active: false, mode: item.tool === 'codex' || item.tool === 'claude' ? 'direct' : 'gateway', model: item.model } },
-    })) } }) };
+  return { base, headers, post: (route, body) => fetch(base + route, { method: 'POST', headers, body: JSON.stringify(body) }) };
+}
+
+function cloudDirectRequest(script) {
+  assert.match(script, / > "\$d\/tools\/cloud-direct\.py"/, 'the Python worker is staged remotely');
+  const heredoc = script.match(/(?:^|\n)[^\n]*python3[^\n]*cloud-direct\.py["']?\s+<<\s*'([A-Z_0-9]+)'\r?\n([^\r\n]+)\r?\n\1(?:\r?\n|$)/);
+  assert.ok(heredoc, 'the Python worker reads the request from a literal SSH heredoc');
+  assert.doesNotMatch(script, /> "\$d\/request(?:\.json)?"/, 'the request is never staged as a file');
+  return JSON.parse(heredoc[2]);
+}
+
+function cloudDirectReply(operation, results, modelCount) {
+  return { out: JSON.stringify({ ok: true, data: { operation, success: results.every(item => item.ok), results, modelCount } }) };
+}
+
+const cloudDirectFixture = { baseUrl: 'https://cloud-magpie.invalid/v1', apiKey: "synthetic-cloud-$'key" };
+
+test('cloud-direct HTTP requires panel auth and validates the entire batch before starting SSH', async () => {
+  const { base, headers, post } = await cloudDirectPanel();
+  const apply = '/api/cloud-direct/apply', restore = '/api/cloud-direct/restore';
+  const body = { ...cloudDirectFixture, aliases: ['test-host'], tools: ['claude'] };
+  const before = children.length;
+  assert.equal((await fetch(base + apply, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body) })).status, 401);
+  for (const fields of [{ aliases: [] }, { aliases: 'test-host' }, { aliases: ['test-host', 'unknown-host'] },
+    { aliases: ['test-host', '@local'] }, { tools: [] }, { tools: 'claude' }, { tools: ['claude', 'unknown-agent'] },
+    { baseUrl: 'http://cloud-magpie.invalid' }, { baseUrl: 'https://test-user@cloud-magpie.invalid' },
+    { baseUrl: 'https://cloud-magpie.invalid/v1?key=x' }, { apiKey: '' }, { apiKey: 'line\nbreak' }, { auth: 'unknown' }]) {
+    const response = await post(apply, { ...body, ...fields });
+    assert.ok([400, 404].includes(response.status), JSON.stringify(fields) + ' returned ' + response.status);
+    assert.ok(!(await response.text()).includes(body.apiKey));
+  }
+  const duplicateCaseHost = { alias: 'TEST-HOST', remotePort: 3425, autoStart: false };
+  app.data().hosts.push(duplicateCaseHost);
+  try {
+    const beforeCaseDuplicate = children.length;
+    const response = await post(apply, { ...body, aliases: ['test-host', 'TEST-HOST'] });
+    assert.equal(response.status, 400, 'aliases are unique without regard to case');
+    assert.equal(children.length, beforeCaseDuplicate, 'case-insensitive duplicates fail before SSH starts');
+  } finally { app.data().hosts.pop(); }
+  assert.equal((await post(restore, { aliases: ['test-host'], tools: [] })).status, 400);
+  for (const route of ['/api/cloud-magpie', '/api/magpie/source', '/api/direct/providers/codex']) {
+    assert.equal((await fetch(base + route, { headers })).status, 404, route);
+  }
+  for (const route of ['/api/cloud-magpie', '/api/cloud-magpie/sync', '/api/magpie/source', '/api/local/native/direct',
+    '/api/hosts/test-host/native/direct', '/api/local/provider-switch']) {
+    assert.equal((await post(route, {})).status, 404, route);
+  }
+  assert.equal(children.length, before, 'failed validation does not start even the first host in the batch');
+});
+
+test('cloud-direct HTTP applies selected Agents over SSH stdin and restores them without a gateway key', async () => {
+  const { base, headers, post } = await cloudDirectPanel();
+  const host = app.getHost('test-host'), original = structuredClone(host);
+  const tools = ['codex', 'claude', 'agy', 'agy-gateway'];
+  const body = { ...cloudDirectFixture, aliases: [host.alias], tools, auth: 'apiKey' };
+  const requests = [];
+  remoteReply = (script, child) => {
+    assert.ok(!JSON.stringify(child.args).includes(body.apiKey));
+    assert.ok(!JSON.stringify(child.options?.env || {}).includes(body.apiKey));
+    if (!script.includes('cloud-direct.py')) {
+      assert.equal(nativeRequest(script).action, 'status');
+      return { out: JSON.stringify({ ok: true, data: {} }) };
+    }
+    const request = cloudDirectRequest(script);
+    requests.push(request);
+    assert.deepEqual(request.tools, tools);
+    if (request.operation === 'apply') {
+      assert.equal(request.baseUrl.replace(/\/$/, ''), body.baseUrl);
+      assert.equal(request.apiKey, body.apiKey);
+      assert.equal(request.auth, 'apiKey');
+      return cloudDirectReply('apply', tools.map(tool => ({ tool, ok: true, data: { applied: true, changed: false } })), 17);
+    }
+    assert.equal(request.operation, 'restore');
+    assert.equal(Object.hasOwn(request, 'apiKey'), false);
+    assert.equal(Object.hasOwn(request, 'baseUrl'), false);
+    assert.ok(!script.includes(body.apiKey));
+    return cloudDirectReply('restore', tools.map(tool => tool === 'agy'
+      ? { tool, ok: true, skipped: true } : { tool, ok: true, data: { restored: true } }));
   };
   try {
-    app.data().settings.codexModel = 'claude-cloud';
-    const response = await fetch(base + '/api/cloud-magpie/sync', { method: 'POST', headers,
-      body: JSON.stringify({ baseUrl: cloudUrl, apiKey: cloudKey }) });
-    assert.equal(response.status, 200);
-    const body = await response.text();
-    assert.ok(!body.includes(cloudKey));
-    const result = JSON.parse(body);
-    assert.equal(result.source.modelCount, 3);
-    assert.equal(result.results[0].ok, true);
-    assert.deepEqual(result.results[0].targets.t3, { ok: true, changed: false, skipped: true, count: 3 });
-    const byTarget = Object.fromEntries(nativeRequests.map(item => [item.syncTarget, item]));
-    assert.equal(byTarget.codex.direct.baseUrl, cloudUrl);
-    assert.equal(byTarget.codex.direct.apiKey, cloudKey);
-    assert.equal(byTarget.codex.model, 'claude-cloud');
-    assert.deepEqual(byTarget.codex.direct.models, ['claude-cloud', 'gemini-cloud', 'omni/gpt-cloud']);
-    assert.deepEqual(byTarget.codex.direct.codexLevels['omni/gpt-cloud'], ['low', 'ultra', 'persistent']);
-    assert.equal(byTarget.claude.direct.baseUrl, 'https://cloud-magpie.invalid');
-    assert.equal(byTarget.opencode.providerName, 'magpie-cloud');
-    assert.equal(byTarget.opencode.provider.options.apiKey, cloudKey);
-    assert.equal(byTarget.agy.gateway.baseUrl, 'https://cloud-magpie.invalid');
-    assert.equal(byTarget.agyGateway.gateway.apiKey, cloudKey);
-    const state = await (await fetch(base + '/api/state', { headers })).text();
-    assert.ok(!state.includes(cloudKey));
-    assert.equal(JSON.parse(state).cloudMagpie.baseUrl, cloudUrl);
-    assert.ok(!fs.readFileSync(path.join(runtime, 'events.jsonl'), 'utf8').includes(cloudKey));
-    const stored = fs.readFileSync(path.join(runtime, 'cloud-magpie.json'), 'utf8');
-    assert.ok(stored.includes(cloudKey), 'credential stays in the private local cloud configuration file');
-    global.fetch = async (url, options) => String(url).startsWith(base) ? previousFetch(url, options) : ({ ok: false, status: 401 });
-    const failed = await fetch(base + '/api/cloud-magpie/sync', { method: 'POST', headers,
-      body: JSON.stringify({ baseUrl: cloudUrl, apiKey: cloudKey }) });
-    assert.equal(failed.status, 401);
-    assert.ok(!(await failed.text()).includes(cloudKey));
-    global.fetch = async (url, options) => String(url).startsWith(base) ? previousFetch(url, options) : ({ ok: false, status: 500 });
-    const catalogFailed = await fetch(base + '/api/cloud-magpie/sync', { method: 'POST', headers,
-      body: JSON.stringify({ baseUrl: cloudUrl, apiKey: cloudKey }) });
-    assert.equal(catalogFailed.status, 502);
-    assert.match(await catalogFailed.text(), /HTTP 500/);
+    const applied = await post('/api/cloud-direct/apply', body);
+    assert.equal(applied.status, 200);
+    const appliedText = await applied.text();
+    const report = JSON.parse(appliedText);
+    assert.equal(report.success, true);
+    assert.equal(report.operation, 'apply');
+    assert.equal(report.results.length, 1);
+    assert.equal(report.results[0].alias, host.alias);
+    assert.equal(report.results[0].success, true);
+    assert.equal(report.results[0].modelCount, 17);
+    assert.deepEqual(report.results[0].results.map(item => [item.tool, item.ok]), tools.map(tool => [tool, true]));
+    assert.equal(report.results[0].daemon, undefined, 'an unchanged Codex configuration is not restarted');
+    const restored = await post('/api/cloud-direct/restore', { aliases: [host.alias], tools });
+    assert.equal(restored.status, 200);
+    const restoredText = await restored.text();
+    const restoreReport = JSON.parse(restoredText);
+    assert.equal(restoreReport.operation, 'restore');
+    assert.equal(restoreReport.success, true);
+    assert.deepEqual(restoreReport.results[0].results.map(item => [item.tool, item.ok]), tools.map(tool => [tool, true]));
+    assert.equal(restoreReport.results[0].results.find(item => item.tool === 'agy').skipped, true);
+    assert.deepEqual(requests.map(request => request.operation), ['apply', 'restore']);
+    for (const value of [appliedText, restoredText, JSON.stringify(app.data()), fs.readFileSync(dataFile, 'utf8'),
+      fs.readFileSync(path.join(runtime, 'events.jsonl'), 'utf8'), await (await fetch(base + '/api/logs', { headers })).text()]) {
+      assert.ok(!value.includes(body.apiKey));
+    }
+    assert.equal(fs.existsSync(path.join(runtime, 'cloud-magpie.json')), false);
   } finally {
-    global.fetch = previousFetch;
+    for (const key of Object.keys(host)) delete host[key]; Object.assign(host, original);
     remoteReply = null;
-    host.cloudMagpieSync = previousCloudSync;
-    app.data().settings = previousSettings;
-    try { fs.unlinkSync(path.join(runtime, 'cloud-magpie.json')); } catch {}
   }
 });
 
-test('switching to cloud Magpie refreshes an active managed Codex daemon automatically', async () => {
-  const base = 'http://127.0.0.1:' + app.server.address().port;
-  const html = await (await fetch(base)).text();
-  const headers = { 'X-Panel-Token': html.match(/const TOKEN = '([a-f0-9]+)'/)[1], 'Content-Type': 'application/json' };
-  const previousFetch = global.fetch;
-  const cloudKey = 'synthetic-cloud-key-for-codex-refresh';
-  const cloudUrl = 'https://cloud-magpie.invalid/v1';
-  const host = app.getHost('test-host');
-  const original = structuredClone(host);
-  const settings = { ...app.data().settings };
-  const actions = [];
-  let codexCatalogChanged = true;
-  global.fetch = async (url, options) => String(url).startsWith(base) ? previousFetch(url, options) : ({ ok: true, json: async () => ({ data: [
-    { id: 'gpt-cloud', reasoning_levels: ['low', 'ultra', 'persistent'] },
-  ] }) });
-  remoteReply = script => {
-    if (script.includes('# MAGPIE_T3_CATALOG_SYNC')) return { out: '{"status":"skipped"}\n' };
-    const batch = script.match(/<<'PANEL_JSON'\n([\s\S]*?)\nPANEL_JSON/);
-    if (batch) {
-      const request = JSON.parse(batch[1]);
-      assert.equal(request.action, 'sync-batch');
-      const results = request.requests.map(item => {
-        actions.push(item.action);
-        const data = item.action === 'opencode-cloud'
-          ? { changed: true, count: 1 }
-          : { applied: true, changed: item.syncTarget === 'codex' ? codexCatalogChanged : true, model: item.model, count: 1,
-            native: { active: true, mode: item.tool === 'codex' || item.tool === 'claude' ? 'direct' : 'gateway',
-              provider: item.tool === 'codex' || item.tool === 'claude' ? 'magpie-cloud' : undefined, model: item.model } };
-        return { ok: true, action: item.action, syncTarget: item.syncTarget, data };
-      });
-      return { out: JSON.stringify({ ok: true, data: { results } }) };
+test('cloud-direct HTTP preserves per-host failures and Agent rollback results without leaking the key', async () => {
+  const { base, headers, post } = await cloudDirectPanel();
+  const hosts = app.data().hosts;
+  const extra = ['cloud-ok', 'cloud-rollback', 'cloud-ssh-failure'].map(alias => ({ alias, remotePort: 3425 }));
+  app.data().hosts = [...hosts, ...extra];
+  const aliases = extra.map(host => host.alias), tools = ['codex', 'claude'];
+  const body = { ...cloudDirectFixture, aliases, tools };
+  const restarts = [];
+  remoteReply = (script, child) => {
+    const alias = child.args.at(-2);
+    if (!script.includes('cloud-direct.py')) {
+      const request = nativeRequest(script);
+      if (request.action === 'daemon-restart') restarts.push(alias);
+      return { out: JSON.stringify({ ok: true, data: {} }) };
+    }
+    const request = cloudDirectRequest(script);
+    assert.equal(request.auth ?? 'bearer', 'bearer');
+    if (alias === 'cloud-ssh-failure') return { err: 'SSH command failed with ' + body.apiKey, code: 255 };
+    if (alias === 'cloud-rollback') return cloudDirectReply('apply', [
+      { tool: 'codex', ok: true, data: { applied: true, changed: true }, rolledBack: true },
+      { tool: 'claude', ok: false, error: 'configuration conflict' },
+    ], 4);
+    assert.equal(alias, 'cloud-ok');
+    return cloudDirectReply('apply', tools.map(tool => ({ tool, ok: true, data: { changed: false } })), 4);
+  };
+  try {
+    const response = await post('/api/cloud-direct/apply', body);
+    assert.equal(response.status, 200);
+    const bodyText = await response.text();
+    assert.ok(!bodyText.includes(body.apiKey));
+    const report = JSON.parse(bodyText);
+    assert.equal(report.success, false);
+    assert.equal(report.operation, 'apply');
+    assert.deepEqual(report.results.map(result => result.alias), aliases);
+    assert.deepEqual(report.results.map(result => result.success), [true, false, false]);
+    assert.equal(report.results[1].results[0].rolledBack, true);
+    assert.match(report.results[1].results[1].error, /configuration conflict/);
+    assert.ok(report.results[2].error);
+    assert.deepEqual(restarts, [], 'unchanged and rolled-back Codex configurations do not trigger daemon refresh');
+    assert.ok(!(await (await fetch(base + '/api/logs', { headers })).text()).includes(body.apiKey));
+    assert.ok(!fs.readFileSync(path.join(runtime, 'events.jsonl'), 'utf8').includes(body.apiKey));
+  } finally { app.data().hosts = hosts; remoteReply = null; }
+});
+
+test('cloud-direct HTTP limits SSH concurrency to three and shares the host operation lock', async () => {
+  const { post } = await cloudDirectPanel();
+  const hosts = app.data().hosts;
+  const selected = Array.from({ length: 5 }, (_, i) => ({ alias: 'cloud-parallel-' + i, remotePort: 3425 }));
+  app.data().hosts = [...hosts, ...selected];
+  const body = { ...cloudDirectFixture, aliases: selected.map(host => host.alias), tools: ['claude'] };
+  let running = 0, peak = 0, firstAlias;
+  let signalStarted, release;
+  const started = new Promise(resolve => { signalStarted = resolve; });
+  const hold = new Promise(resolve => { release = resolve; });
+  const seen = [];
+  remoteReply = async (script, child) => {
+    if (!script.includes('cloud-direct.py')) {
+      assert.equal(nativeRequest(script).action, 'status');
+      return { out: JSON.stringify({ ok: true, data: {} }) };
+    }
+    const request = cloudDirectRequest(script);
+    const alias = child.args.at(-2);
+    seen.push(alias);
+    peak = Math.max(peak, ++running);
+    if (!firstAlias) { firstAlias = alias; signalStarted(); }
+    if (request.operation === 'apply') await hold;
+    running--;
+    return cloudDirectReply(request.operation, [{ tool: 'claude', ok: true, data: { changed: false } }], 1);
+  };
+  const pending = post('/api/cloud-direct/apply', body);
+  try {
+    await Promise.race([started, pending.then(() => assert.fail('cloud-direct finished without starting an SSH worker'))]);
+    const update = await post('/api/hosts/' + firstAlias + '/update', { remotePort: 3426 });
+    assert.equal(update.status, 409);
+    const overlapping = await post('/api/cloud-direct/restore', { aliases: [firstAlias], tools: ['claude'] });
+    if (overlapping.status === 200) assert.equal((await overlapping.json()).results[0].success, false);
+    else assert.equal(overlapping.status, 409);
+    assert.equal(seen.filter(alias => alias === firstAlias).length, 1);
+    assert.equal(peak, 3);
+    release();
+    const report = await (await pending).json();
+    assert.equal(report.success, true);
+    assert.deepEqual(seen.slice().sort(), body.aliases.slice().sort());
+    assert.equal((await post('/api/hosts/' + firstAlias + '/update', { remotePort: 3426 })).status, 200);
+  } finally {
+    release();
+    await pending;
+    app.data().hosts = hosts;
+    remoteReply = null;
+  }
+});
+
+test('cloud-direct HTTP safely refreshes changed Codex and reports a deferred refresh', async () => {
+  const { post } = await cloudDirectPanel();
+  const hosts = app.data().hosts;
+  const selected = ['cloud-daemon-ok', 'cloud-daemon-busy', 'cloud-daemon-old', 'cloud-daemon-fail']
+    .map(alias => ({ alias, remotePort: 3425 }));
+  app.data().hosts = [...hosts, ...selected];
+  const body = { ...cloudDirectFixture, aliases: selected.map(host => host.alias), tools: ['codex'] };
+  const daemonRequests = [];
+  remoteReply = (script, child) => {
+    if (script.includes('cloud-direct.py')) {
+      const request = cloudDirectRequest(script);
+      assert.equal(request.operation, 'apply');
+      return cloudDirectReply('apply', [{ tool: 'codex', ok: true, data: { applied: true, changed: true,
+        native: { active: true, mode: 'direct', provider: 'magpie-cloud' } } }], 6);
     }
     const request = nativeRequest(script);
-    actions.push(request.action);
-    if (request.action === 'daemon-restart') {
-      return { out: JSON.stringify({ ok: true, data: { restarted: true, verified: true, modelCount: 1, appServerVersion: 'synthetic' } }) };
-    }
-    const data = request.action === 'opencode-cloud'
-      ? { changed: true, count: 1 }
-      : { applied: true, changed: true, model: request.model, count: 1,
-        native: { active: true, mode: request.tool === 'codex' || request.tool === 'claude' ? 'direct' : 'gateway',
-          provider: request.tool === 'codex' || request.tool === 'claude' ? 'magpie-cloud' : undefined, model: request.model } };
-    return { out: JSON.stringify({ ok: true, data }) };
+    const alias = child.args.at(-2);
+    if (request.action === 'status') return { out: JSON.stringify({ ok: true, data: { codex: { active: true, mode: 'direct' } } }) };
+    assert.equal(request.action, 'daemon-restart', 'refresh must not replace the cloud catalog with a local catalog');
+    assert.equal(request.automatic, true);
+    assert.equal(request.force, false, 'active user work must never be forcibly interrupted');
+    daemonRequests.push(alias);
+    const result = alias === 'cloud-daemon-busy' ? { ok: true, data: { deferred: true, activeThreads: 1 } }
+      : alias === 'cloud-daemon-old' ? { ok: false, errorCode: 'daemon-unsupported' }
+        : alias === 'cloud-daemon-fail' ? { ok: false, error: 'daemon did not respond' }
+          : { ok: true, data: { restarted: true, verified: true, modelCount: 6 } };
+    return { out: JSON.stringify(result) };
   };
   try {
-    Object.assign(app.data().settings, { magpieSource: 'local', autoSyncMagpie: false });
-    host.native = { codex: { active: true, mode: 'direct', provider: 'magpie-cloud', model: 'gpt-cloud' } };
-    const response = await fetch(base + '/api/magpie/source', { method: 'POST', headers,
-      body: JSON.stringify({ source: 'cloud', baseUrl: cloudUrl, apiKey: cloudKey, auth: 'bearer' }) });
+    const response = await post('/api/cloud-direct/apply', body);
     assert.equal(response.status, 200);
-    await new Promise(resolve => setTimeout(resolve, 1800));
-    assert.ok(actions.includes('daemon-restart'));
-    assert.equal(host.codexCatalogPending, false);
-    const restarts = actions.filter(action => action === 'daemon-restart').length;
-    codexCatalogChanged = false;
-    const unchanged = await app.syncCloudMagpie({ baseUrl: cloudUrl, auth: 'bearer', apiKey: cloudKey }, 'auto');
-    assert.equal(unchanged.results[0].targets.codex.changed, false);
-    assert.equal(actions.filter(action => action === 'daemon-restart').length, restarts);
-  } finally {
-    for (const key of Object.keys(host)) delete host[key]; Object.assign(host, original);
-    app.data().settings = settings;
-    global.fetch = previousFetch;
-    remoteReply = null;
-    try { fs.unlinkSync(path.join(runtime, 'cloud-magpie.json')); } catch {}
-  }
-});
-
-test('cloud sync skips standalone agy when the shared Antigravity gateway is already active', async () => {
-  const base = 'http://127.0.0.1:' + app.server.address().port;
-  const html = await (await fetch(base)).text();
-  const headers = { 'X-Panel-Token': html.match(/const TOKEN = '([a-f0-9]+)'/)[1], 'Content-Type': 'application/json' };
-  const previousFetch = global.fetch;
-  const cloudKey = 'synthetic-cloud-key-for-shared-gateway';
-  const cloudUrl = 'https://cloud-magpie.invalid/v1';
-  const host = app.getHost('test-host');
-  const original = structuredClone(host);
-  let nativeRequests = [];
-  host.lastCheck = { tools: { agy: true } };
-  host.native = { 'agy-gateway': { active: true } };
-  global.fetch = async url => String(url).startsWith(base) ? previousFetch(url) : ({ ok: true, json: async () => ({ data: [{ id: 'gemini-cloud' }] }) });
-  remoteReply = script => {
-    if (script.includes('# MAGPIE_T3_CATALOG_SYNC')) return { out: '{"status":"skipped"}\n' };
-    const match = script.match(/<<'PANEL_JSON'\n([\s\S]*?)\nPANEL_JSON/);
-    assert.ok(match, 'cloud credentials are sent over SSH stdin');
-    const request = JSON.parse(match[1]);
-    nativeRequests = request.requests;
-    assert.equal(request.action, 'sync-batch');
-    return { out: JSON.stringify({ ok: true, data: { results: request.requests.map(item => ({ ok: true,
-      action: item.action, syncTarget: item.syncTarget,
-      data: item.syncTarget === 'opencode' ? { changed: false, count: 1 } :
-        { applied: true, changed: false, model: item.model, count: 1,
-          native: { active: true, mode: item.tool === 'codex' || item.tool === 'claude' ? 'direct' : 'gateway', model: item.model } },
-    })) } }) };
-  };
-  try {
-    const result = await app.syncCloudMagpie({ baseUrl: cloudUrl, auth: 'bearer', apiKey: cloudKey });
-    assert.equal(result.results[0].targets.agy.skipped, true);
-    assert.equal(result.results[0].targets.agy.reason, 'the Antigravity shared gateway is already active');
-    assert.equal(nativeRequests.some(item => item.syncTarget === 'agy'), false);
-    assert.equal(result.results[0].targets.agyGateway.ok, true);
-    assert.equal(result.results[0].ok, true, JSON.stringify(result.results[0]));
-  } finally {
-    global.fetch = previousFetch;
-    remoteReply = null;
-    for (const key of Object.keys(host)) delete host[key]; Object.assign(host, original);
-    try { fs.unlinkSync(path.join(runtime, 'cloud-magpie.json')); } catch {}
-  }
+    const report = await response.json();
+    assert.equal(report.success, true, 'daemon refresh is separate from application of the Agent config');
+    assert.deepEqual(report.results.map(result => result.daemon?.status), ['done', 'waiting', 'unsupported', 'failed']);
+    assert.equal(report.results[1].daemon.params?.activeThreads, 1);
+    assert.deepEqual(daemonRequests.slice().sort(), body.aliases.slice().sort());
+    assert.equal(selected[0].codexCatalogPending, false);
+    assert.equal(selected[1].codexCatalogPending, true);
+  } finally { app.data().hosts = hosts; remoteReply = null; }
 });

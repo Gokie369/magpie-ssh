@@ -2240,8 +2240,7 @@ test('cloud Magpie verifies credentials, syncs protocol configs to every Agent a
     assert.equal(options.headers.Authorization, 'Bearer ' + cloudKey);
     if (String(url).includes('?client_version=')) return { ok: true, json: async () => ({ models: [
       { slug: 'gpt-cloud', supported_reasoning_levels: [{ effort: 'low' }, { effort: 'ultra' }, { effort: 'persistent' }] },
-      { slug: 'claude-cloud', supported_reasoning_levels: [{ effort: 'high' }] },
-      { slug: 'gemini-cloud' },
+      { slug: 'codex-only-extra', supported_reasoning_levels: [{ effort: 'high' }] },
     ] }) };
     return { ok: true, json: async () => ({ data: [
       { id: 'gpt-cloud', reasoning_levels: ['low', 'high'], context_length: 128000, max_output_tokens: 16000 },

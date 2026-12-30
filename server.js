@@ -910,10 +910,10 @@ async function probeCloudMagpie(value) {
     catalogHash: hashText(JSON.stringify(sorted)), fingerprint, updatedAt: Date.now() };
 }
 
-// Cloud Magpie exposes the same versioned Codex catalog as the local gateway
-// when it supports the Codex client query. The ordinary inventory remains the
-// fallback for older deployments, while a mismatched versioned inventory is
-// rejected instead of silently dropping model capabilities.
+// Cloud Magpie may expose a Codex-specific subset or use aliases in the
+// versioned client query. The ordinary inventory remains authoritative for the
+// model IDs used by every Agent, while matching Codex entries only enrich those
+// models with version-specific capabilities.
 async function enrichCloudCodexCatalog(value) {
   const version = '0.180.0';
   let response;
@@ -928,15 +928,17 @@ async function enrichCloudCodexCatalog(value) {
   let body;
   try { body = await response.json(); } catch { return value; }
   if (!Array.isArray(body?.models)) return value;
-  const versioned = body.models.map(item => {
-    if (!item || typeof item !== 'object') return null;
-    const id = item.slug || item.id || item.name;
-    return typeof id === 'string' ? { ...item, id } : null;
-  }).filter(item => item && MODEL_RE.test(item.id));
-  const ids = new Set(versioned.map(item => item.id));
-  if (!versioned.length || ids.size !== versioned.length || ids.size !== value.models.length || !value.models.every(id => ids.has(id))) {
-    throw httpError(502, 'cloudMagpieCatalogFailed', { detail: M('cloudMagpieCatalogMismatch') });
+  const baseIds = new Set(value.models);
+  const versionedById = new Map();
+  for (const item of body.models) {
+    const raw = typeof item === 'string' ? { id: item } : item;
+    if (!raw || typeof raw !== 'object') continue;
+    const candidates = [raw.id, raw.slug, raw.name].filter(id => typeof id === 'string' && MODEL_RE.test(id));
+    const id = candidates.find(candidate => baseIds.has(candidate));
+    if (id && !versionedById.has(id)) versionedById.set(id, { ...raw, id });
   }
+  const versioned = [...versionedById.values()];
+  if (!versioned.length) return value;
   const liveModels = { ...value.liveModels };
   for (const item of versioned) {
     const current = liveModels[item.id] || { id: item.id, display_name: item.id };

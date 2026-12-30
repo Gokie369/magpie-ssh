@@ -144,6 +144,19 @@ Choose **Apply source and sync** after changing the selector. Cloud mode verifie
 
 Use a base URL such as `https://magpie.example.com/v1`. The panel adds the protocol paths itself. Leave query parameters, credentials, `/models`, `/responses`, `/messages` and `/v1beta` out of the base URL. Cloud Magpie needs one gateway key with OpenAI Responses, Anthropic Messages and Gemini `/v1beta` compatibility. The panel sends it as `Authorization: Bearer <gateway key>`.
 
+### Step-by-step cloud switching
+
+1. Start the panel locally. On Windows, double-click `start.bat`, or run `npm start` in the project directory.
+2. Add and check each remote SSH server on the **Servers** page. Cloud mode sends model requests directly to the cloud endpoint, while the panel still uses SSH to write Agent configuration and synchronize model catalogs on the remote servers.
+3. Open **Config sync** and choose **Cloud Magpie · direct remote access** in the source selector. The Base URL and gateway key fields will appear.
+4. Enter the Base URL and gateway key supplied by the cloud Magpie deployment. The Base URL may include `/v1`, for example `https://magpie.example.com/v1`. Do not put the key in the URL or append `/models`, `/responses`, `/messages` or `/v1beta`.
+5. Click **Apply source and sync** and confirm. The panel probes `/v1/models`, attempts the versioned Codex catalog, and then synchronizes Codex, Claude Code, OpenCode, agy, the Antigravity shared gateway, and T3 Antigravity when the project launcher is configured.
+6. Review the per-server and per-Agent results in the sync details. Retry a failed target by itself when needed. The Codex background refresh is scheduled automatically. Reopen the model selector in an already open Codex TUI or VS Code window to load the new catalog.
+
+Cloud mode uses manual synchronization. When the cloud catalog changes, click **Sync all** or apply the source again. The local Magpie process and local file checks stay inactive in cloud mode.
+
+To return to local Magpie, choose **Local Magpie · SSH reverse tunnel** in the same selector and click **Apply source and sync**. The panel verifies local Magpie and moves panel-managed Agent endpoints back to the SSH tunnel. Existing login state, third-party direct providers and unrelated settings are retained. Local mode then supports the **Trigger** and **Check interval** policies in Settings.
+
 Cloud mode is manual. It stops the local Magpie file watcher and polling loop, so the panel does not repeatedly inspect the local gateway while remote Agents are using the cloud source. Press **Sync all** or apply the source again after a cloud model change. A successful sync schedules a verified refresh of each active managed Codex daemon. If Codex is busy, the refresh waits and retries.
 
 Switching back to local first checks that the local Magpie is reachable, then migrates the Agents managed by this panel back to the SSH tunnel. The panel preserves original login state, third-party direct providers and unrelated Agent settings. A local sync can then use trigger mode or check mode.

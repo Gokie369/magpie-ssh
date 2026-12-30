@@ -144,6 +144,19 @@ Codex/Claude 接入都会先按字节保存一份固定原始快照，不会反�
 
 基础地址可以填写 `https://magpie.example.com/v1`。协议路径由面板自动补齐。地址中不要加入查询参数、凭据、`/models`、`/responses`、`/messages` 或 `/v1beta`。云端 Magpie 只需要同一把网关 Key，并支持 OpenAI Responses、Anthropic Messages 和 Gemini `/v1beta`。面板会用 `Authorization: Bearer <网关 Key>` 访问这些协议。
 
+### 具体切换步骤
+
+1. 在本机启动面板。Windows 可以双击 `start.bat`，也可以在项目目录执行 `npm start`。
+2. 先在“服务器”页面添加并检查远端 SSH 服务器。云端模式不再通过 SSH 反向隧道承载模型请求，但面板仍需要 SSH 连接远端服务器来写入 Agent 配置和同步模型目录。
+3. 打开“配置同步”，在“Magpie 模型来源”中选择“云端 Magpie · 远程直连”。选择后会显示 Base URL 和网关 Key 输入框。
+4. 填写云端 Magpie 提供的 Base URL 和网关 Key。Base URL 可以带 `/v1`，例如 `https://magpie.example.com/v1`。不要把 Key 拼进 URL，也不要填写 `/models`、`/responses`、`/messages` 或 `/v1beta`。
+5. 点击“应用来源并同步”，确认提示。面板会先请求云端 `/v1/models`，再读取可用的 Codex 目录，随后通过 SSH 将配置同步到远端 Codex、Claude Code、OpenCode、agy、Antigravity 共享网关，以及已配置本项目启动器的 T3 Antigravity。
+6. 在同步详情中查看每台服务器的每个 Agent。显示失败的目标可以单独点击重试，不需要重新覆盖已经成功的目标。Codex 后台会自动安排刷新，已经打开的 Codex TUI 或 VS Code 窗口需要重新打开模型选择器才能看到新目录。
+
+云端模式默认采用手动同步。云端模型目录变化后，在“配置同步”页面点击“同步全部”，或者再次应用来源即可。这不会启动本机 Magpie，也不会检查本机 Magpie 文件。
+
+要切回本地 Magpie，在同一个来源选择框中改为“本地 Magpie · SSH 反向隧道”，点击“应用来源并同步”并确认。面板会先检查本机 Magpie，再把面板管理的 Agent 地址迁回 SSH 隧道。原有登录态、第三方直连 provider 和其他无关配置会保留。切回本地后可以在“设置”中选择“触发机制”或“检查模式”。
+
 云端模式采用手动同步。进入云端模式后，本机 Magpie 的文件监听和检查循环会停止，面板不会在远端使用云端来源时反复检查本机网关。云端模型发生变化时，点击“同步全部”或再次应用来源即可。同步成功后，已接入且正在运行的 Codex 后台会自动安排验证刷新。Codex 正在执行任务时会等待并重试。
 
 切回本地时，面板先检查本机 Magpie 是否可用，再把本项目管理的 Agent 从云端配置迁回 SSH 隧道。原始登录态、第三方直连 provider 和其他无关设置会保留。切回后可以继续使用“触发机制”或“检查模式”进行本地同步。

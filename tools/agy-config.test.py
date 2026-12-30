@@ -339,11 +339,17 @@ class AgyTests(unittest.TestCase):
 
 class CliDiscoveryTests(unittest.TestCase):
     def test_missing_cli_and_environment_override_are_actionable_and_do_not_expose_keys(self):
-        for stdout, code, message in (('', 4, '--settings support'), ('AGY_GATEWAY_OVERRIDE\n', 3, 'overrides agy')):
+        for stdout, code, message in (('', 4, 'not installed'), ('AGY_GATEWAY_OVERRIDE\n', 3, 'overrides agy')):
             result = type('Result', (), {'stdout': stdout, 'stderr': '', 'returncode': code})()
             with tempfile.TemporaryDirectory() as home, patch.object(agy.subprocess, 'run', return_value=result):
                 with self.assertRaisesRegex(ValueError, message):
                     agy.check_cli(Path(home))
+
+    def test_installed_cli_without_settings_support_reports_update_requirement(self):
+        result = type('Result', (), {'stdout': 'usage: agy [options]', 'stderr': '', 'returncode': 0})()
+        with tempfile.TemporaryDirectory() as home, patch.object(agy.subprocess, 'run', return_value=result):
+            with self.assertRaisesRegex(ValueError, 'update agy'):
+                agy.check_cli(Path(home))
 
     def test_desktop_shared_gateway_is_not_overwritten(self):
         result = type('Result', (), {'stdout': '--settings', 'stderr': '', 'returncode': 0})()

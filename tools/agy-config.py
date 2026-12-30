@@ -280,8 +280,10 @@ agy --help
 '''], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20)
     if 'AGY_GATEWAY_OVERRIDE' in result.stdout:
         raise ValueError('AGY_LLM_GATEWAY_URL overrides agy; remove the conflicting gateway before connecting')
+    if result.returncode == 4:
+        raise ValueError('Antigravity CLI (agy) is not installed or is not available in the login shell PATH')
     if result.returncode or '--settings' not in result.stdout + result.stderr:
-        raise ValueError('Antigravity CLI (agy) with --settings support is required on this server')
+        raise ValueError('Installed Antigravity CLI (agy) must support --settings; update agy before connecting')
     shared = obj(read(path_at(home, '.gemini/config/config.json')))
     if not cloud and isinstance(shared.get('gateway'), dict) and shared['gateway'].get('enabled'):
         raise ValueError('Antigravity shared gateway is enabled; disconnect it before using the separate agy configuration')

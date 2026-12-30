@@ -551,7 +551,8 @@ def run(request):
     tools = requested_tools(request.get("tools"))
     home = request.get("home")
     if not isinstance(home, str) or not home:
-        home = None
+        home = os.path.expanduser("~")
+    home = str(Path(home).expanduser().resolve())
     native = load_native()
     if operation == "restore":
         results = run_agents(native, home, tools, operation, None, request)

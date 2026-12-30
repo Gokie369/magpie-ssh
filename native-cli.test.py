@@ -1354,6 +1354,15 @@ class CloudDirectConfigurationTests(unittest.TestCase):
             build_opener.assert_not_called()
         return json.loads(stdout.getvalue())
 
+    def test_missing_home_uses_remote_user_home_for_t3_bridge_checks(self):
+        opener = self.opener()
+        with patch.object(cloud.os.path, 'expanduser', return_value=str(self.home)):
+            result = self.call(opener, tools=['agy'])
+        self.assertTrue(result['ok'], result)
+        self.assertTrue(result['data']['success'], result)
+        self.assertEqual(result['data']['results'][0]['tool'], 'agy')
+        self.assertFalse(result['data']['results'][0]['data']['t3Bridge']['managed'])
+
     def test_all_agents_receive_one_complete_catalog_and_keep_fixed_original_snapshots(self):
         originals = {
             '.codex/config.toml': b'# Original Codex\nmodel = "native-codex"\n',

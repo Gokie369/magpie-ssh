@@ -140,6 +140,8 @@ Codex and Claude integrations save one fixed snapshot of the original bytes befo
 
 The **Cloud direct** page configures selected Agents on selected SSH servers to call a cloud Magpie deployment directly. SSH is used only to deliver the configuration and model catalog. After the change, Codex, Claude Code, Antigravity CLI and the Antigravity shared gateway send model requests to the cloud Base URL without the local reverse tunnel.
 
+When Antigravity CLI is selected, the remote login shell must find an `agy` executable that supports `--settings`. If the command is missing or too old, the selected Agents on that server are rolled back as one transaction. The Antigravity shared gateway does not depend on the `agy` CLI.
+
 The page reads /v1/models before writing anything. It accepts both data and models catalog shapes, follows bounded pagination, merges the optional Codex versioned catalog, and keeps the complete model ID set consistent across the selected Agents. Codex metadata includes context limits, output limits, reasoning levels such as ultra and persistent when the cloud catalog publishes them, service tiers and supported capabilities. Claude Code receives the same complete catalog in its model cache.
 
 ### Apply cloud direct access

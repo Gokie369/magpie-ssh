@@ -140,6 +140,8 @@ Codex/Claude 接入都会先按字节保存一份固定原始快照，不会反�
 
 侧栏中的**云端直连**页面可以把选定服务器上的 Codex、Claude Code、Antigravity CLI 和 Antigravity 共享网关配置为直接调用云端 Magpie。SSH 只负责把配置和模型目录写入远端。应用完成后，Agent 通过云端 Base URL 请求模型，不需要本地 SSH 反向隧道。
 
+勾选 Antigravity CLI 时，远端登录 shell 的 PATH 中必须有支持 `--settings` 的 `agy`。如果缺少该命令或版本不支持，当前服务器所选 Agent 会作为一个事务回滚。Antigravity 共享网关不依赖 `agy` CLI。
+
 面板在写入前会读取 /v1/models。它兼容 data 和 models 两种返回格式，限制分页规模，并合并可选的 Codex 版本化目录。选定的 Agent 会使用同一份完整模型 ID 集合。Codex 会接收上下文上限、输出上限、ultra 和 persistent 等推理档位、服务等级和能力字段，只要云端目录发布了这些字段。Claude Code 也会使用同一份完整目录更新模型缓存。
 
 ### 应用云端直连

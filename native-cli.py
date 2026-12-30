@@ -1268,7 +1268,32 @@ def dispatch(request, home=None):
                 direct.get("codexLevels"), direct.get("codexCapabilities"), "magpie-cloud-models.json")
             direct_codex_catalog_changed = previous_cloud_catalog != read_bytes(cloud_catalog)
         if tool == "claude" and direct.get("syncClaudeCatalog"):
-            direct_claude_models = discover_direct_claude_models(direct)
+            # cloud-direct.py has already read and validated the complete
+            # catalog. Reuse it so Claude, Codex and Antigravity all receive
+            # the same model set. The fallback keeps the older direct API
+            # compatible when a caller does not provide the catalog.
+            supplied = direct.get("claudeModels")
+            if supplied is not None:
+                if (not isinstance(supplied, list) or len(supplied) > 10000):
+                    raise ValueError("Invalid Claude direct model catalog")
+                direct_claude_models = []
+                seen_claude = set()
+                for item in supplied:
+                    if not isinstance(item, dict):
+                        raise ValueError("Invalid Claude direct model entry")
+                    model_id = item.get("id") or item.get("name")
+                    if not isinstance(model_id, str) or not MODEL.fullmatch(model_id) or model_id in seen_claude:
+                        raise ValueError("Invalid or duplicate Claude direct model ID")
+                    seen_claude.add(model_id)
+                    entry = {"id": model_id}
+                    for key in ("display_name", "description"):
+                        if isinstance(item.get(key), str) and item[key]:
+                            entry[key] = item[key]
+                    direct_claude_models.append(entry)
+                if not direct_claude_models:
+                    raise ValueError("Claude direct model catalog is empty")
+            else:
+                direct_claude_models = discover_direct_claude_models(direct)
             claude_ids = [item["id"] for item in direct_claude_models]
             if model not in claude_ids:
                 model = next((item for item in claude_ids if re.search(r"claude|anthropic", item, re.I)), claude_ids[0])

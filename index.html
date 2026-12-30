@@ -1586,14 +1586,23 @@ $('addBtn').onclick = () => act('add', async () => {
 });
 $('saveSettings').onclick = () => {
   const bypassChanged = !!state && $('sBypass').checked !== !!state.settings.claudeBypass;
-  act('settings', () => api('POST', '/api/settings', {
+  const modelChanged = !!state && ['codexModel', 'claudeModel', 'agyModel'].some(key => $(key === 'codexModel' ? 'sCodexModel' : key === 'claudeModel' ? 'sClaudeModel' : 'sAgyModel').value.trim() !== (state.settings[key] || ''));
+  const body = {
     localPort: Number($('sLocalPort').value), testModel: $('sTestModel').value, codexModel: $('sCodexModel').value,
     claudeModel: $('sClaudeModel').value, magpieExe: $('sMagpieExe').value,
     agyModel: $('sAgyModel').value,
     magpieSyncMode: $('sSyncMode').value,
     magpiePollIntervalSeconds: Number($('sPollInterval').value),
     autoSyncMagpie: $('sAutoSync').checked, claudeBypass: $('sBypass').checked,
-  }), () => t(bypassChanged ? 'settingsSavedBypass' : 'settingsSaved'));
+  };
+  act('settings', async () => {
+    await api('POST', '/api/settings', body);
+    if (!modelChanged || !state.hosts.length) return;
+    const result = await api('POST', '/api/sync/all');
+    const total = (result.results || []).length;
+    const ok = (result.results || []).filter(item => item.ok).length;
+    if (ok < total) throw new Error(t('modelSyncPartial', { ok, total }));
+  }, () => t(modelChanged && state.hosts.length ? 'settingsSavedAndSynced' : bypassChanged ? 'settingsSavedBypass' : 'settingsSaved'));
 };
 $('keyCancel').onclick = () => $('keyDialog').close();
 $('keyDialog').addEventListener('close', () => { $('keyPassword').value = ''; });

@@ -197,7 +197,7 @@ def force_stop(home, target, grace=3, kill_wait=3):
             os.close(descriptor)
 
 
-def model_ids(rpc, expected_levels=None):
+def model_ids(rpc, expected_levels=None, capabilities=None):
     ids, cursors = set(), set()
     params = {"limit": 200, "includeHidden": True}
     for _ in range(100):
@@ -214,6 +214,16 @@ def model_ids(rpc, expected_levels=None):
                     raise RuntimeError("Daemon did not report reasoning efforts for " + model)
                 if {level.get("reasoningEffort") for level in reported} != expected_levels[model]:
                     raise RuntimeError("Daemon reasoning effort mismatch for " + model)
+            # Older clients omit some fields. Check every capability the
+            # running client does expose, including explicit empty lists.
+            for key, value in (capabilities or {}).get(model, {}).items():
+                if key not in item:
+                    continue
+                actual = item[key]
+                if key == 'serviceTiers':
+                    actual = [t.get('id') for t in actual or [] if isinstance(t, dict)]
+                if actual != value:
+                    raise RuntimeError('Daemon %s mismatch for %s' % (key, model))
             ids.add(model)
         cursor = result.get("nextCursor")
         if not cursor:
@@ -270,7 +280,7 @@ def active_threads(home, timeout=5):
         return None
 
 
-def catalog_ids(home, parsed, levels=None):
+def catalog_ids(home, parsed, levels=None, capabilities=None):
     expected_path = parsed.get("model_catalog_json")
     if not expected_path:
         return None
@@ -285,6 +295,13 @@ def catalog_ids(home, parsed, levels=None):
             hints = item.get('supported_reasoning_levels')
             if isinstance(hints, list):
                 levels[item['slug']] = {level['effort'] for level in hints}
+            if capabilities is not None:
+                fields = {'input_modalities': 'inputModalities', 'multi_agent_version': 'multiAgentVersion',
+                          'default_reasoning_level': 'defaultReasoningEffort'}
+                expected = {dest: item[key] for key, dest in fields.items() if item.get(key) is not None}
+                if isinstance(item.get('service_tiers'), list):
+                    expected['serviceTiers'] = [t['id'] for t in item['service_tiers']]
+                capabilities[item['slug']] = expected
     return {item["slug"] for item in entries}
 
 
@@ -296,9 +313,9 @@ def verify(home, parsed):
                 raise RuntimeError("Daemon has not loaded the selected configuration (%s)" % key)
         if not parsed.get("model_catalog_json") and config.get("model_catalog_json"):
             raise RuntimeError("Daemon still references a removed model catalog")
-        levels = {}
-        expected = catalog_ids(home, parsed, levels)
-        models = model_ids(rpc, levels)
+        levels, capabilities = {}, {}
+        expected = catalog_ids(home, parsed, levels, capabilities)
+        models = model_ids(rpc, levels, capabilities)
     matched = None
     if expected is not None:
         if expected != models:

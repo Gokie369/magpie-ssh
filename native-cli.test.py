@@ -12,6 +12,139 @@ native = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(native)
 
 
+class DirectTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.home = directory.name
+        self.key = 'test-only-direct-credential'
+
+    def call(self, tool, action='apply', **settings):
+        request = {'action': action, 'tool': tool}
+        if action == 'apply':
+            request.update(model='model-x', direct={'provider': 'vendor', 'baseUrl': 'https://vendor.invalid/v1',
+                           'apiKey': self.key, 'auth': 'bearer'})
+        result = native.dispatch(dict(request, **settings), self.home)
+        self.assertNotIn(self.key, json.dumps(result))
+        return result
+
+    def test_codex_direct_ignores_old_gateway_and_catalog_even_during_batch_sync(self):
+        directory = Path(self.home) / 'custom home'
+        file = directory / 'config.toml'
+        original = b'''# Keep this note
+model_provider = "magpie"
+openai_base_url = "http://127.0.0.1:3425/v1"
+model_catalog_json = "magpie-models.json"
+model = "vendor/old"
+[model_providers.magpie]
+name = "magpie"
+base_url = "http://127.0.0.1:3425/v1"
+http_headers = { old = "gateway" }
+'''
+        native.atomic_write(file, original)
+        with patch.object(native, 'codex_catalog', side_effect=AssertionError('unexpected catalog access')):
+            result = self.call('codex', codexHome=str(directory))
+            self.assertEqual(result['native']['mode'], 'direct')
+            self.assertIsNone(result['port'])
+            cfg = native.toml.loads(file.read_text())
+            self.assertNotIn('model_catalog_json', cfg)
+            self.assertNotIn('openai_base_url', cfg)
+            self.assertEqual(cfg['model'], 'model-x')
+            self.assertEqual(cfg['model_providers'][cfg['model_provider']], {
+                'name': 'vendor', 'base_url': 'https://vendor.invalid/v1', 'wire_api': 'responses',
+                'requires_openai_auth': False, 'experimental_bearer_token': self.key})
+            self.assertFalse((Path(self.home) / '.codex/config.toml').exists())
+            before = file.read_bytes()
+            self.assertTrue(self.call('codex', 'catalog', codexHome=str(directory))['skipped'])
+            self.assertEqual(file.read_bytes(), before)
+            self.assertEqual(Path(result['backup']).read_bytes(), original)
+            self.assertNotIn(self.key, Path(result['backup']).with_name('codex.json').read_text())
+            self.call('codex', 'restore', codexHome=str(directory))
+            self.assertEqual(file.read_bytes(), original)
+
+    def test_cloud_codex_direct_registers_every_model_in_its_separate_catalog_and_restores(self):
+        directory = Path(self.home) / 'cloud home'
+        file = directory / 'config.toml'
+        original = b'model = "old"\nmodel_provider = "OpenAI"\n'
+        native.atomic_write(file, original)
+        template = type('Result', (), {'stdout': json.dumps({'models': [{
+            'slug': 'template', 'supported_reasoning_levels': [{'effort': 'low'}, {'effort': 'high'}]}]})})()
+        direct = {'provider': 'magpie-cloud', 'baseUrl': 'https://magpie.invalid/v1', 'apiKey': self.key,
+                  'auth': 'apiKey', 'models': ['gpt-cloud', 'claude-cloud'],
+                  'metadata': {'gpt-cloud': {'variants': {'high': {'reasoningEffort': 'high'}}}}}
+        with patch.object(native.subprocess, 'run', return_value=template):
+            result = native.dispatch({'action': 'apply', 'tool': 'codex', 'model': 'gpt-cloud',
+                                      'direct': direct, 'codexHome': str(directory)}, self.home)
+        config = native.toml.loads(file.read_text())
+        self.assertEqual(config['model_catalog_json'], str(directory / 'magpie-cloud-models.json'))
+        self.assertEqual(config['model_providers']['panel_direct']['http_headers'], {'x-api-key': self.key})
+        self.assertEqual([item['slug'] for item in json.loads((directory / 'magpie-cloud-models.json').read_text())['models']],
+                         ['gpt-cloud', 'claude-cloud'])
+        self.assertNotIn(self.key, json.dumps(result))
+        native.dispatch({'action': 'restore', 'tool': 'codex', 'codexHome': str(directory)}, self.home)
+        self.assertEqual(file.read_bytes(), original)
+
+    def test_claude_direct_switch_auth_sync_and_restore(self):
+        file = Path(self.home) / '.claude/settings.json'
+        original = {'model': 'old', 'apiKeyHelper': 'old-helper', 'permissions': {'allow': ['Read']}, 'env': {
+            'ANTHROPIC_AUTH_TOKEN': 'magpie', 'ANTHROPIC_DEFAULT_OPUS_MODEL': 'old/alias', 'OTHER': 'keep',
+            'CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY': '1', 'ANTHROPIC_CUSTOM_HEADERS': 'old'}}
+        raw = json.dumps(original).encode()
+        native.atomic_write(file, raw)
+        self.call('claude')
+        self.assertEqual(json.loads(file.read_bytes())['env']['ANTHROPIC_AUTH_TOKEN'], self.key)
+        self.call('claude', direct={'baseUrl': 'https://vendor.invalid', 'provider': 'other',
+                                  'auth': 'apiKey', 'apiKey': self.key})
+        updated = json.loads(file.read_bytes())
+        self.assertEqual(updated, {'model': 'model-x', 'permissions': original['permissions'], 'env': {
+            'ANTHROPIC_BASE_URL': 'https://vendor.invalid', 'ANTHROPIC_MODEL': 'model-x',
+            'ANTHROPIC_API_KEY': self.key, 'OTHER': 'keep'}})
+        updated['permissions']['allow'].append('Write')
+        native.atomic_write(file, json.dumps(updated).encode())
+        self.assertTrue(self.call('claude', 'claude-catalog', extra=['gateway/model'])['skipped'])
+        self.assertEqual(json.loads(file.read_bytes()), updated)
+        with self.assertRaisesRegex(ValueError, 'changed after activation'):
+            self.call('claude', 'restore')
+        self.call('claude', 'restore', force=True)
+        original['permissions'] = updated['permissions']
+        self.assertEqual(json.loads(file.read_bytes()), original)
+
+    def test_gateway_direct_roundtrip_preserves_edits_and_first_backup(self):
+        template = type('Result', (), {'stdout': json.dumps({'models': [{'slug': 'template'}]})})()
+        with patch.object(native.subprocess, 'run', return_value=template):
+            for tool in ('codex', 'claude'):
+                gateway = {'action': 'apply', 'tool': tool, 'port': 3425, 'model': 'gateway/model', 'bypass': True}
+                native.dispatch(gateway, self.home)
+                file = Path(native.paths(self.home, tool))
+                self.call(tool)
+                self.assertNotIn('gateway/model', file.read_text())
+                if tool == 'codex':
+                    file.write_bytes(file.read_bytes() + b'\n# user edit\n')
+                else:
+                    file.write_bytes(json.dumps(dict(json.loads(file.read_bytes()), note='user edit')).encode())
+                with self.assertRaisesRegex(ValueError, 'changed after activation'):
+                    native.dispatch(gateway, self.home)
+                native.dispatch(dict(gateway, force=True), self.home)
+                self.assertNotIn(self.key, file.read_text())
+                self.assertIn('user edit', file.read_text())
+                self.call(tool)
+                self.call(tool, 'restore')
+                self.assertIn('user edit', file.read_text())
+                self.assertNotIn(self.key, file.read_text())
+                self.assertNotIn('gateway/model', file.read_text())
+
+    def test_invalid_direct_input_never_modifies_original(self):
+        file = Path(self.home) / '.codex/config.toml'
+        original = b'model="old"\n'
+        native.atomic_write(file, original)
+        for url in ['http://example.invalid', 'https://user@example.invalid', 'https://example.invalid/?key=test',
+                    'https://example.invalid/v1/responses/', 'https://example.invalid/v1/messages']:
+            with self.assertRaises(ValueError):
+                self.call('codex', direct={'provider': 'test', 'baseUrl': url, 'apiKey': self.key})
+            self.assertEqual(file.read_bytes(), original)
+        self.assertFalse(self.call('codex', 'cli-status')['active'])
+
+
 class CatalogTests(unittest.TestCase):
     def test_claude_cache_reconciles_aliases_and_preserves_selection(self):
         models = [{'id': 'anthropic/magpie-%d' % i, 'display_name': 'Model %d' % i} for i in range(88)]
@@ -367,9 +500,101 @@ name = "keep"
             self.assertEqual(config['modelSettings']['auto/claude-opus-5-5']['autoCompactWindow'], 320000)
             self.assertEqual(config['permissions']['defaultMode'], 'bypassPermissions')
             self.assertEqual(config['model'], 'auto/claude-opus-5-5')
-            self.assertEqual(config['env']['CLAUDE_CODE_MAX_OUTPUT_TOKENS'], '32768')
+            self.assertNotIn('CLAUDE_CODE_MAX_OUTPUT_TOKENS', config['env'])
+            self.assertNotIn('CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', config['env'])
             self.assertNotIn('autoCompactWindow', config)
             self.assertTrue(result['applied'])
+
+    def test_claude_preserves_user_output_and_compaction_preferences_across_sync(self):
+        with tempfile.TemporaryDirectory() as home:
+            file = Path(home) / '.claude/settings.json'
+            key = 'CLAUDE_CODE_MAX_OUTPUT_TOKENS'
+            original = {'env': {key: '96000', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '0'},
+                        'modelSettings': {'m': {'autoCompactWindow': 221000}}, 'hooks': {'Stop': []}}
+            native.atomic_write(file, json.dumps(original).encode())
+            native.dispatch({'action': 'apply', 'tool': 'claude', 'port': 3425, 'model': 'm'}, home)
+            sync = {'action': 'claude-catalog', 'extra': ['m'], 'contextWindow': 900000}
+            self.assertFalse(native.dispatch(sync, home)['changed'])
+            config = json.loads(file.read_bytes())
+            self.assertEqual(config['modelSettings'], original['modelSettings'])
+            self.assertEqual(config['hooks'], original['hooks'])
+            self.assertEqual(config['env'][key], '96000')
+            self.assertEqual(config['env']['CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'], '0')
+            config['env'][key] = '64000'
+            config['modelSettings']['m']['autoCompactWindow'] = 234000
+            native.atomic_write(file, json.dumps(config).encode())
+            self.assertFalse(native.dispatch(sync, home)['changed'])
+            native.dispatch({'action': 'restore', 'tool': 'claude', 'force': True}, home)
+            restored = json.loads(file.read_bytes())
+            self.assertEqual(restored['env'][key], '64000')
+            self.assertEqual(restored['modelSettings']['m']['autoCompactWindow'], 234000)
+
+    def test_claude_migrates_legacy_panel_limit_only_if_unchanged(self):
+        for before, user_change, expected in [(None, None, None), ('96000', None, '96000'), (None, '65536', '65536')]:
+            with self.subTest(before=before, user_change=user_change), tempfile.TemporaryDirectory() as home:
+                file = Path(home) / '.claude/settings.json'
+                key = 'CLAUDE_CODE_MAX_OUTPUT_TOKENS'
+                if before:
+                    native.atomic_write(file, json.dumps({'env': {key: before}}).encode())
+                result = native.dispatch({'action': 'apply', 'tool': 'claude', 'port': 3425, 'model': 'm'}, home)
+                state = Path(result['backup']).with_name('claude.json')
+                record = json.loads(state.read_bytes())
+                record.pop('nativeClaudeDefaults')
+                config = json.loads(file.read_bytes())
+                config['env'][key] = '32768'
+                record['appliedHash'] = native.digest(json.dumps(config).encode())
+                native.atomic_write(state, json.dumps(record).encode())
+                if user_change:
+                    config['env'][key] = user_change
+                native.atomic_write(file, json.dumps(config).encode())
+                sync = {'action': 'claude-catalog', 'extra': ['m']}
+                native.dispatch(sync, home)
+                self.assertEqual(json.loads(file.read_bytes())['env'].get(key), expected)
+                self.assertFalse(native.dispatch(sync, home)['changed'])
+
+    def test_claude_legacy_sync_restores_custom_windows_and_leaves_traffic_disabled_until_restore(self):
+        with tempfile.TemporaryDirectory() as home:
+            file = Path(home) / '.claude/settings.json'
+            traffic = 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'
+            original = {'modelSettings': {'m': {'autoCompactWindow': 165000}}, 'env': {traffic: '0'}}
+            native.atomic_write(file, json.dumps(original).encode())
+            result = native.dispatch({'action': 'apply', 'tool': 'claude', 'port': 3425, 'model': 'm'}, home)
+            state = Path(result['backup']).with_name('claude.json')
+            record = json.loads(state.read_bytes())
+            record.pop('managedWindows')
+            record.pop('nativeClaudeDefaults')
+            config = json.loads(file.read_bytes())
+            config['env'].update({traffic: '1', 'CLAUDE_CODE_MAX_OUTPUT_TOKENS': '32768'})
+            config['modelSettings']['m']['autoCompactWindow'] = 320000
+            file.write_bytes(json.dumps(config).encode())
+            record['appliedHash'] = native.digest(file.read_bytes())
+            state.write_bytes(json.dumps(record).encode())
+            request = {'action': 'claude-catalog', 'extra': ['m'], 'contextWindow': 900000}
+            self.assertTrue(native.dispatch(request, home)['changed'])
+            self.assertFalse(native.dispatch(request, home)['changed'])
+            current = json.loads(file.read_bytes())
+            self.assertEqual(current['env'][traffic], '1')
+            self.assertEqual(current['modelSettings'], original['modelSettings'])
+            file.write_bytes(json.dumps(dict(current, theme='dark')).encode())
+            native.dispatch({'action': 'restore', 'tool': 'claude', 'force': True}, home)
+            self.assertEqual(json.loads(file.read_bytes()), dict(original, theme='dark'))
+
+    def test_claude_deleted_or_edited_windows_stay_user_controlled(self):
+        with tempfile.TemporaryDirectory() as home:
+            file = Path(home) / '.claude/settings.json'
+            native.dispatch({'action': 'apply', 'tool': 'claude', 'port': 3425, 'model': 'm',
+                             'windows': {'a': 200000, 'b': 400000}}, home)
+            current = json.loads(file.read_bytes())
+            del current['modelSettings']['m']
+            current['modelSettings']['a']['autoCompactWindow'] = 123456
+            file.write_bytes(json.dumps(current).encode())
+            request = {'action': 'claude-catalog', 'extra': ['m', 'a', 'b'], 'windows': {'a': 800000, 'b': 900000}}
+            self.assertTrue(native.dispatch(request, home)['changed'])
+            self.assertFalse(native.dispatch(request, home)['changed'])
+            self.assertEqual(json.loads(file.read_bytes())['modelSettings'],
+                             {'a': {'autoCompactWindow': 123456}, 'b': {'autoCompactWindow': 820000}})
+            native.dispatch({'action': 'restore', 'tool': 'claude', 'force': True}, home)
+            self.assertEqual(json.loads(file.read_bytes()), {'modelSettings': {'a': {'autoCompactWindow': 123456}}})
 
     def test_claude_bypass_is_off_by_default(self):
         with tempfile.TemporaryDirectory() as home:
@@ -390,7 +615,7 @@ name = "keep"
         proc = type('Result', (), {'stdout': json.dumps({'models': [template]})})()
         with tempfile.TemporaryDirectory() as home, patch.object(native.subprocess, 'run', return_value=proc):
             request = {'action': 'apply', 'tool': 'codex', 'model': route, 'port': 3425,
-                       'extra': [route, other, 'no-reasoning'],
+                       'extra': [other, route, 'no-reasoning'],
                        'metadata': {route: {'variants': {x: {} for x in full[:5]}}},
                        'codexLevels': {route: full, other: ['high', 'high', 'max'], 'no-reasoning': []}}
             native.dispatch(request, home)
@@ -409,6 +634,45 @@ name = "keep"
             request['codexLevels'][route] = full[:-1]
             self.assertTrue(native.dispatch(request, home)['changed'])
             self.assertEqual([x['effort'] for x in read()[route]['supported_reasoning_levels']], full[:-1])
+
+    def test_codex_route_capabilities_keep_trusted_prompts_and_filter_foreign_fields(self):
+        template = {'slug': 'known', 'base_instructions': 'bundled', 'model_messages': {'instructions': 'local'},
+                    'context_window': 512000, 'max_context_window': 1000000, 'multi_agent_version': 'v2',
+                    'supported_reasoning_levels': [{'effort': name} for name in ('high', 'ultra', 'persistent')],
+                    'input_modalities': ['text', 'image'], 'additional_speed_tiers': ['fast'],
+                    'service_tiers': [{'id': 'priority', 'name': 'Fast'}], 'experimental_supported_tools': ['clock']}
+        proc = type('Result', (), {'stdout': json.dumps({'models': [template]})})()
+        with tempfile.TemporaryDirectory() as home, patch.object(native.subprocess, 'run', return_value=proc):
+            route = 'gw/known'
+            caps = {'base_instructions': 'foreign', 'experimental_supported_tools': ['foreign'],
+                    'model_messages': {'instructions': 'foreign'}, 'context_window': 800000,
+                    'default_reasoning_level': 'ultra', 'input_modalities': ['text', 'audio'],
+                    'service_tiers': [{'id': 'priority', 'name': 'Fast'}, {'id': 'ultrafast', 'name': 'Ultrafast'}],
+                    'auto_compact_token_limit': 540000, 'supports_search_tool': False, 'supports_parallel_tool_calls': False}
+            request = {'action': 'apply', 'tool': 'codex', 'port': 3425, 'model': route,
+                       'extra': [route, 'other/known', 'gw/other'], 'codexCapabilities': {route: caps}}
+            native.dispatch(request, home)
+            file = Path(home) / '.codex/magpie-models.json'
+            main, other, unrelated = json.loads(file.read_bytes())['models']
+            self.assertNotIn('foreign', file.read_text())
+            self.assertEqual(main['model_messages'], template['model_messages'])
+            self.assertEqual(main['base_instructions'], 'bundled')
+            self.assertEqual(main['default_reasoning_level'], 'ultra')
+            self.assertEqual(main['input_modalities'], ['text'])
+            self.assertEqual(main['context_window'], 800000)
+            self.assertEqual(main['auto_compact_token_limit'], 540000)
+            self.assertFalse(main['supports_search_tool'])
+            self.assertFalse(main['supports_parallel_tool_calls'])
+            self.assertEqual([t['id'] for t in main['service_tiers']], ['priority', 'ultrafast'])
+            self.assertEqual(other['context_window'], 512000)
+            self.assertEqual(other['additional_speed_tiers'], ['fast'])
+            self.assertNotIn('model_messages', unrelated)
+            self.assertNotIn('service_tiers', unrelated)
+            request.update(action='catalog', authoritative=True)
+            self.assertFalse(native.dispatch(request, home)['changed'])
+            caps['service_tiers'] = []
+            self.assertTrue(native.dispatch(request, home)['changed'])
+            self.assertFalse(json.loads(file.read_bytes())['models'][0].get('additional_speed_tiers'))
 
     def test_running_legacy_panel_can_complete_only_an_exact_bundled_preset(self):
         base = ['low', 'medium', 'high', 'xhigh', 'max']

@@ -12,6 +12,15 @@ import uuid
 UUID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
+def resolve_home(path):
+    try:
+        return Path(path).expanduser().resolve()
+    except OSError as error:
+        if getattr(error, "winerror", None) != 448:
+            raise
+        raise RuntimeError("Windows 拒绝访问不受信任的目录联接，请将 CODEX_HOME 指向真实目录。") from error
+
+
 def link(path):
     info = path.lstat()
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
@@ -21,9 +30,11 @@ def history_files(home, identifier=None):
     count = 0
     for name in ("sessions", "archived_sessions"):
         root = home / name
-        if not root.exists():
+        try:
+            linked = link(root)
+        except FileNotFoundError:
             continue
-        if link(root):
+        if linked:
             raise RuntimeError("会话目录包含符号链接或重解析点，停止检查。")
         for directory, folders, files in os.walk(str(root), followlinks=False):
             folders[:] = [name for name in folders if not link(Path(directory) / name)]
@@ -132,5 +143,5 @@ if __name__ == "__main__":
         sys.exit("Python 3.7 or newer is required")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--codex-home", type=Path, required=True)
-    home = parser.parse_args().codex_home.expanduser().resolve()
+    home = resolve_home(parser.parse_args().codex_home)
     print(json.dumps({"sessions": sessions(home)}, ensure_ascii=False))

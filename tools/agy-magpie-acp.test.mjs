@@ -36,6 +36,17 @@ test('separate sessions route independently and nonreasoning models omit thinkin
   assert.ok(data.generationConfig.thinkingConfig);
 });
 
+test('thinking accepts alternate effort formats and respects an explicit reasoning opt-out', () => {
+  const input = { generationConfig: { thinkingConfig: { thinkingBudget: 1024 } } };
+  const select = { id: 'magpie/route', effort: 'high' };
+  const request = model => routeRequest('/v1beta/models/native:generateContent', input, select,
+    normalizeCatalog({ data: [{ id: 'route', ...model }] })).data.generationConfig.thinkingConfig;
+  const info = { reasoning_levels: [], supported_reasoning_levels: ['low', { effort: 'high' }] };
+  assert.equal(request(info).thinkingLevel, 'HIGH');
+  assert.equal(request({ reasoning_levels: [{ effort: 'high' }] }).thinkingLevel, 'HIGH');
+  assert.equal(request({ ...info, reasoning: false }), undefined);
+});
+
 test('native model choices, non-generation requests and countTokens retain their contract', () => {
   const data = { model: 'models/old', contents: [] };
   assert.equal(routeRequest('/v1beta/models/gemini-4-neon:generateContent', data, null, catalog).data, data);
@@ -87,7 +98,11 @@ test('T3 authentication keeps agy in Gemini gateway mode and routes the selected
       let result = {};
       if (method === 'initialize') result = { protocol: env.AGY_LLM_GATEWAY_WIRE_PROTOCOL, args: process.argv, apiKeyMissing: env.GEMINI_API_KEY == null };
       if (method === 'authenticate') direct = true;
-      if (method === 'session/new') result = { sessionId:'one', configOptions:[{id:'model',options:[]}] };
+      if (method === 'session/new') {
+        const ids = ['gemini-next', 'auto/model-a', 'magpie/auto/model-a'];
+        result = { sessionId:'one', configOptions:[{id:'model',options:ids.map(value => ({value, name:value}))}],
+          models: {availableModels:ids.map(modelId => ({modelId}))} };
+      }
       if (method === 'session/prompt') {
         const url = env.AGY_LLM_GATEWAY_URL + '/v1beta/models/initial:streamGenerateContent?alt=sse';
         let response;
@@ -120,7 +135,9 @@ test('T3 authentication keeps agy in Gemini gateway mode and routes the selected
   assert.equal(init.apiKeyMissing, true);
   assert.deepEqual(init.args.slice(-2), ['--cli_dir_name', 'magpie-gateway']);
   await bridge.dispatch('authenticate', { methodId: 'gemini-api-key' });
-  const { sessionId } = await bridge.dispatch('session/new', {});
+  const { sessionId, models, configOptions: initial } = await bridge.dispatch('session/new', {});
+  assert.deepEqual(models.availableModels.map(m => m.modelId), [...catalog.keys(), 'gemini-next']);
+  assert.deepEqual(initial.find(o => o.id === 'model').options.map(o => o.value), [...catalog.keys(), 'gemini-next']);
   const set = (configId, value) => bridge.dispatch('session/set_config_option', { sessionId, configId, value });
   await set('model', 'magpie/provider/model-b');
   await bridge.dispatch('session/prompt', { sessionId });

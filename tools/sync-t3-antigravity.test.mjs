@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { cacheMatches, isManagedProvider, normalizeModelIds, waitForAuthentication } from './sync-t3-antigravity.mjs';
+import { cacheMatches, isManagedProvider, normalizeModelIds, saveCloudSettings, waitForAuthentication } from './sync-t3-antigravity.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
 
 class FakeSocket extends EventTarget {
   sent = [];
@@ -66,4 +68,17 @@ test('only the T3 provider configured with this Magpie ACP launcher is refreshed
   assert.equal(isManagedProvider({ ...settings, providerInstances: { antigravity: { ...settings.providerInstances.antigravity, enabled: false } } }, home), false);
   assert.equal(isManagedProvider({ ...settings, providerInstances: { antigravity: { ...settings.providerInstances.antigravity,
     config: { binaryPath: path.join(home, '.local/bin/agy') } } } }, home), false);
+});
+
+test('T3 cloud endpoint and credentials use a private file and can be cleared for local Magpie', t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-t3-cloud-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  assert.equal(saveCloudSettings(home, { baseUrl: 'https://magpie.invalid/v1', apiKey: 'CLOUD_KEY_FOR_TEST', auth: 'apiKey' }), true);
+  const file = path.join(home, '.t3/userdata/antigravity-magpie-cloud.json');
+  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(config, { baseUrl: 'https://magpie.invalid', apiKey: 'CLOUD_KEY_FOR_TEST', auth: 'apiKey' });
+  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o077, 0);
+  assert.equal(saveCloudSettings(home, null), false);
+  assert.equal(fs.existsSync(file), false);
+  assert.throws(() => saveCloudSettings(home, { baseUrl: 'http://magpie.invalid', apiKey: 'key', auth: 'bearer' }), /Invalid cloud/);
 });

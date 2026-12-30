@@ -127,22 +127,33 @@ def build_models(models, metadata):
     return items
 
 
-def gateway_block(port, model, models, metadata):
+def cloud_gateway(value):
+    if not isinstance(value, dict):
+        raise ValueError('Invalid cloud Magpie gateway')
+    base = value.get('baseUrl', '')
+    key = value.get('apiKey', '')
+    if (not isinstance(base, str) or not re.fullmatch(r'https://[A-Za-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~/-]*)?', base)
+            or base.endswith(('/models', '/v1beta')) or any(part in ('.', '..') for part in base.split('/'))
+            or not isinstance(key, str) or not re.fullmatch(r'[!-~]{1,4096}', key)):
+        raise ValueError('Invalid cloud Magpie gateway')
+    return {'url': base.rstrip('/'), 'baseUrl': base.rstrip('/'), 'apiKey': key, 'provider': 'gemini'}
+
+
+def gateway_block(port, model, models, metadata, gateway=None):
+    connection = gateway or {'url': 'http://127.0.0.1:%d' % port, 'baseUrl': 'http://127.0.0.1:%d' % port,
+                             'apiKey': 'magpie', 'provider': 'gemini'}
     return {
         'enabled': True,
         'managedBy': 'magpie-ssh-panel',
-        'url': 'http://127.0.0.1:%d' % port,
-        'baseUrl': 'http://127.0.0.1:%d' % port,
-        'apiKey': 'magpie',
-        'provider': 'gemini',
+        **connection,
         'defaultModel': model,
         'models': build_models(models, metadata),
     }
 
 
-def apply_config(raw, port, model, models, metadata):
+def apply_config(raw, port, model, models, metadata, gateway=None):
     config = load_obj(raw)
-    config['gateway'] = gateway_block(port, model, models, metadata)
+    config['gateway'] = gateway_block(port, model, models, metadata, gateway)
     return encoded(config)
 
 
@@ -165,6 +176,7 @@ def status(home):
     count = record.get('count', 0) if active else 0
     return {
         'active': active,
+        'cloud': bool(record.get('cloud')) if active else False,
         'changed': bool(changed),
         'conflict': bool(changed and not gateway_matches(current_raw, record)),
         'canRestore': active and not changed,
@@ -178,7 +190,7 @@ def status(home):
 def dispatch(request, home):
     home = Path(home).resolve()
     action = request.get('action')
-    if action not in ('apply', 'restore', 'agy-gateway-catalog'):
+    if action not in ('apply', 'agy-gateway-cloud', 'restore', 'agy-gateway-catalog'):
         raise ValueError('Invalid Antigravity gateway action')
     rec_path = record_at(home)
     record = load_obj(read_bytes(rec_path))
@@ -187,6 +199,8 @@ def dispatch(request, home):
     current_raw = read_bytes(cfg_path)
 
     if action == 'agy-gateway-catalog' and not active:
+        return {'skipped': True, 'native': status(home)}
+    if action == 'agy-gateway-catalog' and record.get('cloud'):
         return {'skipped': True, 'native': status(home)}
     if action == 'restore' and not active:
         raise ValueError('No active Antigravity gateway configuration to restore')
@@ -227,7 +241,9 @@ def dispatch(request, home):
         atomic_write(rec_path, encoded(record))
         return {'restored': True, 'native': status(home)}
 
-    port = record.get('port') if action == 'agy-gateway-catalog' else request.get('port')
+    port = record.get('port') if action == 'agy-gateway-catalog' else request.get('port', 3425)
+    if action == 'agy-gateway-catalog' and record.get('cloud'):
+        port = 3425
     if type(port) is not int or not 1024 <= port <= 65535:
         raise ValueError('Invalid Antigravity gateway port')
     models = list(dict.fromkeys(request.get('extra') or []))
@@ -253,7 +269,15 @@ def dispatch(request, home):
     else:
         mode = record.get('originalMode', 0o600)
 
-    updated = apply_config(current_raw, port, model, models, request.get('metadata') or {})
+    gateway = None
+    if action == 'agy-gateway-cloud':
+        gateway = cloud_gateway(request.get('gateway'))
+    elif action == 'agy-gateway-catalog' and record.get('cloud'):
+        current_gateway = load_obj(current_raw).get('gateway')
+        if not isinstance(current_gateway, dict):
+            raise ValueError('Cloud Magpie Antigravity gateway configuration is missing')
+        gateway = {key: current_gateway[key] for key in ('url', 'baseUrl', 'apiKey', 'provider') if key in current_gateway}
+    updated = apply_config(current_raw, port, model, models, request.get('metadata') or {}, gateway)
     if load_obj(updated) == load_obj(current_raw):
         updated = current_raw
     changed = current_raw != updated
@@ -266,6 +290,7 @@ def dispatch(request, home):
         port=port,
         model=model,
         count=len(models),
+        cloud=action == 'agy-gateway-cloud',
         appliedHash=record['appliedHash'] if edited and compatible else digest(updated),
         gatewayHash=gateway_hash(updated),
     )

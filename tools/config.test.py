@@ -120,6 +120,42 @@ name = "keep"
             self.assertNotIn("magpie", config["provider"])
             self.assertEqual(config["provider"]["other"], {"name": "old"})
 
+    def test_opencode_dual_schema_reconciles_once_and_preserves_each_offline_inventory(self):
+        with tempfile.TemporaryDirectory() as home:
+            file = Path(home) / 'opencode.json'
+            file.write_text(json.dumps({'provider': {'other': {'name': 'keep'}}, 'providers': {'other': {}}}))
+            modern = {'models': {'x': {'variants': [{'id': 'high'}]}}}
+            legacy = {'models': {'x': {'variants': {'high': {}}}}}
+            first = sync.sync(str(file), 'providers', modern, True, legacy)
+            self.assertEqual((first['changed'], first['count']), (True, 1))
+            before = file.read_bytes()
+            current = json.loads(before)
+            self.assertEqual(current['providers']['magpie'], modern)
+            self.assertEqual(current['provider']['magpie'], legacy)
+            self.assertEqual(current['provider']['other'], {'name': 'keep'})
+            self.assertFalse(sync.sync(str(file), 'providers', modern, True, legacy)['changed'])
+            self.assertFalse(sync.sync(str(file), 'providers', {'models': {}}, False, {'models': {}})['changed'])
+            with self.assertRaisesRegex(ValueError, 'inventories differ'):
+                sync.sync(str(file), 'providers', modern, True, {'models': {}})
+            self.assertEqual(file.read_bytes(), before)
+
+    def test_cloud_provider_sync_uses_a_separate_name_and_preserves_local_magpie(self):
+        with tempfile.TemporaryDirectory() as home:
+            file = Path(home) / 'opencode.json'
+            local = {'name': 'Local Magpie', 'options': {'apiKey': 'local'}, 'models': {'local': {}}}
+            file.write_text(json.dumps({'providers': {'magpie': local, 'other': {'name': 'keep'}}}))
+            cloud = {'name': 'Magpie Cloud', 'npm': '@ai-sdk/openai-compatible',
+                     'options': {'apiKey': 'CLOUD_KEY_FOR_TEST', 'baseURL': 'https://magpie.invalid/v1'},
+                     'models': {'cloud': {'name': 'Cloud model'}}}
+            sync.sync(str(file), 'providers', cloud, True, provider_name='magpie-cloud')
+            config = json.loads(file.read_text())
+            self.assertEqual(config['providers']['magpie'], local)
+            self.assertEqual(config['providers']['magpie-cloud'], cloud)
+            self.assertEqual(config['providers']['other'], {'name': 'keep'})
+            self.assertFalse(sync.sync(str(file), 'providers', cloud, True, provider_name='magpie-cloud')['changed'])
+            with self.assertRaisesRegex(ValueError, 'already used'):
+                sync.sync(str(file), 'providers', dict(cloud, name='Different'), True, provider_name='magpie-cloud')
+
     def test_unavailable_gateway_preserves_remote_inventory_and_unchanged_backup(self):
         with tempfile.TemporaryDirectory() as home:
             file = Path(home) / "opencode.json"

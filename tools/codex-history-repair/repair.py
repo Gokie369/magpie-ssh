@@ -479,7 +479,7 @@ def history_path_label(home, path):
 def scoped_history_path(home, value):
     """Reject links below CODEX_HOME; the home directory itself may be a link."""
     home_alias = Path(home).expanduser().absolute()
-    real_home = home_alias.resolve()
+    real_home = discovery.resolve_home(home_alias)
     path = Path(value).expanduser()
     if not path.is_absolute():
         path = home_alias / path
@@ -492,17 +492,17 @@ def scoped_history_path(home, value):
     root = next((candidate for candidate in [home_alias, real_home]
                  if candidate in path.parents), None)
     if root is None:
-        root = next((candidate for candidate in path.parents
-                     if candidate.resolve() == real_home), None)
+        root = next((candidate.parent for candidate in reversed(path.parents)
+                     if candidate.name in {"sessions", "archived_sessions"}
+                     and discovery.resolve_home(candidate.parent) == real_home), None)
     if root is None or path.relative_to(root).parts[0] not in {"sessions", "archived_sessions"}:
         raise RuntimeError("仅支持所选 CODEX_HOME 的 sessions / archived_sessions 中的 JSONL 会话。")
-    for component in [path] + list(path.parents):
-        if component == root:
-            break
-        info = component.lstat()
-        if not (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400):
-            continue
-        raise RuntimeError("会话路径包含符号链接或重解析点，停止修复。")
+    # Check parents first: even lstat(file) would traverse a linked parent.
+    component = root
+    for name in path.relative_to(root).parts:
+        component = component / name
+        if discovery.link(component):
+            raise RuntimeError("会话路径包含符号链接或重解析点，停止修复。")
     try:
         resolved = path.resolve(strict=True)
     except (OSError, RuntimeError):
@@ -515,7 +515,7 @@ def scoped_history_path(home, value):
 class HistoryPlan:
     """A bounded lineage snapshot; changes retain every physical record's byte span."""
     def __init__(self, home, source, thread_id, prepare_history=prepare_combined):
-        self.home, self.thread_id = Path(home).resolve(), thread_id
+        self.home, self.thread_id = discovery.resolve_home(home), thread_id
         self.segments = []
         self.lock_ids = {thread_id}
         path, cutoff, seen = scoped_history_path(self.home, source), None, set()
@@ -866,7 +866,7 @@ def main():
     if arguments.verify and not arguments.apply:
         parser.error("--verify 需要与 --apply 一起使用")
     codex_home_argument = arguments.codex_home.expanduser().absolute()
-    codex_home = codex_home_argument.resolve()
+    codex_home = discovery.resolve_home(codex_home_argument)
     home_hash = digest(str(codex_home).encode("utf-8"))
     config = codex_home / "config.toml"
     config_hash = digest(config.read_bytes() if config.exists() else b"")

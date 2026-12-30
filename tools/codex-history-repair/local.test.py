@@ -165,17 +165,21 @@ class LocalTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Native Windows linked home apply")
     def test_linked_codex_home_full_inspection_apply_backup_and_reporting(self):
+        from windows_test_paths import usable_alias
         target = self.home
         alias = target.with_name("linked-home")
         subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(target)],
                        check=True, stdout=subprocess.PIPE)
-        database = target / "state_5.sqlite"
-        aliased_source = alias / self.source.relative_to(target)
-        with contextlib.closing(sqlite3.connect(str(database))) as connection, connection:
-            connection.execute("CREATE TABLE threads (id TEXT, rollout_path TEXT, archived INT)")
-            connection.execute("INSERT INTO threads VALUES (?, ?, 0)", (THREAD, str(aliased_source)))
         try:
             self.home = alias
+            self.home = usable_alias(self, alias, target, lambda: self.apply())
+            self.assertFalse((target / "backups").exists())
+            self.assertEqual(self.source.read_bytes(), self.original)
+            database = target / "state_5.sqlite"
+            aliased_source = self.home / self.source.relative_to(target)
+            with contextlib.closing(sqlite3.connect(str(database))) as connection, connection:
+                connection.execute("CREATE TABLE threads (id TEXT, rollout_path TEXT, archived INT)")
+                connection.execute("INSERT INTO threads VALUES (?, ?, 0)", (THREAD, str(aliased_source)))
             checked = self.run_main({"action": "repair", "session": THREAD})
             self.assertFalse(checked["applied"])
             applied = self.apply(expectedHash=checked["source_sha256"], expectedConfig=checked["configuration_sha256"])

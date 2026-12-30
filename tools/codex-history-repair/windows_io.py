@@ -70,7 +70,13 @@ class Pin:
     def __init__(self, path, delete=False, lock=False):
         self.path = Path(path)
         self.handle = None
-        attributes = self.path.lstat().st_file_attributes if self.path.exists() else 0
+        # exists() follows the junction before we even open the no-follow handle.
+        try:
+            attributes = self.path.lstat().st_file_attributes
+        except FileNotFoundError:
+            if not lock:
+                raise
+            attributes = 0  # OPEN_ALWAYS may create the lock file below.
         access = 0x80 if attributes & (DIRECTORY | REPARSE) else 0x80000000
         if delete:
             access |= 0x10000

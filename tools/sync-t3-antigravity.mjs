@@ -52,6 +52,32 @@ function writeState(file, state) {
   }
 }
 
+export function saveCloudSettings(home, cloud) {
+  const file = path.join(home, '.t3', 'userdata', 'antigravity-magpie-cloud.json');
+  for (const candidate of [path.join(home, '.t3'), path.dirname(file), file]) {
+    try { if (fs.lstatSync(candidate).isSymbolicLink()) throw new Error('Refusing linked T3 cloud settings.'); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+  if (cloud === null) {
+    try { fs.unlinkSync(file); } catch (error) { if (error.code !== 'ENOENT') throw new Error('Could not clear cloud Magpie settings.'); }
+    return false;
+  }
+  if (!cloud || typeof cloud.baseUrl !== 'string' ||
+      !/^https:\/\/[A-Za-z0-9.-]+(?::[0-9]+)?(?:\/[A-Za-z0-9._~/-]*)?$/.test(cloud.baseUrl) ||
+      typeof cloud.apiKey !== 'string' || !/^[!-~]{1,4096}$/.test(cloud.apiKey) || !['bearer', 'apiKey'].includes(cloud.auth)) {
+    throw new Error('Invalid cloud Magpie settings.');
+  }
+  const baseUrl = cloud.baseUrl.replace(/\/v1$/i, '').replace(/\/+$/, '');
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temporary = file + '.' + process.pid + '.tmp';
+  try {
+    fs.writeFileSync(temporary, JSON.stringify({ baseUrl, apiKey: cloud.apiKey, auth: cloud.auth }), { mode: 0o600 });
+    fs.chmodSync(temporary, 0o600);
+    fs.renameSync(temporary, file);
+  } finally { try { fs.unlinkSync(temporary); } catch {} }
+  return true;
+}
+
 function rpcMessage(socket, tag, id, payload) {
   socket.send(JSON.stringify({ _tag: 'Request', id, tag, payload, headers: [] }));
 }
@@ -130,6 +156,7 @@ async function main() {
   if (typeof request.catalogHash !== 'string' || !/^[a-f0-9]{64}$/.test(request.catalogHash)) throw new Error('Invalid Magpie catalog fingerprint.');
 
   const cacheFile = path.join(home, '.t3', 'caches', 'antigravity.json');
+  if (Object.hasOwn(request, 'cloud')) saveCloudSettings(home, request.cloud);
   const stateFile = path.join(home, '.t3', 'userdata', 'antigravity-magpie-catalog-sync.json');
   const cache = readJson(cacheFile);
   const previous = readJson(stateFile);

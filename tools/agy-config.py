@@ -148,6 +148,12 @@ agy() {
   done
   _mps_m=$(python3 -c 'import json,sys; v=json.load(open(sys.argv[1],encoding="utf-8")); m=v.get("model",""); sys.exit("Invalid agy gateway model") if not isinstance(m,str) or not m.startswith("magpie/") else print(m)' "$_mps_settings") || return
   if [ "$_mps_custom" = 0 ]; then set -- --model "$_mps_m" "$@"; fi
+  _mps_url=$(python3 -c 'import json,sys; v=json.load(open(sys.argv[1],encoding="utf-8")); print(v.get("gateway",{}).get("baseUrl",""))' "$_mps_settings") || return
+  _mps_key=$(python3 -c 'import json,sys; v=json.load(open(sys.argv[1],encoding="utf-8")); print(v.get("gateway",{}).get("apiKey",""))' "$_mps_settings") || return
+  if [ -n "$_mps_url" ] && [ -n "$_mps_key" ]; then
+    GOOGLE_GEMINI_BASE_URL="$_mps_url" GEMINI_API_KEY="$_mps_key" command agy --settings "$_mps_settings" "$@"
+    return
+  fi
   GEMINI_API_KEY=magpie GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:''' + str(port) + ''' command agy --settings "$_mps_settings" "$@"
 }
 ''' + END.decode() + '\n').encode('utf-8')
@@ -161,7 +167,7 @@ def profile_paths(home):
     return result
 
 
-def configured(raw, model, models, metadata, own):
+def configured(raw, model, models, metadata, own, gateway=None, keep_gateway=False):
     config = obj(raw)
     custom_config = config.setdefault('customModelsConfig', {})
     if not isinstance(custom_config, dict):
@@ -187,7 +193,23 @@ def configured(raw, model, models, metadata, own):
     custom_config['customModels'] = custom
     config['modelProvider'] = 'gemini'
     config['model'] = model
+    if gateway is not None:
+        config['gateway'] = gateway
+    elif not keep_gateway:
+        config.pop('gateway', None)
     return encoded(config)
+
+
+def cloud_gateway(value):
+    if not isinstance(value, dict):
+        raise ValueError('Invalid cloud Magpie gateway')
+    base = value.get('baseUrl', '')
+    key = value.get('apiKey', '')
+    if (not isinstance(base, str) or not re.fullmatch(r'https://[A-Za-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~/-]*)?', base)
+            or base.endswith(('/models', '/v1beta')) or any(part in ('.', '..') for part in base.split('/'))
+            or not isinstance(key, str) or not re.fullmatch(r'[!-~]{1,4096}', key)):
+        raise ValueError('Invalid cloud Magpie gateway')
+    return {'baseUrl': base.rstrip('/'), 'apiKey': key}
 
 
 def check_cli(home):
@@ -275,7 +297,8 @@ def status(home):
                 changed = True
                 if not integration_intact(name, raw, record):
                     conflict = True
-    return {'active': active, 'changed': changed, 'conflict': conflict, 'canRestore': active and not changed,
+    return {'active': active, 'cloud': bool(record.get('cloud')) if active else False,
+            'changed': changed, 'conflict': conflict, 'canRestore': active and not changed,
             'model': record.get('model') if active else None, 'port': record.get('port') if active else None,
             'file': str(home / SETTINGS), 'profiles': [str(home / name) for name in record.get('files', {}) if name in PROFILES]}
 
@@ -291,7 +314,9 @@ def dispatch(request, home):
         raise ValueError('Invalid agy activation state; restore the state backup before editing')
     if action == 'agy-catalog' and not active:
         return {'skipped': True, 'native': status(home)}
-    if action not in ('apply', 'restore', 'agy-catalog'):
+    if action == 'agy-catalog' and record.get('cloud'):
+        return {'skipped': True, 'native': status(home)}
+    if action not in ('apply', 'agy-cloud', 'restore', 'agy-catalog'):
         raise ValueError('Invalid agy action')
     if action == 'restore' and not active:
         raise ValueError('No active agy configuration to restore')
@@ -317,7 +342,7 @@ def dispatch(request, home):
         record['active'] = False
         commit(home, changes, record)
         return {'restored': True, 'native': status(home)}
-    port = record.get('port') if action == 'agy-catalog' else request.get('port')
+    port = record.get('port') if action == 'agy-catalog' else request.get('port', 3425)
     if type(port) is not int or not 1024 <= port <= 65535:
         raise ValueError('Invalid agy port')
     models = list(dict.fromkeys(request.get('extra') or []))
@@ -328,7 +353,8 @@ def dispatch(request, home):
         raise ValueError('Invalid agy model')
     current = read(path_at(home, SETTINGS))
     own = obj(read(path_at(home, USER_SETTINGS)))
-    if action == 'apply':
+    gateway = cloud_gateway(request.get('gateway')) if action == 'agy-cloud' else None
+    if action in ('apply', 'agy-cloud'):
         check_cli(home)
         profiles = list(dict.fromkeys([name for name in record.get('files', {}) if name in PROFILES] + profile_paths(home)))
         for name in profiles:
@@ -351,9 +377,10 @@ def dispatch(request, home):
     allowed = {'magpie/' + name for name in models}
     if action == 'agy-catalog' and key not in allowed and key and key.rsplit(':', 1)[0] not in allowed:
         key = 'magpie/' + (models[0] if models else model)
-    if action == 'apply' and model not in models:
+    if action in ('apply', 'agy-cloud') and model not in models:
         models.insert(0, model)
-    changes[SETTINGS] = configured(current, key, models, request.get('metadata') or {}, own)
+    keep_gateway = action == 'agy-catalog'
+    changes[SETTINGS] = configured(current, key, models, request.get('metadata') or {}, own, gateway, keep_gateway)
     if cleanup:
         changes[cleanup[0]] = cleanup[1]
     for name in changes:
@@ -367,8 +394,9 @@ def dispatch(request, home):
         record['files'][name]['appliedHash'] = digest(changes[name])
     result_config = obj(changes[SETTINGS])
     entry = result_config['customModelsConfig']['customModels'].get(key, {})
-    record.update(active=True, port=port, model=entry.get('modelName', model), selectedKey=key)
+    record.update(active=True, port=port, model=entry.get('modelName', model), selectedKey=key,
+                  cloud=action == 'agy-cloud')
     commit(home, changes, record)
-    result = {'applied': action == 'apply', 'changed': current != changes[SETTINGS],
+    result = {'applied': action in ('apply', 'agy-cloud'), 'changed': current != changes[SETTINGS],
               'model': record['model'], 'port': port, 'count': len(models), 'native': status(home)}
     return result

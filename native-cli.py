@@ -1,4 +1,4 @@
-"""Linux remote helper: opt-in native CLI config, byte-exact backups, conflict-safe restore.
+"""Local and SSH helper: opt-in native CLI config, byte-exact backups, conflict-safe restore.
 
 Read one JSON action from stdin. Never print credentials or complete configuration.
 """
@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 _spec = importlib.util.spec_from_file_location("magpie_toml", os.path.join(os.path.dirname(__file__), "tools/toml-config.py"))
 toml = importlib.util.module_from_spec(_spec)
@@ -97,7 +98,66 @@ def codex_reasoning(entry, variants, live_levels, matched, supported):
         entry["default_reasoning_level"] = levels[0] if levels else None
 
 
-def codex_catalog(home, model, extra=None, metadata=None, codex_home=None, authoritative=False, codex_levels=None):
+def apply_codex_capabilities(entry, live, template, templates, limits):
+    # Only an exact installed preset can supply model-specific instructions.
+    # Never splice remote JSON into the CLI template (notably tools or prompts).
+    if not template:
+        for key in ('model_messages', 'availability_nux', 'upgrade', 'comp_hash', 'max_context_window',
+                    'auto_compact_token_limit', 'service_tiers', 'additional_speed_tiers', 'default_service_tier'):
+            entry.pop(key, None)
+        entry['base_instructions'] = 'You are Codex, a coding agent.'
+        entry['experimental_supported_tools'] = []
+    if live.get('default_reasoning_level') in [v['effort'] for v in entry['supported_reasoning_levels']]:
+        entry['default_reasoning_level'] = live['default_reasoning_level']
+    context = next((v for v in (live.get('context_window'), limits.get('context'),
+                                (template or {}).get('context_window'), 128000)
+                    if type(v) is int and 1024 <= v <= 10000000))
+    entry['context_window'] = context
+    maximum = live.get('max_context_window', entry.get('max_context_window'))
+    if type(maximum) is int and context <= maximum <= 10000000:
+        entry['max_context_window'] = maximum
+    elif 'max_context_window' in entry:
+        entry['max_context_window'] = context
+    compact = live.get('auto_compact_token_limit', entry.get('auto_compact_token_limit'))
+    if type(compact) is int and 1024 <= compact < context:
+        entry['auto_compact_token_limit'] = compact
+    else:
+        entry.pop('auto_compact_token_limit', None)
+    percent = live.get('effective_context_window_percent')
+    if type(percent) is int and 1 <= percent <= 100:
+        entry['effective_context_window_percent'] = percent
+    for key in ('supports_search_tool', 'supports_parallel_tool_calls', 'supports_reasoning_summaries',
+                'supports_reasoning_effort_updates', 'supports_image_detail_original', 'support_verbosity'):
+        if isinstance(live.get(key), bool):
+            entry[key] = live[key]
+    entry.setdefault('supports_parallel_tool_calls', True)
+    if live.get('default_verbosity') in ('low', 'medium', 'high'):
+        entry['default_verbosity'] = live['default_verbosity']
+    elif entry.get('support_verbosity') is False:
+        entry['default_verbosity'] = None
+    if live.get('multi_agent_version') in ('v1', 'v2') and any(
+            t.get('multi_agent_version') == live['multi_agent_version'] for t in templates):
+        entry['multi_agent_version'] = live['multi_agent_version']
+    inputs = live.get('input_modalities')
+    if isinstance(inputs, list) and 'text' in inputs:
+        known = {kind for t in templates for kind in t.get('input_modalities', [])}
+        entry['input_modalities'] = [k for k in ('text', 'image', 'audio') if k in inputs and (not known or k in known)]
+    tiers = live.get('service_tiers')
+    if isinstance(tiers, list):
+        entry['service_tiers'] = [{'id': t['id'], 'name': t['name'], 'description': t.get('description', '')}
+                                  for t in tiers if isinstance(t, dict) and t.get('id') in ('priority', 'ultrafast', 'flex')
+                                  and isinstance(t.get('name'), str) and isinstance(t.get('description', ''), str)]
+        if not any(t['id'] == 'priority' for t in entry['service_tiers']):
+            entry.pop('additional_speed_tiers', None)
+        if entry.get('default_service_tier') not in [t['id'] for t in entry['service_tiers']]:
+            entry.pop('default_service_tier', None)
+    if isinstance(live.get('additional_speed_tiers'), list):
+        known = {name for t in templates for name in t.get('additional_speed_tiers', [])}
+        entry['additional_speed_tiers'] = [name for name in live['additional_speed_tiers'] if name in known]
+
+
+def codex_catalog(home, model, extra=None, metadata=None, codex_home=None, authoritative=False,
+                  codex_levels=None, capabilities=None, filename="magpie-models.json"):
     """Register magpie model ids so Codex's /model picker can select them."""
     try:
         proc = subprocess.run(
@@ -118,14 +178,11 @@ def codex_catalog(home, model, extra=None, metadata=None, codex_home=None, autho
             raise ValueError("Cannot load Codex model schema; catalog unchanged")
     by_slug = {m["slug"]: m for m in templates if m.get("slug")}
     supported = {level["effort"] for m in templates for level in m.get("supported_reasoning_levels", [])}
-    candidates = [] if authoritative else [model]
-    for slug in extra or []:
-        if isinstance(slug, str) and MODEL.fullmatch(slug):
-            candidates.append(slug)
-    wanted = []
-    for slug in candidates:
-        if slug and slug not in wanted:
-            wanted.append(slug)
+    # Selection belongs in config.toml. Inserting it first on apply changed
+    # every following priority on the next authoritative sync.
+    wanted = list(dict.fromkeys(s for s in extra or [] if isinstance(s, str) and MODEL.fullmatch(s)))
+    if not authoritative and model and model not in wanted:
+        wanted.insert(0, model)
     entries = []
     for priority, slug in enumerate(wanted):
         template = by_slug.get(slug) or by_slug.get(slug.rsplit("/", 1)[-1])
@@ -141,20 +198,13 @@ def codex_catalog(home, model, extra=None, metadata=None, codex_home=None, autho
             info = {}
         codex_reasoning(entry, info.get("variants"), (codex_levels or {}).get(slug), template is not None, supported)
         limits = info.get("limit")
-        context = limits.get("context") if isinstance(limits, dict) else None
-        try:
-            context = int(context)
-        except (TypeError, ValueError):
-            context = 0
-        entry["context_window"] = context if 1024 <= context <= 10000000 else 128000
-        # Model prompts and service tiers from another model must not be copied.
-        for key in ("model_messages", "availability_nux", "service_tiers", "additional_speed_tiers"):
-            entry.pop(key, None)
-        entry["base_instructions"] = "You are Codex, a coding agent."
-        # Older Codex builds require this field; some catalogs omit it.
-        entry.setdefault("supports_parallel_tool_calls", True)
+        live = (capabilities or {}).get(slug, {})
+        apply_codex_capabilities(entry, live if isinstance(live, dict) else {}, template, templates,
+                                 limits if isinstance(limits, dict) else {})
         entries.append(entry)
-    target = os.path.join(codex_home or os.path.join(home, ".codex"), "magpie-models.json")
+    if filename not in ("magpie-models.json", "magpie-cloud-models.json"):
+        raise ValueError("Invalid Codex catalog filename")
+    target = os.path.join(codex_home or os.path.join(home, ".codex"), filename)
     os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
     content = (json.dumps({"models": entries}, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     if read_bytes(target) != content:
@@ -184,6 +234,60 @@ def codex_config(raw, port, model, catalog_path=None):
                 "env_key_instructions": None, "http_headers": None, "env_http_headers": None}
     changes.update({("model_providers", provider, key): value for key, value in settings.items()})
     return toml.update(text, changes).encode("utf-8")
+
+
+DIRECT_PROVIDER = "panel_direct"
+DIRECT_CLAUDE_ENV = ("ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+                     "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                     "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL",
+                     "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
+                     "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
+
+
+def direct_config(raw, tool, model, direct):
+    if not isinstance(direct, dict) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", direct.get("provider", "")):
+        raise ValueError("Invalid direct provider")
+    url = direct.get("baseUrl", "")
+    parsed = urlsplit(url)
+    if (not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~/-]*)?", url)
+            or not parsed.hostname or parsed.port == 0 or len(url) > 512
+            or re.search(r"/(?:responses|messages|chat/completions)/*$", parsed.path, re.I)
+            or any(part in (".", "..") for part in parsed.path.split("/"))):
+        raise ValueError("Invalid direct HTTPS base URL")
+    key = direct.get("apiKey", "")
+    if not re.fullmatch(r"[!-~]{1,4096}", key) or key == "magpie":
+        raise ValueError("Invalid direct API key")
+    if tool == "codex":
+        text = (raw or b"").decode("utf-8-sig")
+        config = toml.loads(text)
+        if DIRECT_PROVIDER in config.get("model_providers", {}):
+            raise ValueError("Existing panel_direct provider needs manual merge")
+        # Keep previous providers and their auth separate from the direct connection.
+        if direct.get("auth") not in ("apiKey", "bearer"):
+            raise ValueError("Invalid Codex authentication type")
+        provider = {"name": direct["provider"], "base_url": url, "wire_api": "responses",
+                    "requires_openai_auth": False}
+        if direct["auth"] == "apiKey":
+            provider["http_headers"] = {"x-api-key": key}
+        else:
+            provider["experimental_bearer_token"] = key
+        changes = {("model_provider",): DIRECT_PROVIDER, ("model",): model,
+                   ("model_catalog_json",): direct.get("catalogPath"), ("openai_base_url",): None,
+                   ("model_providers", DIRECT_PROVIDER): provider}
+        return toml.update(text, changes).encode("utf-8")
+    if direct.get("auth") not in ("apiKey", "bearer"):
+        raise ValueError("Invalid Claude authentication type")
+    config = load_json(raw)
+    env = config.setdefault("env", {})
+    if not isinstance(env, dict):
+        raise ValueError("Claude env must be an object")
+    for name in DIRECT_CLAUDE_ENV:
+        env.pop(name, None)
+    config.pop("apiKeyHelper", None)
+    env.update(ANTHROPIC_BASE_URL=url, ANTHROPIC_MODEL=model)
+    env["ANTHROPIC_API_KEY" if direct["auth"] == "apiKey" else "ANTHROPIC_AUTH_TOKEN"] = key
+    config["model"] = model
+    return (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
 def codex_managed_hash(raw):
@@ -223,8 +327,21 @@ def restore_codex_managed_fields(current, original, record):
         ("model",): baseline.get("model"),
         ("model_catalog_json",): baseline.get("model_catalog_json"),
     }
-    changes.update({("model_providers", provider, key): original_provider.get(key) for key in CODEX_PROVIDER_FIELDS
-                    if key in current_provider or key in original_provider})
+    if record.get("mode") == "direct":
+        changes[("openai_base_url",)] = baseline.get("openai_base_url")
+        if set(current_providers) == {DIRECT_PROVIDER} and "model_providers" not in baseline:
+            changes[("model_providers",)] = None
+        elif DIRECT_PROVIDER in current_providers:
+            changes[("model_providers", DIRECT_PROVIDER)] = None
+        return toml.update(current_text, changes).encode("utf-8")
+    if (provider in current_providers and provider not in original_providers
+            and not set(current_provider).difference(CODEX_PROVIDER_FIELDS)):
+        # Removing the last dotted key also removes its implicit table in TOML.
+        table = ("model_providers",) if len(current_providers) == 1 and "model_providers" not in baseline else ("model_providers", provider)
+        changes[table] = None
+    else:
+        changes.update({("model_providers", provider, key): original_provider.get(key) for key in CODEX_PROVIDER_FIELDS
+                        if key in current_provider or key in original_provider})
     return toml.update(current_text, changes).encode("utf-8")
 
 
@@ -235,7 +352,15 @@ def restore_claude_managed_fields(current, original, record):
     original_env = baseline.get("env", {})
     if not isinstance(current_env, dict) or not isinstance(original_env, dict):
         raise ValueError("Claude env must be an object for safe field-level restore")
-    for key in CLAUDE_ENV_FIELDS:
+    direct = record.get("mode") == "direct"
+    for key in DIRECT_CLAUDE_ENV if direct else CLAUDE_ENV_FIELDS:
+        if key in ('CLAUDE_CODE_MAX_OUTPUT_TOKENS', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'):
+            # Only old activations owned these keys. Do not undo a user's edits.
+            legacy = '32768' if key == 'CLAUDE_CODE_MAX_OUTPUT_TOKENS' else '1'
+            owned = not record.get('nativeClaudeDefaults') or (
+                key == 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC' and record.get('legacyTrafficManaged'))
+            if not owned or current_env.get(key) != legacy:
+                continue
         if key in original_env:
             current_env[key] = original_env[key]
         else:
@@ -247,6 +372,13 @@ def restore_claude_managed_fields(current, original, record):
         config["model"] = baseline["model"]
     else:
         config.pop("model", None)
+
+    if direct:
+        if "apiKeyHelper" in baseline:
+            config["apiKeyHelper"] = baseline["apiKeyHelper"]
+        else:
+            config.pop("apiKeyHelper", None)
+        return (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
     permissions = config.get("permissions")
     original_permissions = baseline.get("permissions")
@@ -279,6 +411,9 @@ def restore_claude_managed_fields(current, original, record):
             original_entry = original_settings.get(model, {}) if isinstance(original_settings, dict) else {}
             if not isinstance(original_entry, dict):
                 original_entry = {}
+            if 'managedWindows' in record and (model not in record['managedWindows'] or not entry or
+                                               entry.get('autoCompactWindow') != record['managedWindows'][model]):
+                continue
             if "autoCompactWindow" in original_entry:
                 current_settings.setdefault(model, {})["autoCompactWindow"] = original_entry["autoCompactWindow"]
             elif isinstance(entry, dict):
@@ -381,15 +516,47 @@ def claude_gateway_matches(raw, record):
             and env.get("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY") == "1")
 
 
+def migrate_claude_defaults(raw, record):
+    """Undo legacy overrides only while both files still match the panel's hashes."""
+    if record.get('nativeClaudeDefaults') or 'originalExists' not in record or digest(raw) != record.get('appliedHash'):
+        return raw
+    original = read_bytes(record['backup']) if record['originalExists'] else None
+    if digest(original) != record.get('originalHash'):
+        raise ValueError('Backup changed; refusing Claude defaults migration')
+    baseline, config = load_json(original), load_json(raw)
+    env = config.get('env', {})
+    key = 'CLAUDE_CODE_MAX_OUTPUT_TOKENS'
+    if env.get(key) == '32768':
+        if key in baseline.get('env', {}):
+            env[key] = baseline['env'][key]
+        else:
+            env.pop(key)
+    # Never enable network traffic on an automatic sync. Keep ownership for restore.
+    record['legacyTrafficManaged'] = env.get('CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC') == '1'
+    tracked = record.setdefault('managedWindows', {})
+    for name in record.get('managedModels') or [record.get('model')]:
+        entry = config.get('modelSettings', {}).get(name, {})
+        previous = baseline.get('modelSettings', {}).get(name, {})
+        if 'autoCompactWindow' in previous:
+            entry['autoCompactWindow'] = previous['autoCompactWindow']
+            tracked.pop(name, None)
+        elif 'autoCompactWindow' in entry:
+            tracked[name] = entry['autoCompactWindow']
+    record['nativeClaudeDefaults'] = True
+    if config == load_json(raw):
+        return raw
+    return (json.dumps(config, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
+
+
 def claude_config(raw, port, model, window=None, windows=None, bypass=False,
-                  original_default_mode=None, restore_bypass=False, catalog_record=None):
+                  original_default_mode=None, restore_bypass=False, catalog_record=None, managed_windows=None):
     config = load_json(raw)
     try:
         window = max(100000, min(1000000, int(window)))
     except (TypeError, ValueError):
         window = 400000
     # Claude Code reads the compaction window per model; a top-level key is ignored.
-    settings = config.setdefault("modelSettings", {})
+    settings = config.get("modelSettings", {})
     if not isinstance(settings, dict):
         raise ValueError("Claude modelSettings must be an object")
     entries = {model: window}
@@ -402,12 +569,23 @@ def claude_config(raw, port, model, window=None, windows=None, bypass=False,
             if 100000 <= value <= 1000000:
                 entries[name] = value
     for name, value in entries.items():
-        entry = settings.setdefault(name, {})
+        entry = settings.get(name, {})
         if not isinstance(entry, dict):
             raise ValueError("Claude modelSettings entry must be an object")
+        # Only update thresholds that the panel set and the user hasn't changed.
+        if catalog_record is not None and name in (catalog_record.get('managedModels') or [catalog_record.get('model')]):
+            tracked = catalog_record.get('managedWindows', {})
+            if name not in tracked or entry.get('autoCompactWindow') != tracked[name]:
+                continue  # User preference, deletion or an edited legacy file with no per-field baseline.
+        elif 'autoCompactWindow' in entry:
+            continue
         # Leave room for generation and prompt growth before reaching the upstream limit.
         reserve = max(50000, min(80000, int(value * 0.2)))
         entry["autoCompactWindow"] = max(100000, value - reserve)
+        settings[name] = entry
+        config['modelSettings'] = settings
+        if managed_windows is not None:
+            managed_windows[name] = entry['autoCompactWindow']
     env = config.setdefault("env", {})
     if not isinstance(env, dict):
         raise ValueError("Claude env must be an object")
@@ -424,9 +602,7 @@ def claude_config(raw, port, model, window=None, windows=None, bypass=False,
         "ANTHROPIC_BASE_URL": "http://127.0.0.1:%d" % port,
         "ANTHROPIC_AUTH_TOKEN": "magpie",
         "ANTHROPIC_MODEL": model,
-        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1",
-        "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "32768",
     })
     config["model"] = model
     permissions = config.get("permissions")
@@ -467,10 +643,15 @@ def status(home, tool, state_dir, codex_home=None):
     if active and tool == "codex":
         model = toml.loads((raw or b"").decode("utf-8-sig")).get("model", model)
     changed = bool(active and digest(raw) != record.get("appliedHash"))
-    conflict = changed and not (codex_catalog_compatible(raw, record, codex_home) if tool == "codex"
-                                else claude_gateway_matches(raw, record))
+    direct = active and record.get("mode") == "direct"
+    if direct and tool == "claude":
+        model = load_json(raw).get("model", model)
+    conflict = changed and (direct or not (codex_catalog_compatible(raw, record, codex_home) if tool == "codex"
+                                           else claude_gateway_matches(raw, record)))
     return {
         "active": bool(active),
+        "mode": "direct" if direct else "gateway" if active else "original",
+        **({"provider": record["provider"], "baseUrl": record["baseUrl"], "auth": record["auth"]} if direct else {}),
         "changed": changed,
         "conflict": conflict,
         "canRestore": bool(active and digest(raw) == record.get("appliedHash")),
@@ -503,6 +684,11 @@ def dispatch(request, home=None):
     home = home or os.path.expanduser("~")
     codex_home = os.path.realpath(os.path.expanduser(request.get("codexHome") or os.environ.get("CODEX_HOME") or os.path.join(home, ".codex")))
     action = request.get("action")
+    if action == "cli-status":
+        tool = request.get("tool")
+        if tool not in ("codex", "claude"):
+            raise ValueError("Invalid CLI")
+        return status(home, tool, state_directory(home, tool, codex_home), codex_home)
     if action == "sync-batch":
         requests = request.get("requests")
         if not isinstance(requests, list) or len(requests) > 16:
@@ -513,10 +699,11 @@ def dispatch(request, home=None):
                 results.append({"ok": False, "action": "", "error": "Invalid sync action"})
                 continue
             try:
-                results.append({"ok": True, "action": item.get("action", ""), "data": dispatch(item, home)})
+                results.append({"ok": True, "action": item.get("action", ""),
+                                "syncTarget": item.get("syncTarget"), "data": dispatch(item, home)})
             except Exception as error:
                 results.append({"ok": False, "action": item.get("action", ""), "error": str(error),
-                                "errorCode": getattr(error, "code", None)})
+                                "syncTarget": item.get("syncTarget"), "errorCode": getattr(error, "code", None)})
         return {"results": results}
     agy_spec = importlib.util.spec_from_file_location('magpie_agy', os.path.join(os.path.dirname(__file__), 'tools/agy-config.py'))
     agy = importlib.util.module_from_spec(agy_spec)
@@ -524,16 +711,17 @@ def dispatch(request, home=None):
     agygw_spec = importlib.util.spec_from_file_location('magpie_agygw', os.path.join(os.path.dirname(__file__), 'tools/agy-gateway.py'))
     agygw = importlib.util.module_from_spec(agygw_spec)
     agygw_spec.loader.exec_module(agygw)
-    if request.get('tool') == 'agy' or action == 'agy-catalog':
+    if request.get('tool') == 'agy' or action in ('agy-catalog', 'agy-cloud'):
         return agy.dispatch(request, home)
-    if request.get('tool') == 'agy-gateway' or action == 'agy-gateway-catalog':
+    if request.get('tool') == 'agy-gateway' or action in ('agy-gateway-catalog', 'agy-gateway-cloud'):
         return agygw.dispatch(request, home)
-    if action == "opencode-catalog":
+    if action in ("opencode-catalog", "opencode-cloud"):
         spec = importlib.util.spec_from_file_location("sync_opencode", os.path.join(os.path.dirname(__file__), "tools/sync-opencode.py"))
         helper = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(helper)
         return helper.sync(os.path.join(home, ".config/opencode/opencode.json"), request.get("section"),
-                           request.get("provider"), request.get("authoritative", True))
+                           request.get("provider"), request.get("authoritative", True), request.get("legacyProvider"),
+                           request.get("providerName", "magpie"), request.get("legacyProviderName"))
     if action == "daemon-restart":
         parsed = toml.loads((read_bytes(paths(home, "codex", codex_home)) or b"").decode("utf-8-sig"))
         spec = importlib.util.spec_from_file_location("codex_daemon", os.path.join(os.path.dirname(__file__), "tools/codex-daemon.py"))
@@ -555,7 +743,7 @@ def dispatch(request, home=None):
         raw = read_bytes(file)
         record_file = os.path.join(state_dir, "claude.json")
         record = load_json(read_bytes(record_file))
-        if not record.get("active"):
+        if not record.get("active") or record.get("mode") == "direct":
             return {"skipped": True, "native": status(home, "claude", state_dir, codex_home)}
         edited = digest(raw) != record.get("appliedHash")
         if edited and not claude_gateway_matches(raw, record):
@@ -577,7 +765,10 @@ def dispatch(request, home=None):
             window = int(limits.get("context")) or window
         except (TypeError, ValueError):
             pass
-        updated = claude_config(raw, port, model, window, request.get("windows"), catalog_record=record)
+        source = migrate_claude_defaults(raw, record)
+        managed_windows = dict(record.get('managedWindows', {}))
+        updated = claude_config(source, port, model, window, request.get("windows"), catalog_record=record,
+                                managed_windows=managed_windows)
         changed = updated != raw
         if changed:
             if read_bytes(file) != raw:
@@ -586,6 +777,7 @@ def dispatch(request, home=None):
             # Keep the restore guard if we merged into an externally edited file.
             if not edited:
                 record["appliedHash"] = digest(updated)
+            record['managedWindows'] = managed_windows
             managed = set(record.get("managedModels") or [current_model])
             managed.update(name for name in (request.get("windows") or {}) if MODEL.fullmatch(name))
             record.update({"model": model, "managedModels": sorted(managed | {model})})
@@ -606,7 +798,7 @@ def dispatch(request, home=None):
         record_file = os.path.join(state_dir, "codex.json")
         record = load_json(read_bytes(record_file))
         # Sync checks live activation state, not the panel's cached host card.
-        if request.get("activeOnly") and not record.get("active"):
+        if record.get("mode") == "direct" or (request.get("activeOnly") and not record.get("active")):
             return {"skipped": True, "native": status(home, "codex", state_dir, codex_home)}
         if record.get("active") and not codex_catalog_compatible(raw, record, codex_home):
             raise ValueError("Configuration changed after activation; refusing catalog update")
@@ -629,7 +821,7 @@ def dispatch(request, home=None):
                 raise ValueError("Configuration changed after activation; refusing config migration")
         previous = read_bytes(catalog)
         catalog = codex_catalog(home, model, request.get("extra"), request.get("metadata"), codex_home,
-                                request.get("authoritative", False), request.get("codexLevels"))
+                                request.get("authoritative", False), request.get("codexLevels"), request.get("codexCapabilities"))
         if record.get("active") and updated != raw:
             if read_bytes(file) != raw:
                 raise ValueError("Configuration changed after activation; refusing concurrent config migration")
@@ -660,9 +852,9 @@ def dispatch(request, home=None):
         original = read_bytes(record["backup"]) if record.get("originalExists") else None
         if record.get("originalExists") and (original is None or digest(original) != record.get("originalHash")):
             raise ValueError("Backup missing or changed; refusing restore")
-        conflicted = raw is not None and digest(raw) != record.get("appliedHash")
+        conflicted = raw is not None and (digest(raw) != record.get("appliedHash") or bool(record.get("preservedEdits")))
         current_mode = os.stat(file).st_mode & 0o777 if raw is not None else 0o600
-        if raw is not None:
+        if raw is not None and record.get("mode") != "direct":
             rolling_backup(file, raw)
         if conflicted and raw is not None:
             if tool == "codex":
@@ -685,19 +877,29 @@ def dispatch(request, home=None):
             atomic_write(file, original)
             os.chmod(file, record.get("originalMode", 0o600))
         record["active"] = False
+        record.pop("mode", None)
         atomic_write(record_file, json.dumps(record).encode("utf-8"))
         return {"restored": True, "preservedUserChanges": conflicted, "file": file}
     port = request.get("port")
     model = request.get("model", "")
-    if not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65535:
+    direct = request.get("direct")
+    if "direct" in request:
+        if not isinstance(direct, dict) or not direct:
+            raise ValueError("Invalid direct provider")
+        port = None
+    elif not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65535:
         raise ValueError("Invalid port")
     if not isinstance(model, str) or not MODEL.fullmatch(model):
         raise ValueError("Invalid model")
-    if record.get("active") and not force:
-        # Reapply after model/port changes from the original snapshot, not from prior generated TOML.
+    if record.get("active"):
+        # Strip the previous mode's managed settings before switching, preserving unrelated edits.
         source = read_bytes(record["backup"]) if record.get("originalExists") else None
         if digest(source) != record.get("originalHash"):
             raise ValueError("Backup changed; refusing overwrite")
+        if raw is not None and (record.get("preservedEdits") or digest(raw) != record.get("appliedHash")):
+            restore_fields = restore_codex_managed_fields if tool == "codex" else restore_claude_managed_fields
+            source = restore_fields(raw, source, record)
+            record["preservedEdits"] = True
     else:
         source = raw
     bypass = bool(request.get("bypass"))
@@ -716,15 +918,28 @@ def dispatch(request, home=None):
     except (TypeError, ValueError):
         pass
     catalog_path = os.path.join(codex_home, "magpie-models.json") if tool == "codex" else None
-    updated = codex_config(source, port, model, catalog_path) if tool == "codex" else claude_config(
-        source, port, model, window, request.get("windows"), bypass,
-        record.get("originalDefaultMode"), restore_bypass)
+    managed_windows = {}
+    if direct:
+        if tool == "codex" and direct.get("models") is not None:
+            models = direct.get("models")
+            if (not isinstance(models, list) or len(models) > 10000 or
+                    any(not isinstance(item, str) or not MODEL.fullmatch(item) for item in models)):
+                raise ValueError("Invalid direct Codex model catalog")
+            direct["catalogPath"] = codex_catalog(
+                home, model, models, direct.get("metadata"), codex_home, True,
+                direct.get("codexLevels"), direct.get("codexCapabilities"), "magpie-cloud-models.json")
+        updated = direct_config(source, tool, model, direct)
+    elif tool == "codex":
+        updated = codex_config(source, port, model, catalog_path)
+    else:
+        updated = claude_config(source, port, model, window, request.get("windows"), bypass,
+                                record.get("originalDefaultMode"), restore_bypass, managed_windows=managed_windows)
     if not record.get("active"):
         backup = os.path.join(state_dir, tool + ".original.bak")
         if source is not None:
             atomic_write(backup, source)
         # Remove older timestamped originals; the record points at the fixed file.
-        for name in os.listdir(state_dir):
+        for name in ([] if direct else os.listdir(state_dir)):
             if name.startswith(tool + ".original.") and name.endswith(".bak") and name != tool + ".original.bak":
                 try:
                     os.unlink(os.path.join(state_dir, name))
@@ -733,17 +948,25 @@ def dispatch(request, home=None):
         record = {"originalExists": source is not None, "originalHash": digest(source), "backup": backup,
                   "originalMode": os.stat(file).st_mode & 0o777 if source is not None else 0o600,
                   "originalDefaultMode": original_default, "bypassApplied": False}
-    elif raw is not None:
+    elif raw is not None and not direct and record.get("mode") != "direct":
         rolling_backup(file, raw)
-    if tool == "codex":
+    if tool == "codex" and not direct:
         codex_catalog(home, model, request.get("extra"), request.get("metadata"), codex_home,
-                      codex_levels=request.get("codexLevels"))
+                      codex_levels=request.get("codexLevels"), capabilities=request.get("codexCapabilities"))
+    if read_bytes(file) != raw:
+        raise ValueError("Configuration changed after activation; refusing concurrent update")
+    record["mode"] = "direct" if direct else "gateway"
+    for key in ("provider", "baseUrl", "auth", "managedModels", "managedWindows", "nativeClaudeDefaults", "legacyTrafficManaged"):
+        record.pop(key, None)
+    if direct:
+        record.update(provider=direct["provider"], baseUrl=direct["baseUrl"], auth=direct.get("auth", "bearer"))
     record["bypassApplied"] = tool == "claude" and bypass
     record.update({"active": True, "appliedHash": digest(updated), "port": port, "model": model})
     if tool == "codex":
         record["managedHash"] = codex_managed_hash(updated)
         record["managedProvider"] = toml.loads(updated.decode("utf-8-sig")).get("model_provider")
-    else:
+    elif not direct:
+        record.update(nativeClaudeDefaults=True, managedWindows=managed_windows)
         managed_models = set(record.get("managedModels") or [])
         managed_models.add(model)
         for name in (request.get("windows") or {}):
@@ -753,7 +976,8 @@ def dispatch(request, home=None):
     # Save recoverable metadata first; a failed config write is detected as a hash conflict.
     atomic_write(record_file, json.dumps(record).encode("utf-8"))
     atomic_write(file, updated)
-    return {"applied": True, "file": file, "backup": record["backup"], "port": port, "model": model}
+    return {"applied": True, "changed": updated != raw, "file": file, "backup": record["backup"], "port": port, "model": model,
+            "native": status(home, tool, state_dir, codex_home)}
 
 
 if __name__ == "__main__":

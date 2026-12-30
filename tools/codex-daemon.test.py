@@ -56,6 +56,21 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual(self.rpc.call.call_args_list[-1][0][1]['cursor'], 'page2')
         self.assertTrue(all(call[0][0] == self.home for call in self.cli.call_args_list))
 
+    def test_verify_detects_stale_tiers_inputs_defaults_and_multi_agent_settings(self):
+        entry = {'slug': 'first', 'service_tiers': [{'id': 'priority'}], 'input_modalities': ['text', 'image'],
+                 'default_reasoning_level': 'high', 'multi_agent_version': 'v2'}
+        self.catalog.write_text(json.dumps({'models': [entry]}))
+        row = {'model': 'first', 'serviceTiers': [{'id': 'priority', 'name': 'Fast'}],
+               'inputModalities': ['text', 'image'], 'defaultReasoningEffort': 'high', 'multiAgentVersion': 'v2'}
+        with patch.object(daemon, 'CodexRpc', return_value=self.rpc):
+            self.rpc.call.side_effect = [{'config': self.config}, {'data': [row]}]
+            self.assertTrue(daemon.verify(self.home, self.config)['catalogMatches'])
+            for field, stale in [('serviceTiers', []), ('inputModalities', ['text']),
+                                 ('defaultReasoningEffort', 'low'), ('multiAgentVersion', 'v1')]:
+                self.rpc.call.side_effect = [{'config': self.config}, {'data': [{**row, field: stale}]}]
+                with self.assertRaisesRegex(RuntimeError, field):
+                    daemon.verify(self.home, self.config)
+
     def test_missing_control_socket_starts_and_verifies_the_daemon(self):
         self.cli.side_effect = [result('  restart   Restart\n  start   Start\n'),
                                self.socket_failure(), result(), result(json.dumps(self.version))]

@@ -292,7 +292,7 @@ def main():
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--codex-home", type=Path, required=True)
-    home = parser.parse_args().codex_home.expanduser().resolve()
+    home = discovery.resolve_home(parser.parse_args().codex_home)
     request = json.load(sys.stdin)
     action = request.get("action")
     if action == "sessions":

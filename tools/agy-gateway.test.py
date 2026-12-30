@@ -140,6 +140,26 @@ class AgyGatewayTest(unittest.TestCase):
         self.assertTrue(res['skipped'])
         self.assertFalse(res['native']['active'])
 
+    def test_cloud_gateway_auth_and_model_catalog_survive_refresh_and_restore(self):
+        cfg = self.cfg_path()
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        original = {'theme': 'dark'}
+        cfg.write_text(json.dumps(original), encoding='utf-8')
+        gateway = {'baseUrl': 'https://magpie.invalid', 'apiKey': 'CLOUD_KEY_FOR_TEST'}
+        result = MOD.dispatch({'action': 'agy-gateway-cloud', 'tool': 'agy-gateway', 'model': 'gemini-cloud',
+            'extra': ['gemini-cloud', 'other'], 'gateway': gateway}, self.home)
+        self.assertEqual(result['count'], 2)
+        value = json.loads(cfg.read_bytes())['gateway']
+        self.assertEqual(value['baseUrl'], gateway['baseUrl'])
+        self.assertEqual(value['apiKey'], gateway['apiKey'])
+        skipped = MOD.dispatch({'action': 'agy-gateway-catalog', 'extra': ['gemini-new']}, self.home)
+        self.assertTrue(skipped['skipped'])
+        MOD.dispatch({'action': 'agy-gateway-cloud', 'tool': 'agy-gateway', 'model': 'gemini-new',
+            'extra': ['gemini-new'], 'gateway': gateway}, self.home)
+        self.assertEqual(json.loads(cfg.read_bytes())['gateway']['apiKey'], gateway['apiKey'])
+        MOD.dispatch({'action': 'restore', 'tool': 'agy-gateway'}, self.home)
+        self.assertEqual(json.loads(cfg.read_bytes()), original)
+
 
 if __name__ == '__main__':
     unittest.main()

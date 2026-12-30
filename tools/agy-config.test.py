@@ -57,6 +57,19 @@ class AgyTests(unittest.TestCase):
         self.assertEqual(agy.without_block(profile), self.original)
         self.assertIn(b'GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:3425 command agy', profile)
 
+    def test_cloud_gateway_credentials_are_saved_in_private_overlay_and_survive_catalog_refresh(self):
+        gateway = {'baseUrl': 'https://magpie.invalid', 'apiKey': 'CLOUD_KEY_FOR_TEST', 'auth': 'apiKey'}
+        self.apply(action='agy-cloud', gateway=gateway, extra=['gemini-cloud', 'other-cloud'])
+        config = json.loads(self.settings.read_bytes())
+        self.assertEqual(config['gateway'], {'baseUrl': gateway['baseUrl'], 'apiKey': gateway['apiKey']})
+        self.assertIn(b'_mps_url=', (self.home / '.bashrc').read_bytes())
+        self.assertIn(b'GOOGLE_GEMINI_BASE_URL="$_mps_url" GEMINI_API_KEY="$_mps_key"', (self.home / '.bashrc').read_bytes())
+        refreshed = agy.dispatch({'action': 'agy-catalog', 'extra': ['gemini-new']}, self.home)
+        self.assertTrue(refreshed['skipped'])
+        self.assertEqual(agy.dispatch({'action': 'agy-cloud', 'tool': 'agy', 'port': 3425, 'model': 'gemini-new',
+            'extra': ['gemini-new'], 'gateway': gateway}, self.home)['count'], 1)
+        self.assertEqual(json.loads(self.settings.read_bytes())['gateway'], config['gateway'])
+
     def test_restore_is_byte_exact_for_unchanged_startup_files(self):
         self.apply()
         result = agy.dispatch({'action': 'restore'}, self.home)

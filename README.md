@@ -60,7 +60,7 @@ The event list survives restarts in a capped `events.jsonl` in the same user dat
 3. Select a discovered alias under **Servers from local SSH configuration**. The panel scans `~/.ssh/config` and its `Include` files, including multiple files, wildcard paths and paths with spaces; **Rescan local SSH** refreshes the list. Discovery does not execute `Match exec` or proxy commands, or read private key contents. Actual connections use system OpenSSH and its original configuration, including jump hosts and other options.
 4. For a new alias, enter the address, user, SSH port and optional local private key path; these are saved to local `~/.ssh/config`. Choose a remote tunnel port, normally `3425`.
 5. Choose **Local key / SSH agent** or **Server password**. Key mode uses configured `IdentityFile` entries, default keys and the agent; load passphrase-protected keys into the agent first. Password mode connects directly without installing a key. Passwords stay only in panel process memory for connections and reconnects; they are cleared on exit and must be entered again under **Connection method** after restarting the panel. **Set up key login** remains a separate explicit action for generating a dedicated key and installing its public key.
-6. Turn on the server switch. Use **Check** to verify the remote HTTP path and **Test model** to make a small inference request.
+6. Turn on the server switch. Use **Check** to verify the remote HTTP path and **Test gateway model** to make a small inference request through the gateway.
 7. Optionally enable automatic start for the tunnel and automatic magpie configuration synchronization in Settings.
 
 Different physical servers may use the same remote port. Different users on the same physical server share the same remote port space, so they need different ports. The tunnel binds both ends to loopback; it is not a public reverse proxy.
@@ -69,7 +69,19 @@ The first SSH connection uses OpenSSH `StrictHostKeyChecking=accept-new`: a new 
 
 Local SSH files, private keys and passwords are never included in configuration sync to servers or in repository content. Discovery results are served only by the loopback panel. Runtime configuration, the password helper and new logs live in the user data directory outside the checkout. Git also ignores `hosts*.json`, `.ssh/`, environment files, private key files, logs, database snapshots and local exports. Source and tests use fictional server and conversation examples.
 
-## Native Codex, Claude Code and Antigravity CLI
+## Direct provider connections on this PC or a server
+
+Direct mode changes one CLI on one machine. Codex or Claude Code sends inference requests directly to the provider without going through Magpie or the reverse tunnel. Other clients keep their own settings. The panel edits CLI configuration and leaves the installed Magpie application intact.
+
+1. If Magpie manages the local CLI, disconnect it in Magpie or select a native model first. Close the client and its persistent backend. Use Python 3.7 or later, available as `python` on Windows or `python3` on the server.
+2. Choose a CLI under **Direct on this PC**, or select **Direct** for that CLI on a server card. Pick a compatible provider or enter an HTTPS base URL without credentials. Codex uses the Responses API, usually with a base ending in `/v1`. Claude Code uses the Anthropic API with `x-api-key` or Bearer authentication. Omit the full `/v1/responses` or `/v1/messages` request path.
+3. To stop local Magpie routing, fallback and regular background refreshes for that entry, confirm **Disable in Magpie** separately. This runs `magpie provider off` and **affects every client sharing the local gateway**, even when triggered from a server card. Disabled entries remain available for direct use. Check other entries for the same provider and any temporary pauses. Manual URLs have no linked switch.
+4. Check the provider's original model ID, supply a dedicated API key and confirm **Apply direct mode**. The panel does not export existing keys from Magpie. **The target CLI stores the dedicated key in plain text.** Codex uses `config.toml` under `CODEX_HOME`, defaulting to `~/.codex/`. Claude Code uses `~/.claude/settings.json`. Only a confirmed remote application sends the key over SSH. Verify the server identity first.
+5. Restart the client and its backend and verify in a new session. **Test gateway model** still uses the gateway. Direct mode skips Magpie routing, fallback, proxy settings and catalog updates. Model capabilities depend on the CLI and provider. Codex uses a separate `panel_direct` provider, so older conversations grouped by provider may be temporarily hidden.
+
+Choose **Restore original** in the same dialog to return to the configuration from before the first panel activation and restart the client. The provider switch is independent. Select **Enable in Magpie** separately if needed. Check CLI arguments, environment variables, profiles and later writes by Magpie for overrides. Previous calls, background tasks and other entries can still identify Magpie to the provider. Direct mode cannot guarantee invisibility.
+
+## Native Codex, Claude Code and Antigravity CLI through the gateway
 
 Server cards provide connect/restore buttons for Codex, Claude Code and Antigravity CLI. Install `agy` with `--settings` support on the server first; **Check** detects it and the panel never downloads a CLI automatically. After connecting, use the original commands:
 
@@ -86,7 +98,8 @@ No `codex-magpie` or `claude-magpie` wrapper is installed.
 ### Codex
 
 - In Codex 0.180.0, open `/model` and choose `codex/gpt-6.3-astra`. Persistent appears in the first reasoning menu. Open **More reasoning…** to find Ultra. Press `s` to use the selection for this session or Enter to make it the default.
-- The panel syncs Codex-specific efforts per model from Magpie and checks support in the installed Codex version. After refreshing the managed daemon, it verifies each model ID and its reasoning efforts.
+- During a Codex sync the panel requests Magpie's versioned catalog once for all selected servers. It synchronizes per-model reasoning levels and defaults, service tiers, input types, context limits and multi-agent settings. Matching models retain the installed Codex preset and its instructions. The panel never imports instructions or tool definitions from the gateway catalog. An older gateway can supply the ordinary inventory instead. If the two inventories disagree on model IDs, the previous Codex catalog stays in place and other agents can still sync.
+- After refreshing the managed daemon, the panel checks model IDs and reasoning levels. It also checks the default effort, input types, service tier IDs and multi-agent version when the client reports them. If only the versioned endpoint changes, use **Sync magpie config** to fetch it immediately. Status refreshes do not download this large catalog.
 - The panel keeps the existing `model_provider` ID so existing Codex conversations remain in the same provider/history list.
 - It redirects that provider to `http://127.0.0.1:<remote-port>/v1`, uses the Responses API, and uses a local placeholder bearer token. Real upstream credentials stay on the Windows magpie instance.
 - It writes `~/.codex/magpie-models.json` and registers it through `model_catalog_json`, allowing `/model` to list the live magpie models and their available reasoning levels.
@@ -107,7 +120,8 @@ Incomplete catalogs and duplicate IDs leave the previous cache intact. With auto
 
 - It updates `~/.claude/settings.json` with the remote magpie URL, model, and authentication token.
 - The **bypassPermissions** option is off by default in a fresh installation. Enable it in Settings only for servers and projects you trust; it skips Claude Code permission prompts and is a significant security tradeoff.
-- The panel records per-model compaction windows when the local OpenCode metadata provides them. It sets a 320k auto-compaction threshold for 400k models and caps the output budget at 32768 tokens, leaving room for generation and context growth before the upstream limit.
+- New connections preserve user output limits, compaction preferences and network settings. Magpie or local OpenCode model limits supply missing compaction thresholds. For example, a 400k window gets a 320k threshold. Sync updates only thresholds still owned by the panel.
+- For an older connection, sync removes the panel's 32768-token cap or restores the original limit only if the applied settings and original snapshot still match their recorded hashes. It keeps the existing restriction on nonessential traffic. Restore and reconnect to apply the original network settings. Review local edits before confirming a restore.
 
 ### Antigravity CLI (agy)
 
@@ -122,7 +136,29 @@ This connects **agy as a client of magpie**. It does not copy Google login token
 
 Codex and Claude integrations save one fixed snapshot of the original bytes before changing a file, without accumulating repeated backups. Use **Restore Codex** or **Restore Claude** to restore the panel-managed settings from before connecting. If the config changed, restore asks for confirmation and resets only the fields managed by the panel, preserving other current settings. Edited managed fields are replaced, and no extra current-file backup is created. Without a conflict, restore writes back the original snapshot. Restoring Codex also restarts its background app-server to clear the cached catalog. This interrupts running Codex tasks; close and reopen any Codex TUI, and reload the Codex window in VS Code, to pick up the restored list.
 
+## Magpie source switching
+
+The Config sync page has one source selector for every remote Agent. Choose **Local Magpie · SSH reverse tunnel** when the servers should reach Magpie on this PC through the reverse tunnel. Choose **Cloud Magpie · direct remote access** when the servers should call your cloud deployment with its own HTTPS endpoint and key. The panel stores the selected source and uses the same synchronization detail view for both.
+
+Choose **Apply source and sync** after changing the selector. Cloud mode verifies the credentials through `/v1/models`, reads the optional versioned Codex catalog with `client_version=0.180.0`, then synchronizes Codex, Claude Code, OpenCode, Antigravity CLI (`agy`) and the Antigravity shared gateway on every configured SSH server. T3 Antigravity is included when that server uses this project's ACP launcher. Other T3 installations are marked as skipped.
+
+Use a base URL such as `https://magpie.example.com/v1`. The panel adds the protocol paths itself. Leave query parameters, credentials, `/models`, `/responses`, `/messages` and `/v1beta` out of the base URL. Cloud Magpie needs OpenAI Responses, Anthropic Messages and Gemini `/v1beta` compatibility with the selected authentication scheme.
+
+Cloud mode is manual. It stops the local Magpie file watcher and polling loop, so the panel does not repeatedly inspect the local gateway while remote Agents are using the cloud source. Press **Sync all** or apply the source again after a cloud model change. A successful sync schedules a verified refresh of each active managed Codex daemon. If Codex is busy, the refresh waits and retries.
+
+Switching back to local first checks that the local Magpie is reachable, then migrates the Agents managed by this panel back to the SSH tunnel. The panel preserves original login state, third-party direct providers and unrelated Agent settings. A local sync can then use trigger mode or check mode.
+
+The cloud key stays in `cloud-magpie.json` under the panel user's local data directory. It is sent to SSH helpers through standard input and is saved in the target Agent configuration required by that client. Sync only to servers you administer and trust. The detail table reports each Agent independently, so one failed target can be retried without hiding the other results.
+
+Codex receives its separate cloud catalog and its supported reasoning levels, including `ultra` and `persistent` when both the Magpie catalog and the installed remote Codex support them. The panel also synchronizes service tiers, input types, context limits and multi-agent metadata. If either level is missing, update the remote Codex installation and confirm that the cloud versioned `/v1/models?client_version=0.180.0` response contains that level, then run **Sync all** again. Existing TUI and VS Code clients can keep an older cached picker and may need to be reopened after the verified daemon refresh.
+
+Codex uses the cloud OpenAI-compatible `/v1` endpoint. Claude Code uses the Anthropic API root and the selected authentication scheme. OpenCode gets a `magpie-cloud` provider while its existing `magpie` provider remains available for migration. `agy` and the Antigravity shared gateway use the Gemini API. T3 catalog refresh also requires the project ACP launcher, Node.js 22 and a running T3 service.
+
+Codex, Claude Code, OpenCode and Antigravity keep one fixed panel snapshot for their original configuration. Repeated source changes update the managed fields without creating rolling backups. A configuration changed after activation causes that Agent to report a conflict and stops the overwrite until the current settings are reviewed.
+
 ## OpenCode and automatic synchronization
+
+When Magpie supplies both `provider.magpie` and `providers.magpie`, the panel writes both in one operation. OpenCode 1.x can then read the older format while 2.x keeps its own options and variants. Model counts include each route once.
 
 Use **Sync OpenCode config** on a server card to merge the local magpie provider into the remote OpenCode configuration. The panel keeps the other providers and settings, updates the remote `baseURL` to that server's tunnel port, and updates the live model list.
 
@@ -145,9 +181,11 @@ Current Codex versions reject an empty custom model catalog. When the gateway re
 
 Only an explicit allowlist of client metadata is sent: recognized runtime packages, model IDs and names, reasoning variants, safe generation settings, supported compatibility flags, capabilities, costs and context/output limits. Unknown fields, custom runtime paths, arbitrary request bodies, headers, environment values and `{env:...}` / `{file:...}` expansions are excluded. Custom extensions outside this allowlist need a manual remote merge. The remote provider uses the fixed `magpie` placeholder token; upstream credentials, login files, quotas and other local gateway data stay on this PC.
 
-The Codex catalog is built from the live model IDs and local OpenCode metadata. A model appearing in `/model` does not by itself prove that every upstream model supports Codex tool calls; verify models before relying on them for unattended work.
+The panel fills missing model declarations in both OpenCode config formats from the live inventory. Antigravity and Claude can use live metadata even without a local OpenCode provider. A listed model or service tier describes client options. Actual tool execution, media support, throughput, billing and access depend on the gateway and upstream provider. Features tied to a native account or cloud service can still require the original login.
 
 ## Repairing Codex history compatibility
+
+If Windows blocks an untrusted directory junction with error 448, point `CODEX_HOME` at the physical directory and restart the panel. The panel leaves Windows trust policy unchanged and rejects links inside the history directories.
 
 One operation handles three history errors: `The requested item was created under a different Azure OpenAI resource`, `The encrypted content ... could not be verified` / `Encrypted content could not be decrypted or parsed`, and `Item ... not found` / `store=false`. `Error running remote compact task` is an outer label; inspect its attached inner error. Healthy history can contain ciphertext and server IDs; finding them does not prove a fault or justify routine cleanup.
 

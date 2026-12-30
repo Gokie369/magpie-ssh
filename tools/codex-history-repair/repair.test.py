@@ -299,6 +299,7 @@ class RepairTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows directory junction")
     def test_codx_home_junction_allows_its_own_paths_but_not_nested_links(self):
+        from windows_test_paths import usable_alias
         base = Path(self.temporary.name)
         target = base / "real-home"
         target.mkdir()
@@ -312,9 +313,10 @@ class RepairTests(unittest.TestCase):
             source = sessions / "rollout.jsonl"
             source.write_bytes(
                 b'{"type":"session_meta","payload":{"id":"11111111-2222-4333-8444-555555555555"}}\n')
-            linked = link / "sessions" / "rollout.jsonl"
-            self.assertEqual(repair.scoped_history_path(link, linked), source.resolve())
-            plan = repair.HistoryPlan(link, source, THREAD)
+            alias = usable_alias(self, link, target, lambda: repair.scoped_history_path(link, source))
+            linked = alias / "sessions" / "rollout.jsonl"
+            self.assertEqual(repair.scoped_history_path(alias, linked), source.resolve())
+            plan = repair.HistoryPlan(alias, source, THREAD)
             self.assertEqual(plan.source, source.resolve())
             self.assertEqual(plan.report_fields(), {})
             plan.require_unchanged()
@@ -325,11 +327,11 @@ class RepairTests(unittest.TestCase):
             subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(nested), str(outside)],
                            check=True, stdout=subprocess.PIPE)
             with self.assertRaisesRegex(RuntimeError, "符号链接"):
-                repair.scoped_history_path(link, link / "sessions/nested/rollout.jsonl")
+                repair.scoped_history_path(alias, alias / "sessions/nested/rollout.jsonl")
         finally:
             if nested is not None:
-                subprocess.run(["cmd.exe", "/d", "/c", "rmdir", str(nested)], stdout=subprocess.PIPE)
-            subprocess.run(["cmd.exe", "/d", "/c", "rmdir", str(link)], stdout=subprocess.PIPE)
+                nested.rmdir()
+            link.rmdir()
 
     def paginated_history(self, parent_rows=None, child_rows=None):
         physical = "66666666-7777-4888-8999-aaaaaaaaaaaa"

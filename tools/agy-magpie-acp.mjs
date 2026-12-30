@@ -19,7 +19,16 @@ const nativeModels = [
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 const error = (message, code = -32602) => Object.assign(new Error(message), { code });
 const modelId = m => PREFIX + m.id;
-const levels = m => (m?.reasoning_levels || m?.supported_reasoning_levels?.map(x => x.effort) || []).filter(x => typeof x === 'string');
+function levels(m) {
+  if (!m || m.reasoning === false) return [];
+  const list = Array.isArray(m.reasoning_levels) && m.reasoning_levels.length ? m.reasoning_levels : m.supported_reasoning_levels;
+  if (!Array.isArray(list)) return [];
+  return [...new Set(list.map(x => typeof x === 'string' ? x : x?.effort).filter(x => typeof x === 'string' && /^[a-z0-9_-]{1,32}$/i.test(x)))];
+}
+
+function nativeChoice(id, catalog) {
+  return typeof id === 'string' && !id.startsWith(PREFIX) && (nativeModels.includes(id) || !catalog.has(PREFIX + id));
+}
 const title = s => s.charAt(0).toUpperCase() + s.slice(1);
 const transport = url => url.protocol === 'https:' ? https : http;
 const send = m => process.stdout.write(JSON.stringify(m) + '\n');
@@ -61,9 +70,11 @@ export function routeRequest(requestPath, data, selection, catalog) {
   return { requestPath, data, model: m.id, effort: selection.effort };
 }
 
-function jsonRequest(url, apiKey) {
+function jsonRequest(url, apiKey, auth = 'bearer') {
   return new Promise((resolve, reject) => {
-    const req = transport(url).get(url, { headers: { Authorization: 'Bearer ' + apiKey, 'x-goog-api-key': apiKey }, timeout: 12000 }, res => {
+    const headers = { 'x-goog-api-key': apiKey };
+    if (auth === 'apiKey') headers['x-api-key'] = apiKey; else headers.Authorization = 'Bearer ' + apiKey;
+    const req = transport(url).get(url, { headers, timeout: 12000 }, res => {
       let body = '';
       let size = 0, tooLarge = false;
       res.setEncoding('utf8');
@@ -94,12 +105,13 @@ function profileArg(args) {
 }
 
 export class Bridge {
-  constructor({ upstream, binary, args, emit = send, stateDir, apiKey = process.env.GEMINI_API_KEY || 'magpie' }) {
+  constructor({ upstream, binary, args, emit = send, stateDir, apiKey = process.env.GEMINI_API_KEY || 'magpie', auth = 'bearer' }) {
     this.upstream = new URL(upstream);
     this.binary = binary;
     this.args = args;
     this.emit = emit;
     this.apiKey = apiKey;
+    this.auth = auth;
     this.stateDir = stateDir;
     this.workers = new Set();
     this.sessions = new Map();
@@ -154,7 +166,7 @@ export class Bridge {
     this.initParams = params;
     const catalogUrl = new URL(this.upstream);
     catalogUrl.pathname = catalogUrl.pathname.replace(/\/$/, '') + '/v1/models';
-    this.catalog = normalizeCatalog(await jsonRequest(catalogUrl, this.apiKey));
+    this.catalog = normalizeCatalog(await jsonRequest(catalogUrl, this.apiKey, this.auth));
     this.catalogFetchedAt = Date.now();
     if (this.closed) throw error('Magpie ACP bridge closed.', -32000);
     this.control = await this.createWorker();
@@ -173,7 +185,7 @@ export class Bridge {
       const catalogUrl = new URL(this.upstream);
       catalogUrl.pathname = catalogUrl.pathname.replace(/\/$/, '') + '/v1/models';
       try {
-        const next = normalizeCatalog(await jsonRequest(catalogUrl, this.apiKey), { allowEmpty: true });
+        const next = normalizeCatalog(await jsonRequest(catalogUrl, this.apiKey, this.auth), { allowEmpty: true });
         if (this.closed) return false;
         const signature = value => JSON.stringify([...value.entries()].sort(([a], [b]) => a.localeCompare(b)));
         if (signature(next) === signature(this.catalog)) return false;
@@ -412,7 +424,7 @@ class NativeWorker {
     return raw.map(o => {
       if (o.id === 'model') return { ...o, currentValue: selected?.id || o.currentValue, options: [
         ...[...b.catalog.values()].map(m => ({ value: modelId(m), name: 'Magpie · ' + (m.magpie_label || m.display_name || m.id) })),
-        ...o.options.filter(x => nativeModels.includes(x.value)).map(x => ({ ...x, name: 'Antigravity · ' + x.name })),
+        ...(o.options || []).filter(x => nativeChoice(x.value, b.catalog)).map(x => ({ ...x, name: 'Antigravity · ' + x.name })),
       ] };
       if (o.id === 'thought_level' && selected) return { ...o, currentValue: selected.effort || 'none', options: (levels(meta).length ? levels(meta) : ['none']).map(value => ({ value, name: title(value) })) };
       return o;
@@ -425,7 +437,7 @@ class NativeWorker {
     if (out.configOptions) out.configOptions = this.config();
     if (out.models) out.models = { ...out.models, currentModelId: this.selection?.id || out.models.currentModelId, availableModels: [
       ...[...this.bridge.catalog.values()].map(m => ({ modelId: modelId(m), name: 'Magpie · ' + (m.magpie_label || m.display_name || m.id) })),
-      ...(out.models.availableModels || []).filter(m => nativeModels.includes(m.modelId)),
+      ...(out.models.availableModels || []).filter(m => nativeChoice(m.modelId, this.bridge.catalog)),
     ] };
     return out;
   }
@@ -461,6 +473,8 @@ class NativeWorker {
     target.search = routed.requestPath.includes('?') ? routed.requestPath.slice(routed.requestPath.indexOf('?')) : '';
     const headers = stripHopByHopHeaders(req.headers);
     headers.host = target.host;
+    if (this.bridge.auth === 'apiKey') headers['x-api-key'] = this.bridge.apiKey;
+    else headers.authorization = 'Bearer ' + this.bridge.apiKey;
     if (routed.data) {
       delete headers['content-encoding'];
       delete headers['content-md5'];
@@ -496,7 +510,14 @@ async function main() {
     child.once('exit', (code, signal) => { process.exitCode = code ?? (signal ? 1 : 0); });
     return;
   }
-  const bridge = new Bridge({ upstream: process.env.GOOGLE_GEMINI_BASE_URL || 'http://127.0.0.1:3425', binary, args, stateDir: path.join(profileArg(args), 'magpie-bridge') });
+  let cloud = null;
+  try {
+    const configured = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.t3/userdata/antigravity-magpie-cloud.json'), 'utf8'));
+    if (typeof configured.baseUrl === 'string' && typeof configured.apiKey === 'string' && ['bearer', 'apiKey'].includes(configured.auth)) cloud = configured;
+  } catch {}
+  const bridge = new Bridge({ upstream: cloud?.baseUrl || process.env.GOOGLE_GEMINI_BASE_URL || 'http://127.0.0.1:3425',
+    apiKey: cloud?.apiKey || process.env.GEMINI_API_KEY || 'magpie', auth: cloud?.auth || 'bearer', binary, args,
+    stateDir: path.join(profileArg(args), 'magpie-bridge') });
   const input = readline.createInterface({ input: process.stdin });
   input.on('line', line => {
     let m;

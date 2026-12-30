@@ -60,7 +60,7 @@ wscript start-hidden.vbs
 3. 从“本机 SSH 配置中的服务器”选择扫描到的别名。面板读取 `~/.ssh/config` 和其中的 `Include` 文件，支持多个文件、通配符和含空格的路径；“重新扫描本机 SSH”可刷新列表。扫描不执行 `Match exec`、代理命令或读取私钥内容，真正连接仍由系统 OpenSSH 解释原始配置（包括跳板机及其他 SSH 设置）。
 4. 新别名可以手动填写地址、用户、SSH 端口和可选的本地私钥路径，保存到本机 `~/.ssh/config`。远程隧道端口通常填写 `3425`。
 5. 选择“本地密钥 / SSH Agent”或“服务器密码”。密钥模式复用 SSH 配置中的 `IdentityFile`、默认密钥和 Agent；有口令的密钥需先加入 Agent。密码模式直接使用密码，不安装密钥；密码只在本次面板进程内存中用于连接和重连，退出后清除，重启后在服务器卡片“连接方式”重新输入。若希望改成专用密钥，可单独使用“配置免密登录”，仅在明确点击此操作时生成密钥并安装公钥。
-6. 打开服务器卡片上的开关。用“检查”验证远程 HTTP 通路，用“推理测试”验证模型确实能返回文本。
+6. 打开服务器卡片上的开关。用“检查”验证远程 HTTP 通路，用“网关推理测试”验证网关模型能否返回文本。
 7. 可以开启“面板启动时自动开启隧道”和“自动同步 magpie 配置”。
 
 不同物理服务器可以使用相同远程端口。同一台物理服务器上的不同用户共享端口空间，需要使用不同端口。隧道两端都绑定回环地址，不是公开反向代理。
@@ -69,7 +69,19 @@ wscript start-hidden.vbs
 
 本地 SSH 文件、私钥和密码不会作为配置同步内容发送到远程或仓库。扫描结果仅供本机回环面板使用。运行配置、密码助手和新日志写入仓库外的用户数据目录；仓库还忽略 `hosts*.json`、`.ssh/`、环境变量文件、私钥文件、日志、数据库备份和本地导出。代码和测试使用虚构服务器与会话示例。
 
-## 原生接入 Codex、Claude Code 和 Antigravity CLI
+## 在本机或服务器直连供应商
+
+直连按机器和 CLI 生效。选中的 Codex 或 Claude Code 会直接访问供应商，推理请求不经过 Magpie 或反向隧道。其他客户端继续使用各自的配置。面板修改的是 CLI 配置，不修改 Magpie 程序。
+
+1. 如果 Magpie 正在管理本机 CLI，先在 Magpie 中断开该客户端或选回原生模型。关闭待切换的客户端及其常驻进程。本机需要可用的 `python` 命令，远端需要 `python3`，版本均为 3.7 或更高。
+2. 在“本机直连”中选择 Codex 或 Claude Code。要改服务器，请点对应服务器卡片中该 CLI 的“直连”。选择协议匹配的供应商，或手填不含密钥的 HTTPS 基础地址。Codex 使用 Responses API，地址通常以 `/v1` 结尾。Claude Code 使用 Anthropic API，按供应商要求选择 `x-api-key` 或 Bearer。不要填完整的 `/v1/responses` 或 `/v1/messages` 请求地址。
+3. 如需停止本机 Magpie 对该条目的路由、回退和常规后台刷新，单独确认“在 Magpie 中停用”。该开关调用 `magpie provider off`，**影响共用本机网关的所有客户端**，包括从远端直连弹窗操作时。停用项仍可直连。请核对同一供应商的其他条目和临时停用的到期时间。手填地址没有关联开关。
+4. 核对供应商原始模型 ID，填入专用 API Key，确认“应用直连”。面板不会从 Magpie 导出已有密钥。**专用密钥会明文保存在目标 CLI 配置中**。Codex 使用 `CODEX_HOME` 下的 `config.toml`，默认在 `~/.codex/`。Claude Code 使用 `~/.claude/settings.json`。只有确认远端应用时才会通过 SSH 发送专用密钥，请先核对服务器身份。
+5. 重新启动客户端和常驻后台，通过新会话验证。面板的“网关推理测试”仍走网关。直连不使用 Magpie 的路由、回退、代理或模型目录，模型能力由 CLI 和供应商决定。Codex 使用独立的 `panel_direct`，按供应商分组的旧会话可能暂时不可见。
+
+在同一弹窗点“恢复原配置”可还原面板首次接入前的配置，重启客户端后生效。恢复不会更改 Magpie 的供应商开关，需要时单独点“在 Magpie 中启用”。请检查 CLI 启动参数、环境变量、配置档和 Magpie 后续写入是否覆盖了直连设置。已有请求、后台任务和其他条目仍可能被供应商识别，直连无法保证供应商看不到任何 Magpie 活动。
+
+## 通过网关原生接入 Codex、Claude Code 和 Antigravity CLI
 
 服务器卡片提供 Codex、Claude Code 和 Antigravity CLI 的接入/恢复按钮。Antigravity CLI 需先在服务器安装 `agy`（支持 `--settings`）；点击“检查”会检测安装情况，未安装时不会自动下载。接入后仍然使用原生命令：
 
@@ -86,7 +98,8 @@ claude --model <magpie-model-id>
 ### Codex
 
 - 在 Codex 0.180.0 中，输入 `/model` 并选择 `codex/gpt-6.3-astra`。Persistent 在第一层推理菜单，Ultra 在 **More reasoning…** 子菜单。按 `s` 只对当前会话生效，按回车设为默认值。
-- 面板按模型同步 Magpie 提供的 Codex 专用推理档位，并检查远端 Codex 版本支持的档位。刷新托管后台后，面板会逐项核对模型 ID 和推理档位。
+- 同步 Codex 时，面板只请求一次 Magpie 的版本化目录，供本轮所选服务器共用。按模型同步推理档位及默认值、服务档位、输入类型、上下文窗口和多代理设置。匹配到远端 Codex 内置模型时，保留原版模板和指令。面板不会从网关目录导入提示词或工具定义。旧版网关可回退到普通模型列表。两份列表的模型 ID 不一致时，保留原 Codex 目录，其他 Agent 仍可同步。
+- 托管后台刷新后，面板逐项核对模型 ID 和推理档位。客户端提供默认推理档位、输入类型、服务档位 ID 和多代理版本时也一并核对。只有版本化接口发生变化时，可点击“同步 magpie 配置”立即获取最新目录。日常刷新状态不会下载这份大目录。
 - 保留原来的 `model_provider` ID，因此已有 Codex 会话仍属于原来的 provider/history 列表。
 - 把该 provider 指向 `http://127.0.0.1:<远程端口>/v1`，使用 Responses API 和本地占位 bearer token。真实上游凭据仍保留在 Windows 本机的 magpie 中。
 - 写入 `~/.codex/magpie-models.json`，通过 `model_catalog_json` 注册实时 magpie 模型和可用的思考程度，之后可以在 `/model` 中选择。
@@ -107,7 +120,8 @@ Codex 配置通过完整 TOML 解析器读取，写入前校验编辑后的语�
 
 - 修改 `~/.claude/settings.json`，写入远程 magpie 地址、模型和认证 token。
 - 新安装默认关闭 `bypassPermissions`。只有在确认服务器和项目可信时，才在“设置”里开启；它会跳过 Claude Code 的权限确认，安全风险较高。
-- 如果本机 OpenCode 元数据提供了模型窗口，面板会写入每个模型对应的压缩窗口设置。
+- 新接入时保留用户设置的输出上限、压缩阈值和网络偏好。缺失的压缩阈值由 Magpie 或本机 OpenCode 提供的窗口大小推算，例如 40 万窗口对应 32 万压缩阈值。后续同步仅更新仍由面板管理的阈值。
+- 旧版接入仅在当前配置和原始快照的哈希都匹配时，才会移除面板写入的 32768 输出上限或恢复用户原值。自动同步会保留原有的非必要网络请求限制。如需使用接入前的网络设置，请先核对本地修改，再恢复原配置并重新接入。
 
 ### Antigravity CLI（agy）
 
@@ -122,9 +136,31 @@ Codex 配置通过完整 TOML 解析器读取，写入前校验编辑后的语�
 
 Codex/Claude 接入都会先按字节保存一份固定原始快照，不会反复追加备份。点击“恢复 Codex”或“恢复 Claude”即可恢复接入前由面板管理的配置。若配置已被修改，恢复前会要求确认，并只还原面板管理的字段，保留其他当前设置；被修改过的管理字段会被覆盖，不会另建当前文件备份。配置未发生冲突时，恢复会写回原始快照。恢复 Codex 时，面板还会重启它的后台 app-server，以清除缓存的模型目录。重启会中断正在运行的 Codex 任务；之后请退出并重新打开 Codex TUI，VS Code 里的 Codex 窗口也要重新加载，列表才会更新。
 
+## Magpie 来源切换
+
+“配置同步”页面提供一个统一的来源选择，所有远端 Agent 都使用这里的选择。选择“本地 Magpie · SSH 反向隧道”时，服务器通过 SSH 反向隧道访问本机 Magpie。选择“云端 Magpie · 远程直连”时，服务器使用云端部署的 HTTPS 地址和 Key。面板会保存来源选择，两种来源共用同一套同步详情。
+
+切换后点击“应用来源并同步”。云端模式先通过 `/v1/models` 验证凭据，再尝试读取带 `client_version=0.180.0` 的版本化 Codex 目录，随后同步每台 SSH 服务器上的 Codex、Claude Code、OpenCode、Antigravity CLI（`agy`）和 Antigravity 共享网关。服务器使用本项目 ACP 启动器时也会同步 T3 Antigravity，其他 T3 安装会显示跳过。
+
+基础地址可以填写 `https://magpie.example.com/v1`。协议路径由面板自动补齐。地址中不要加入查询参数、凭据、`/models`、`/responses`、`/messages` 或 `/v1beta`。云端 Magpie 需要按所选认证方式支持 OpenAI Responses、Anthropic Messages 和 Gemini `/v1beta`。
+
+云端模式采用手动同步。进入云端模式后，本机 Magpie 的文件监听和检查循环会停止，面板不会在远端使用云端来源时反复检查本机网关。云端模型发生变化时，点击“同步全部”或再次应用来源即可。同步成功后，已接入且正在运行的 Codex 后台会自动安排验证刷新。Codex 正在执行任务时会等待并重试。
+
+切回本地时，面板先检查本机 Magpie 是否可用，再把本项目管理的 Agent 从云端配置迁回 SSH 隧道。原始登录态、第三方直连 provider 和其他无关设置会保留。切回后可以继续使用“触发机制”或“检查模式”进行本地同步。
+
+云端 Key 保存在面板本机用户数据目录的 `cloud-magpie.json` 中，通过 SSH 标准输入交给远端助手，并保存到该客户端所需的 Agent 配置中。请只同步到你管理且可信的服务器。同步详情会分别记录每个 Agent，单个失败项可以单独重试，不会掩盖其他结果。
+
+Codex 会接收独立的云端模型目录和可用思考档位。当 Magpie 目录和远端安装的 Codex 都支持时，`ultra` 与 `persistent` 会一并出现。服务档位、输入类型、上下文窗口和多代理元数据也会同步。如果缺少这两个档位，请先更新服务器上的 Codex，确认云端的版本化 `/v1/models?client_version=0.180.0` 响应包含对应档位，再点击“同步全部”。已经打开的 TUI 或 VS Code 可能缓存旧的模型选择器，后台验证刷新后需要重新打开客户端。
+
+Codex 使用云端 OpenAI 兼容 `/v1` 地址。Claude Code 使用 Anthropic API 根地址和所选认证方式。OpenCode 会写入 `magpie-cloud` provider，同时保留现有 `magpie` provider 供回迁使用。`agy` 和 Antigravity 共享网关使用 Gemini API。T3 目录刷新还要求服务器安装项目 ACP 启动器、Node.js 22，并运行 T3 服务。
+
+Codex、Claude Code、OpenCode 和 Antigravity 都只保留一份面板接入前的固定快照。反复切换来源只更新面板管理的字段，不会不断创建备份。Agent 配置在接入后被改动时会报告冲突并停止覆盖，方便先检查当前配置。
+
 ## OpenCode 和自动同步
 
 在服务器卡片上点击“同步 OpenCode 配置”，会把本机 magpie provider 合并到远程 OpenCode 配置中。其他 provider 和设置会保留，远程 `baseURL` 会按该服务器的隧道端口更新，模型列表也会同步。
+
+若本机 Magpie 同时提供 `provider.magpie` 和 `providers.magpie`，面板会一次写入两份配置。OpenCode 1.x 可读取旧格式，2.x 保留自己的选项和推理档位。相同模型只计数一次。
 
 面板会监视本机以下内容：
 
@@ -145,9 +181,11 @@ Codex/Claude 接入都会先按字节保存一份固定原始快照，不会反�
 
 发送的客户端元数据采用显式白名单：已知运行包、模型 ID 和名称、思考变体、安全的生成参数、已支持的兼容字段、能力、费用和上下文/输出上限。未知字段、自定义运行包路径、任意请求体、请求头、环境值及 `{env:...}` / `{file:...}` 引用均不发送；白名单外的自定义扩展需要在远端手动合并。远端使用固定的 `magpie` 占位 token，上游凭据、登录文件、额度等本机网关数据留在本机。
 
-Codex 模型目录由实时模型 ID 和本机 OpenCode 元数据生成。模型出现在 `/model` 中，并不代表它已经验证支持 Codex 工具调用；重要任务前请先单独测试。
+面板会按实时目录补齐两种 OpenCode 配置中缺失的模型信息。即使本机没有配置 OpenCode 的 Magpie 提供商，Antigravity 和 Claude 也能使用网关返回的模型信息。菜单中的模型和服务档位表示客户端可选项。工具调用、多媒体输入、实际速度、计费和授权取决于网关与上游服务，账号或云服务专属功能可能仍需恢复原版登录。
 
 ## Codex 历史兼容修复
+
+若 Windows 因目录联接不受信任而报告错误 448，请将 `CODEX_HOME` 指向真实目录并重启面板。面板保留系统信任策略，拒绝跟随历史目录内部的链接。
 
 一次处理三类历史兼容错误：`The requested item was created under a different Azure OpenAI resource`、`The encrypted content ... could not be verified` / `Encrypted content could not be decrypted or parsed`，以及 `Item ... not found` / `store=false`。`Error running remote compact task` 是外层提示，适用范围仍看后面附带的内层错误。正常历史也会包含密文和服务端 ID，发现它们并不证明会话有故障，不应定期清理。
 

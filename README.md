@@ -142,7 +142,7 @@ The Config sync page has one source selector for every remote Agent. Choose **Lo
 
 Choose **Apply source and sync** after changing the selector. Cloud mode verifies the credentials through `/v1/models`, reads the optional versioned Codex catalog with `client_version=0.180.0`, then synchronizes Codex, Claude Code, OpenCode, Antigravity CLI (`agy`) and the Antigravity shared gateway on every configured SSH server. T3 Antigravity is included when that server uses this project's ACP launcher. Other T3 installations are marked as skipped.
 
-Use a base URL such as `https://magpie.example.com/v1`. The panel adds the protocol paths itself. Leave query parameters, credentials, `/models`, `/responses`, `/messages` and `/v1beta` out of the base URL. Cloud Magpie needs OpenAI Responses, Anthropic Messages and Gemini `/v1beta` compatibility with the selected authentication scheme.
+Use a base URL such as `https://magpie.example.com/v1`. The panel adds the protocol paths itself. Leave query parameters, credentials, `/models`, `/responses`, `/messages` and `/v1beta` out of the base URL. Cloud Magpie needs one gateway key with OpenAI Responses, Anthropic Messages and Gemini `/v1beta` compatibility. The panel sends it as `Authorization: Bearer <gateway key>`.
 
 Cloud mode is manual. It stops the local Magpie file watcher and polling loop, so the panel does not repeatedly inspect the local gateway while remote Agents are using the cloud source. Press **Sync all** or apply the source again after a cloud model change. A successful sync schedules a verified refresh of each active managed Codex daemon. If Codex is busy, the refresh waits and retries.
 
@@ -152,7 +152,7 @@ The cloud key stays in `cloud-magpie.json` under the panel user's local data dir
 
 Codex receives its separate cloud catalog and its supported reasoning levels, including `ultra` and `persistent` when both the Magpie catalog and the installed remote Codex support them. The panel also synchronizes service tiers, input types, context limits and multi-agent metadata. If either level is missing, update the remote Codex installation and confirm that the cloud versioned `/v1/models?client_version=0.180.0` response contains that level, then run **Sync all** again. Existing TUI and VS Code clients can keep an older cached picker and may need to be reopened after the verified daemon refresh.
 
-Codex uses the cloud OpenAI-compatible `/v1` endpoint. Claude Code uses the Anthropic API root and the selected authentication scheme. OpenCode gets a `magpie-cloud` provider while its existing `magpie` provider remains available for migration. `agy` and the Antigravity shared gateway use the Gemini API. T3 catalog refresh also requires the project ACP launcher, Node.js 22 and a running T3 service.
+Codex uses the cloud OpenAI-compatible `/v1` endpoint. Claude Code uses the Anthropic API root with the same gateway key. OpenCode gets a `magpie-cloud` provider while its existing `magpie` provider remains available for migration. `agy` and the Antigravity shared gateway use the Gemini API. T3 catalog refresh also requires the project ACP launcher, Node.js 22 and a running T3 service.
 
 Codex, Claude Code, OpenCode and Antigravity keep one fixed panel snapshot for their original configuration. Repeated source changes update the managed fields without creating rolling backups. A configuration changed after activation causes that Agent to report a conflict and stops the overwrite until the current settings are reviewed.
 

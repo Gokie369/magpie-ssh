@@ -2266,7 +2266,7 @@ test('cloud Magpie verifies credentials, syncs protocol configs to every Agent a
   };
   try {
     const response = await fetch(base + '/api/cloud-magpie/sync', { method: 'POST', headers,
-      body: JSON.stringify({ baseUrl: cloudUrl, apiKey: cloudKey, auth: 'bearer' }) });
+      body: JSON.stringify({ baseUrl: cloudUrl, apiKey: cloudKey }) });
     assert.equal(response.status, 200);
     const body = await response.text();
     assert.ok(!body.includes(cloudKey));
@@ -2292,7 +2292,7 @@ test('cloud Magpie verifies credentials, syncs protocol configs to every Agent a
     assert.ok(stored.includes(cloudKey), 'credential stays in the private local cloud configuration file');
     global.fetch = async (url, options) => String(url).startsWith(base) ? previousFetch(url, options) : ({ ok: false, status: 401 });
     const failed = await fetch(base + '/api/cloud-magpie/sync', { method: 'POST', headers,
-      body: JSON.stringify({ baseUrl: cloudUrl, apiKey: cloudKey, auth: 'bearer' }) });
+      body: JSON.stringify({ baseUrl: cloudUrl, apiKey: cloudKey }) });
     assert.equal(failed.status, 401);
     assert.ok(!(await failed.text()).includes(cloudKey));
   } finally {

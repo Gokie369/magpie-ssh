@@ -142,7 +142,7 @@ Codex/Claude 接入都会先按字节保存一份固定原始快照，不会反�
 
 切换后点击“应用来源并同步”。云端模式先通过 `/v1/models` 验证凭据，再尝试读取带 `client_version=0.180.0` 的版本化 Codex 目录，随后同步每台 SSH 服务器上的 Codex、Claude Code、OpenCode、Antigravity CLI（`agy`）和 Antigravity 共享网关。服务器使用本项目 ACP 启动器时也会同步 T3 Antigravity，其他 T3 安装会显示跳过。
 
-基础地址可以填写 `https://magpie.example.com/v1`。协议路径由面板自动补齐。地址中不要加入查询参数、凭据、`/models`、`/responses`、`/messages` 或 `/v1beta`。云端 Magpie 需要按所选认证方式支持 OpenAI Responses、Anthropic Messages 和 Gemini `/v1beta`。
+基础地址可以填写 `https://magpie.example.com/v1`。协议路径由面板自动补齐。地址中不要加入查询参数、凭据、`/models`、`/responses`、`/messages` 或 `/v1beta`。云端 Magpie 只需要同一把网关 Key，并支持 OpenAI Responses、Anthropic Messages 和 Gemini `/v1beta`。面板会用 `Authorization: Bearer <网关 Key>` 访问这些协议。
 
 云端模式采用手动同步。进入云端模式后，本机 Magpie 的文件监听和检查循环会停止，面板不会在远端使用云端来源时反复检查本机网关。云端模型发生变化时，点击“同步全部”或再次应用来源即可。同步成功后，已接入且正在运行的 Codex 后台会自动安排验证刷新。Codex 正在执行任务时会等待并重试。
 
@@ -152,7 +152,7 @@ Codex/Claude 接入都会先按字节保存一份固定原始快照，不会反�
 
 Codex 会接收独立的云端模型目录和可用思考档位。当 Magpie 目录和远端安装的 Codex 都支持时，`ultra` 与 `persistent` 会一并出现。服务档位、输入类型、上下文窗口和多代理元数据也会同步。如果缺少这两个档位，请先更新服务器上的 Codex，确认云端的版本化 `/v1/models?client_version=0.180.0` 响应包含对应档位，再点击“同步全部”。已经打开的 TUI 或 VS Code 可能缓存旧的模型选择器，后台验证刷新后需要重新打开客户端。
 
-Codex 使用云端 OpenAI 兼容 `/v1` 地址。Claude Code 使用 Anthropic API 根地址和所选认证方式。OpenCode 会写入 `magpie-cloud` provider，同时保留现有 `magpie` provider 供回迁使用。`agy` 和 Antigravity 共享网关使用 Gemini API。T3 目录刷新还要求服务器安装项目 ACP 启动器、Node.js 22，并运行 T3 服务。
+Codex 使用云端 OpenAI 兼容 `/v1` 地址。Claude Code 使用 Anthropic API 根地址和同一把网关 Key。OpenCode 会写入 `magpie-cloud` provider，同时保留现有 `magpie` provider 供回迁使用。`agy` 和 Antigravity 共享网关使用 Gemini API。T3 目录刷新还要求服务器安装项目 ACP 启动器、Node.js 22，并运行 T3 服务。
 
 Codex、Claude Code、OpenCode 和 Antigravity 都只保留一份面板接入前的固定快照。反复切换来源只更新面板管理的字段，不会不断创建备份。Agent 配置在接入后被改动时会报告冲突并停止覆盖，方便先检查当前配置。
 

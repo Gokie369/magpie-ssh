@@ -22,6 +22,11 @@ def rewrite_model_refs(value, old_provider, new_provider):
     return changed
 
 
+def is_magpie_provider_name(value):
+    """Recognize names written by older panel releases regardless of casing."""
+    return isinstance(value, str) and value.strip().casefold() in ("magpie", "magpie cloud")
+
+
 def sync(file, section, provider, authoritative=True, legacy_provider=None, provider_name="magpie", legacy_provider_name=None):
     if (section not in ("provider", "providers") or not isinstance(provider, dict)
             or not isinstance(provider_name, str) or not provider_name or len(provider_name) > 64):
@@ -53,7 +58,7 @@ def sync(file, section, provider, authoritative=True, legacy_provider=None, prov
             legacy = config.get(name, {}).get(legacy_provider_name) if isinstance(config.get(name), dict) else None
             if legacy is None:
                 continue
-            if not isinstance(legacy, dict) or legacy.get('name') not in ('Magpie', 'Magpie Cloud'):
+            if not isinstance(legacy, dict) or not is_magpie_provider_name(legacy.get('name')):
                 raise ValueError('OpenCode legacy provider is not managed by Magpie')
             legacy_owned = True
     old_models = old.get("models", {}) if isinstance(old, dict) else {}

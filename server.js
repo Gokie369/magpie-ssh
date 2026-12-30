@@ -930,11 +930,22 @@ async function enrichCloudCodexCatalog(value) {
   if (!Array.isArray(body?.models)) return value;
   const baseIds = new Set(value.models);
   const versionedById = new Map();
+  const matchBaseId = candidates => {
+    const exact = candidates.find(id => baseIds.has(id));
+    if (exact) return exact;
+    const suffixMatches = new Set();
+    for (const candidate of candidates) {
+      for (const baseId of baseIds) {
+        if (baseId.endsWith('/' + candidate) || candidate.endsWith('/' + baseId)) suffixMatches.add(baseId);
+      }
+    }
+    return suffixMatches.size === 1 ? [...suffixMatches][0] : null;
+  };
   for (const item of body.models) {
     const raw = typeof item === 'string' ? { id: item } : item;
     if (!raw || typeof raw !== 'object') continue;
     const candidates = [raw.id, raw.slug, raw.name].filter(id => typeof id === 'string' && MODEL_RE.test(id));
-    const id = candidates.find(candidate => baseIds.has(candidate));
+    const id = matchBaseId(candidates);
     if (id && !versionedById.has(id)) versionedById.set(id, { ...raw, id });
   }
   const versioned = [...versionedById.values()];
@@ -996,13 +1007,19 @@ async function magpieStatus(force = true) {
 const MODEL_HINTS = { codex: [/gpt|codex/i], claude: [/claude/i], agy: [/gemini/i], 'agy-gateway': [/gemini/i], test: [/flash|mini|luna|haiku/i] };
 function pickModel(kind, models) {
   const configured = data.settings[kind === 'agy-gateway' ? 'agyModel' : kind + 'Model'];
-  if (configured) return configured;
+  if (configured && models.includes(configured)) return configured;
   for (const re of MODEL_HINTS[kind] || []) {
     const hit = models.find(id => re.test(id));
     if (hit) return hit;
   }
   if (models.length) return models[0];
   throw httpError(400, 'noModelForTool', { tool: kind === 'claude' ? 'Claude Code' : kind === 'codex' ? 'Codex' : kind === 'agy' ? 'Antigravity CLI' : kind === 'agy-gateway' ? 'Antigravity Gateway' : 'test' });
+}
+function selectedModel(kind, models, current = '') {
+  const configured = data.settings[kind === 'agy-gateway' ? 'agyModel' : kind + 'Model'];
+  if (configured && models.includes(configured)) return configured;
+  if (current && models.includes(current)) return current;
+  return pickModel(kind, models);
 }
 
 let magpieExeCache = null;
@@ -1412,9 +1429,11 @@ async function syncAllMagpie(reason = 'manual', selection = null, autoRefresh = 
 
         const nativeTargets = pendingTargets.filter(target => target !== 't3');
         if (nativeTargets.length) {
-          const claudeModel = fp.models.length ? pickModel('claude', fp.models) : (h.native?.claude?.model || '');
+          const claudeModel = fp.models.length ? selectedModel('claude', fp.models, native.claude?.model || '') : (native.claude?.model || '');
           const windows = Object.fromEntries(Object.entries(metadata).filter(([id]) => /claude/i.test(id)).map(([id, m]) => [id, m?.limit?.context]).filter(([, v]) => v));
           const contextWindow = Number(metadata[claudeModel]?.limit?.context) || 400000;
+          const codexModel = fp.models.length ? selectedModel('codex', fp.models, native.codex?.model || '')
+            : (native.codex?.model || data.settings.codexModel || '');
           const requests = [];
           if (nativeTargets.includes('opencode')) requests.push(opencodeSyncRequest(h.alias, fp));
           let codexError;
@@ -1423,23 +1442,24 @@ async function syncAllMagpie(reason = 'manual', selection = null, autoRefresh = 
               codexFields ??= codexSyncFields(fp);
               const cloudManaged = native.codex?.active && native.codex.mode === 'direct' && native.codex.provider === 'magpie-cloud';
               requests.push(cloudManaged ? { action: 'apply', syncTarget: 'codex', tool: 'codex', port: h.remotePort, force: false,
-                model: native.codex.model || data.settings.codexModel || fp.models[0] || '', extra: fp.models, metadata,
+                model: codexModel, extra: fp.models, metadata,
                 ...await codexFields } : { action: 'catalog', activeOnly: true,
-                model: native.codex?.model || data.settings.codexModel || fp.models[0] || '',
-                extra: fp.models, metadata, ...await codexFields, authoritative: true });
+                model: codexModel,
+                extra: fp.models, metadata, ...await codexFields, authoritative: true,
+                updateModel: !!data.settings.codexModel && fp.models.includes(data.settings.codexModel) });
             } catch (error) { codexError = error; }
           }
           if (nativeTargets.includes('claude')) {
             const cloudManaged = native.claude?.active && native.claude.mode === 'direct' && native.claude.provider === 'magpie-cloud';
             requests.push(cloudManaged ? { action: 'apply', syncTarget: 'claude', tool: 'claude', port: h.remotePort, force: false,
-              model: native.claude.model || claudeModel, extra: fp.models, metadata, contextWindow, windows,
+              model: selectedModel('claude', fp.models, native.claude?.model || claudeModel), extra: fp.models, metadata, contextWindow, windows,
             } : { action: 'claude-catalog', model: claudeModel, extra: fp.models, metadata, contextWindow, windows });
           }
           if (nativeTargets.includes('agy')) requests.push(native.agy?.active && native.agy.cloud
-            ? { action: 'apply', syncTarget: 'agy', tool: 'agy', port: h.remotePort, model: native.agy.model || pickModel('agy', fp.models), extra: fp.models, metadata, force: false }
+            ? { action: 'apply', syncTarget: 'agy', tool: 'agy', port: h.remotePort, model: selectedModel('agy', fp.models, native.agy.model || ''), extra: fp.models, metadata, force: false }
             : { action: 'agy-catalog', extra: fp.models, metadata });
           if (nativeTargets.includes('agyGateway')) requests.push(native['agy-gateway']?.active && native['agy-gateway'].cloud
-            ? { action: 'apply', syncTarget: 'agyGateway', tool: 'agy-gateway', port: h.remotePort, model: native['agy-gateway'].model || pickModel('agy-gateway', fp.models), extra: fp.models, metadata, force: false }
+            ? { action: 'apply', syncTarget: 'agyGateway', tool: 'agy-gateway', port: h.remotePort, model: selectedModel('agy-gateway', fp.models, native['agy-gateway'].model || ''), extra: fp.models, metadata, force: false }
             : { action: 'agy-gateway-catalog', extra: fp.models, metadata });
 
           let batch;
@@ -1578,9 +1598,7 @@ function needsClaudeVerification(target, record) {
 }
 const CLOUD_SYNC_TARGETS = ['codex', 'claude', 'opencode', 'agy', 'agyGateway', 't3'];
 function cloudModelFor(kind, models) {
-  const patterns = kind === 'claude' ? [/claude/i] : kind === 'agy' || kind === 'agyGateway' ? [/gemini|flash|pro/i] : [/gpt|codex/i];
-  for (const pattern of patterns) { const match = models.find(id => pattern.test(id)); if (match) return match; }
-  return models[0] || '';
+  return pickModel(kind, models);
 }
 function cloudMetadata(fp) {
   const result = {};
@@ -1610,12 +1628,12 @@ function cloudOpenCodeRequest(fp, config, metadata) {
   return { action: 'opencode-cloud', syncTarget: 'opencode', section: 'providers', providerName: 'magpie-cloud', legacyProviderName: 'magpie', authoritative: true,
     provider: { name: 'Magpie Cloud', npm: '@ai-sdk/openai-compatible', options, models } };
 }
-function cloudNativeRequests(fp, config) {
+function cloudNativeRequests(fp, config, native = {}) {
   const metadata = cloudMetadata(fp);
   const models = fp.models;
-  const codexModel = cloudModelFor('codex', models);
-  const claudeModel = cloudModelFor('claude', models);
-  const geminiModel = cloudModelFor('agy', models);
+  const codexModel = selectedModel('codex', models, native.codex?.model || '');
+  const claudeModel = selectedModel('claude', models, native.claude?.model || '');
+  const geminiModel = selectedModel('agy', models, native.agy?.model || native['agy-gateway']?.model || '');
   const anthropicBase = cloudProtocolRoot(config.baseUrl);
   const openaiBase = cloudOpenAIBase(config.baseUrl);
   const direct = (provider, baseUrl, model) => ({ provider, baseUrl, apiKey: config.apiKey, auth: config.auth, model, models, metadata,
@@ -1668,7 +1686,7 @@ async function syncCloudMagpie(body = {}, reason = 'manual', selection = null, a
       operationLocks.add(host.alias);
       const agySkipReason = host.lastCheck?.tools?.agy === false ? 'agy is not installed'
         : host.native?.['agy-gateway']?.active ? 'the Antigravity shared gateway is already active' : '';
-      const requests = cloudNativeRequests(fp, probed)
+      const requests = cloudNativeRequests(fp, probed, host.native || {})
         .filter(request => !selection?.target || request.syncTarget === selection.target)
         .filter(request => request.syncTarget !== 'agy' || !agySkipReason);
       host.cloudMagpieSync = { fingerprint: fp.fingerprint, modelCount: fp.modelCount, startedAt: Date.now(), syncing: true, targets: {} };
@@ -2157,8 +2175,10 @@ async function refreshNativeStatus(alias) {
 async function syncCodexCatalog(alias, fp, metadata = modelMetadata(fp)) {
   const h = getHost(alias);
   const result = await nativeCall(alias, { action: 'catalog', activeOnly: true,
-    model: h.native?.codex?.model || data.settings.codexModel || fp.models[0] || '',
-    extra: fp.models, metadata, ...await codexSyncFields(fp), authoritative: true });
+    model: fp.models.length ? selectedModel('codex', fp.models, h.native?.codex?.model || '')
+      : (h.native?.codex?.model || data.settings.codexModel || ''),
+    extra: fp.models, metadata, ...await codexSyncFields(fp), authoritative: true,
+    updateModel: !!data.settings.codexModel && fp.models.includes(data.settings.codexModel) });
   if (result.native) h.native = { ...(h.native || {}), codex: result.native };
   h.codexCatalogEmpty = !result.skipped && result.count === 0;
   if (result.changed) {

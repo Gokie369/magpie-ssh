@@ -802,7 +802,13 @@ def dispatch(request, home=None):
             return {"skipped": True, "native": status(home, "codex", state_dir, codex_home)}
         if record.get("active") and not codex_catalog_compatible(raw, record, codex_home):
             raise ValueError("Configuration changed after activation; refusing catalog update")
+        # A catalog refresh must preserve a model the user changed directly in
+        # config.toml. The panel sets updateModel only when its model setting is
+        # the source of truth for this write.
+        requested_model = model
         model = parsed.get("model") or model
+        if request.get("updateModel") and requested_model:
+            model = requested_model
         if not isinstance(model, str) or not MODEL.fullmatch(model):
             raise ValueError("Invalid model")
         catalog = os.path.join(codex_home, "magpie-models.json")
@@ -817,6 +823,8 @@ def dispatch(request, home=None):
             if existing != catalog or parsed.get("model_providers", {}).get(provider, {}).get("name") != "magpie":
                 updated = toml.update(raw.decode("utf-8-sig"), {
                     ("model_catalog_json",): catalog, ("model_providers", provider, "name"): "magpie"}).encode("utf-8")
+            if request.get("updateModel") and parsed.get("model") != model:
+                updated = toml.update(updated.decode("utf-8-sig"), {("model",): model}).encode("utf-8")
             if updated != raw and digest(raw) != record.get("appliedHash"):
                 raise ValueError("Configuration changed after activation; refusing config migration")
         previous = read_bytes(catalog)

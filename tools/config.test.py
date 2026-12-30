@@ -156,6 +156,36 @@ name = "keep"
             with self.assertRaisesRegex(ValueError, 'already used'):
                 sync.sync(str(file), 'providers', dict(cloud, name='Different'), True, provider_name='magpie-cloud')
 
+    def test_cloud_provider_sync_migrates_lowercase_legacy_magpie_and_model_refs(self):
+        with tempfile.TemporaryDirectory() as home:
+            file = Path(home) / 'opencode.json'
+            file.write_text(json.dumps({
+                'model': 'magpie/old',
+                'provider': {'magpie': {'name': 'magpie', 'models': {'old': {}}}},
+                'providers': {
+                    'magpie': {'name': 'magpie', 'models': {'old': {}}},
+                    'other': {'name': 'keep'},
+                },
+            }))
+            cloud = {'name': 'Magpie Cloud', 'models': {'new': {'name': 'New'}}}
+            result = sync.sync(str(file), 'providers', cloud, True, provider_name='magpie-cloud',
+                               legacy_provider_name='magpie')
+            config = json.loads(file.read_text())
+            self.assertTrue(result['changed'])
+            self.assertEqual(config['model'], 'magpie-cloud/old')
+            self.assertNotIn('magpie', config['providers'])
+            self.assertNotIn('magpie', config['provider'])
+            self.assertEqual(config['providers']['magpie-cloud'], cloud)
+            self.assertEqual(config['providers']['other'], {'name': 'keep'})
+
+    def test_cloud_provider_sync_still_rejects_an_unmanaged_legacy_provider(self):
+        with tempfile.TemporaryDirectory() as home:
+            file = Path(home) / 'opencode.json'
+            file.write_text(json.dumps({'providers': {'magpie': {'name': 'Custom gateway'}}}))
+            with self.assertRaisesRegex(ValueError, 'not managed'):
+                sync.sync(str(file), 'providers', {'name': 'Magpie Cloud', 'models': {}}, True,
+                           provider_name='magpie-cloud', legacy_provider_name='magpie')
+
     def test_unavailable_gateway_preserves_remote_inventory_and_unchanged_backup(self):
         with tempfile.TemporaryDirectory() as home:
             file = Path(home) / "opencode.json"

@@ -378,10 +378,12 @@ name = "keep"
             template = type('Result', (), {'stdout': json.dumps({'models': [{'slug': 'template'}]})})()
             with patch.object(native.subprocess, 'run', return_value=template):
                 native.dispatch({'action': 'apply', 'tool': 'codex', 'port': 3425, 'model': 'old-model'}, home)
-                request = {'action': 'catalog', 'model': 'old-model', 'extra': ['new-model'], 'authoritative': True}
+                request = {'action': 'catalog', 'model': 'new-model', 'extra': ['new-model'], 'authoritative': True,
+                           'updateModel': True}
                 native.dispatch(request, home)
                 catalog = Path(home) / '.codex/magpie-models.json'
                 self.assertEqual([item['slug'] for item in json.loads(catalog.read_text())['models']], ['new-model'])
+                self.assertEqual(native.toml.loads(Path(file).read_text())['model'], 'new-model')
                 before = {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in catalog.parent.iterdir()}
                 native.dispatch(request, home)
                 self.assertEqual(before, {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in catalog.parent.iterdir()})

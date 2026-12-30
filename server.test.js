@@ -2233,6 +2233,7 @@ test('cloud Magpie verifies credentials, syncs protocol configs to every Agent a
   const cloudUrl = 'https://cloud-magpie.invalid/v1';
   const host = app.getHost('test-host');
   const previousCloudSync = host.cloudMagpieSync;
+  const previousSettings = { ...app.data().settings };
   let nativeRequests;
   global.fetch = async (url, options) => {
     if (String(url).startsWith(base)) return previousFetch(url, options);
@@ -2243,7 +2244,7 @@ test('cloud Magpie verifies credentials, syncs protocol configs to every Agent a
       { slug: 'codex-only-extra', supported_reasoning_levels: [{ effort: 'high' }] },
     ] }) };
     return { ok: true, json: async () => ({ data: [
-      { id: 'gpt-cloud', reasoning_levels: ['low', 'high'], context_length: 128000, max_output_tokens: 16000 },
+      { id: 'omni/gpt-cloud', reasoning_levels: ['low', 'high'], context_length: 128000, max_output_tokens: 16000 },
       { id: 'claude-cloud', reasoning_levels: ['high'] }, { id: 'gemini-cloud' },
     ] }) };
   };
@@ -2264,6 +2265,7 @@ test('cloud Magpie verifies credentials, syncs protocol configs to every Agent a
     })) } }) };
   };
   try {
+    app.data().settings.codexModel = 'claude-cloud';
     const response = await fetch(base + '/api/cloud-magpie/sync', { method: 'POST', headers,
       body: JSON.stringify({ baseUrl: cloudUrl, apiKey: cloudKey }) });
     assert.equal(response.status, 200);
@@ -2276,8 +2278,9 @@ test('cloud Magpie verifies credentials, syncs protocol configs to every Agent a
     const byTarget = Object.fromEntries(nativeRequests.map(item => [item.syncTarget, item]));
     assert.equal(byTarget.codex.direct.baseUrl, cloudUrl);
     assert.equal(byTarget.codex.direct.apiKey, cloudKey);
-    assert.deepEqual(byTarget.codex.direct.models, ['claude-cloud', 'gemini-cloud', 'gpt-cloud']);
-    assert.deepEqual(byTarget.codex.direct.codexLevels['gpt-cloud'], ['low', 'ultra', 'persistent']);
+    assert.equal(byTarget.codex.model, 'claude-cloud');
+    assert.deepEqual(byTarget.codex.direct.models, ['claude-cloud', 'gemini-cloud', 'omni/gpt-cloud']);
+    assert.deepEqual(byTarget.codex.direct.codexLevels['omni/gpt-cloud'], ['low', 'ultra', 'persistent']);
     assert.equal(byTarget.claude.direct.baseUrl, 'https://cloud-magpie.invalid');
     assert.equal(byTarget.opencode.providerName, 'magpie-cloud');
     assert.equal(byTarget.opencode.provider.options.apiKey, cloudKey);
@@ -2303,6 +2306,7 @@ test('cloud Magpie verifies credentials, syncs protocol configs to every Agent a
     global.fetch = previousFetch;
     remoteReply = null;
     host.cloudMagpieSync = previousCloudSync;
+    app.data().settings = previousSettings;
     try { fs.unlinkSync(path.join(runtime, 'cloud-magpie.json')); } catch {}
   }
 });

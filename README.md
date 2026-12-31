@@ -44,7 +44,7 @@ The panel listens only on `http://127.0.0.1:3480` and normally opens that addres
 
 Server selections, ports and local settings are stored in `%LOCALAPPDATA%\magpie-ssh-panel\hosts.json`, outside the code repository. An older `hosts.json` next to the panel is migrated on startup and removed only after the new file is saved successfully. Passwords are never written to this file. On Linux, runtime data uses `${XDG_STATE_HOME:-~/.local/state}/magpie-ssh-panel/`.
 
-The event list survives restarts in a capped `events.jsonl` in the same user data directory. It stores event types, server aliases, numeric counts and known CLI names; error text, conversation names, model replies and credentials are omitted. Detailed messages remain in process memory for the current run. Panel-owned SSH processes have bounded shutdown and timeout handling, with forced termination of a stuck local child when needed. Concurrent magpie start requests share one launch.
+The event list survives restarts in a capped `events.jsonl` in the same user data directory. It stores event types, server aliases, numeric counts and known CLI names. Cloud operations and authenticated API failures also include request IDs, status and known error codes. The event file omits raw errors, conversation names, model replies and credentials. Detailed messages remain in process memory for the current run. Panel-owned SSH processes have bounded shutdown and timeout handling, with forced termination of a stuck local child when needed. Concurrent magpie start requests share one launch.
 
 ## Local gateway quick start
 
@@ -124,6 +124,8 @@ The **Cloud direct** page configures selected Agents on selected SSH servers to 
 When Antigravity CLI is selected, the remote login shell must find an `agy` executable that supports `--settings`. If the command is missing or too old, the selected Agents on that server are rolled back as one transaction. The Antigravity shared gateway does not depend on the `agy` CLI.
 
 Each server reads /v1/models before writing Agent files. It accepts both data and models catalog shapes, follows bounded pagination, merges the optional Codex versioned catalog, and keeps the complete model ID set consistent across the selected Agents. Codex metadata includes context limits, output limits, reasoning levels such as ultra and persistent when the cloud catalog publishes them, service tiers and supported capabilities. Claude Code receives the same complete catalog in its model cache.
+
+The catalog and client version determine which reasoning levels appear. Codex can translate these selections into different request parameters. To verify routing, switch models in T3 Code, send a new message and check the model ID and upstream result at the gateway. A visible Ultra or Persistent option alone does not establish the effective upstream reasoning level.
 
 ### Apply cloud direct access
 

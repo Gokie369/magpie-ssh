@@ -44,7 +44,7 @@ wscript start-hidden.vbs
 
 面板将服务器选择、端口和本机设置保存在 `%LOCALAPPDATA%\magpie-ssh-panel\hosts.json`，与代码仓库分开。旧版项目目录中的 `hosts.json` 会在启动时迁移到这个位置，成功写入后移除旧文件。密码不写入此文件。Linux 的运行数据目录为 `${XDG_STATE_HOME:-~/.local/state}/magpie-ssh-panel/`。
 
-事件列表保存在同一用户数据目录的 `events.jsonl`，有大小上限，重启后仍可查看。文件仅保存事件类型、服务器别名、数值计数和已知 CLI 名称；错误原文、会话名称、模型回复和凭据不落盘，完整消息只保留在本次进程内存中。面板管理的 SSH 进程有关闭和超时上限，必要时强制结束卡住的本地子进程；同时点击启动 magpie 只会执行一次启动。
+事件列表保存在同一用户数据目录的 `events.jsonl`，有大小上限，重启后仍可查看。文件保存事件类型、服务器别名、数值计数和已知 CLI 名称。云端操作和已认证的接口错误还会保存请求 ID、状态与已知错误码。错误原文、会话名称、模型回复和凭据不写入事件文件，完整消息只保留在本次进程内存中。面板管理的 SSH 进程有关闭和超时上限，必要时强制结束卡住的本地子进程；同时点击启动 magpie 只会执行一次启动。
 
 ## 本地网关快速开始
 
@@ -124,6 +124,8 @@ Codex/Claude 接入都会先按字节保存一份固定原始快照，不会反�
 勾选 Antigravity CLI 时，远端登录 shell 的 PATH 中必须有支持 `--settings` 的 `agy`。如果缺少该命令或版本不支持，只回滚 Antigravity CLI 自己的配置，Codex、Claude Code 和 Antigravity 共享网关仍会继续处理。Antigravity 共享网关不依赖 `agy` CLI。
 
 每台服务器在写入 Agent 配置前会读取 /v1/models。它兼容 data 和 models 两种返回格式，限制分页规模，并合并可选的 Codex 版本化目录。选定的 Agent 会使用同一份完整模型 ID 集合。Codex 会接收上下文上限、输出上限、ultra 和 persistent 等推理档位、服务等级和能力字段，只要云端目录发布了这些字段。Claude Code 也会使用同一份完整目录更新模型缓存。
+
+Codex 的可选档位由模型目录和客户端版本决定。客户端会将所选档位转换为请求参数。若要确认实际调用，请在 T3 Code 中切换模型并发送一条新消息，在网关请求记录中核对模型 ID 和上游结果。列表中出现 Ultra 或 Persistent 不能证明上游按同名档位执行。
 
 ### 应用云端直连
 

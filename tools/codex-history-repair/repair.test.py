@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -609,20 +610,31 @@ class RepairTests(unittest.TestCase):
             self.assertEqual(self.source.read_bytes(), self.original)
         self.assertEqual(self.output[-1]["backup_retention"]["deletedCount"], 1)
 
-    @unittest.skipUnless(os.name == "posix", "Linux backup lock and rotation")
-    def test_repair_creates_a_fresh_complete_backup_after_clear_all(self):
+    @unittest.skipUnless(os.name == "posix", "POSIX backup lock and rotation")
+    def test_repair_creates_a_fresh_complete_backup_after_clear_all_or_safe_refusal(self):
         self.run_main("--apply")
         root = self.home / "backups/history-repair"
         previous = Path([row for row in self.output if row.get("thread_id")][-1]["backup_directory"])
-        plan = repair.backups.clear_all_inventory(self.home)
-        cleared = repair.backups.clear_all(self.home, plan["snapshot"])
-        self.assertTrue(cleared["complete"])
-        self.assertFalse(previous.exists())
-        self.assertEqual(list(root.iterdir()), [])
+        if sys.platform == "linux":
+            plan = repair.backups.clear_all_inventory(self.home)
+            cleared = repair.backups.clear_all(self.home, plan["snapshot"])
+            self.assertTrue(cleared["complete"])
+            self.assertFalse(previous.exists())
+            self.assertEqual(list(root.iterdir()), [])
+        else:
+            # Ordinary POSIX rotation is safe without the Linux-only mount checks
+            # required to clear an entire backup tree.
+            before = repair.backups.inventory(self.home)["snapshot"]
+            with self.assertRaises(repair.backups.CleanupError) as refused:
+                repair.backups.clear_all_inventory(self.home)
+            self.assertEqual(refused.exception.code, "unsupported")
+            self.assertEqual(repair.backups.inventory(self.home)["snapshot"], before)
+            self.assertEqual((previous / "original-rollout.jsonl").read_bytes(), self.original)
         self.assertEqual(self.source.read_bytes(), self.original)
         self.run_main("--apply")
         current = Path([row for row in self.output if row.get("thread_id")][-1]["backup_directory"])
         self.assertNotEqual(current, previous)
+        self.assertFalse(previous.exists())
         self.assertEqual((current / "original-rollout.jsonl").read_bytes(), self.original)
         self.assertEqual((current / "sanitized-rollout.jsonl").read_bytes(), repair.prepare_combined(self.original, THREAD)[0])
         self.assertEqual(len(repair.backups.inventory(self.home)["entries"]), 1)

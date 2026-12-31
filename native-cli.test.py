@@ -80,12 +80,17 @@ http_headers = { old = "gateway" }
         with patch.object(native.subprocess, 'run', return_value=template):
             result = native.dispatch({'action': 'apply', 'tool': 'codex', 'model': 'gpt-cloud',
                                       'direct': direct, 'codexHome': str(directory)}, self.home)
+        self.assertEqual(result['native']['mode'], 'direct')
+        self.assertTrue(result['native']['cloud'])
         config = native.toml.loads(file.read_text())
         self.assertEqual(config['model_catalog_json'], str(directory / 'magpie-cloud-models.json'))
         self.assertEqual(config['model_providers']['panel_direct']['http_headers'], {'x-api-key': self.key})
         self.assertEqual([item['slug'] for item in json.loads((directory / 'magpie-cloud-models.json').read_text())['models']],
                          ['gpt-cloud', 'claude-cloud'])
         self.assertNotIn(self.key, json.dumps(result))
+        status = native.dispatch({'action': 'cli-status', 'tool': 'codex', 'codexHome': str(directory)}, self.home)
+        self.assertEqual(status['mode'], 'direct')
+        self.assertTrue(status['cloud'])
         native.dispatch({'action': 'restore', 'tool': 'codex', 'codexHome': str(directory)}, self.home)
         self.assertEqual(file.read_bytes(), original)
 
@@ -117,6 +122,46 @@ http_headers = { old = "gateway" }
         status = native.dispatch({'action': 'cli-status', 'tool': 'codex'}, self.home)
         self.assertTrue(status['configurationMismatch'])
         self.assertTrue(status['conflict'])
+
+    def test_cloud_codex_status_detects_a_hash_matching_but_unusable_provider_and_repairs_it(self):
+        directory = Path(self.home) / 'cloud home'
+        file = directory / 'config.toml'
+        native.atomic_write(file, b'model = "old"\nmodel_provider = "OpenAI"\n')
+        template = type('Result', (), {'stdout': json.dumps({'models': [{'slug': 'template'}]})})()
+        direct = {'provider': 'magpie-cloud', 'baseUrl': 'https://magpie.invalid/v1', 'apiKey': self.key,
+                  'auth': 'bearer', 'models': ['gpt-cloud', 'claude-cloud']}
+        with patch.object(native.subprocess, 'run', return_value=template):
+            native.dispatch({'action': 'apply', 'tool': 'codex', 'model': 'gpt-cloud',
+                             'direct': direct, 'codexHome': str(directory)}, self.home)
+
+        # A legacy setup could record a hash for a config whose selected
+        # provider table and cloud catalog were both missing.
+        malformed = (b'model_provider = "panel_direct"\nmodel = "gpt-cloud"\n'
+                     b'[model_providers.OpenAI]\nname = "OpenAI"\n'
+                     b'base_url = "https://magpie.invalid/v1"\nwire_api = "responses"\n'
+                     b'requires_openai_auth = true\n')
+        native.atomic_write(file, malformed)
+        codex_home = os.path.realpath(str(directory))
+        record_file = Path(native.state_directory(self.home, 'codex', codex_home)) / 'codex.json'
+        record = json.loads(record_file.read_text())
+        record['appliedHash'] = native.digest(malformed)
+        record['managedHash'] = native.codex_managed_hash(malformed, True)
+        native.atomic_write(str(record_file), json.dumps(record).encode())
+
+        status = native.dispatch({'action': 'cli-status', 'tool': 'codex', 'codexHome': str(directory)}, self.home)
+        self.assertTrue(status['configurationMismatch'])
+        self.assertTrue(status['conflict'])
+        self.assertFalse(status['canRestore'])
+
+        with patch.object(native.subprocess, 'run', return_value=template):
+            repaired = native.dispatch({'action': 'apply', 'tool': 'codex', 'model': 'gpt-cloud',
+                                        'direct': direct, 'codexHome': str(directory)}, self.home)
+        self.assertEqual(repaired['native']['mode'], 'direct')
+        self.assertFalse(repaired['native']['configurationMismatch'])
+        parsed = native.toml.loads(file.read_text())
+        self.assertEqual(parsed['model_catalog_json'], str(directory / 'magpie-cloud-models.json'))
+        self.assertEqual(parsed['model_providers']['panel_direct']['name'], 'magpie-cloud')
+        self.assertFalse(parsed['model_providers']['panel_direct']['requires_openai_auth'])
 
     def test_direct_sync_preserves_unmanaged_edits_and_rejects_managed_changes(self):
         file = Path(self.home) / '.codex/config.toml'
@@ -1431,7 +1476,7 @@ class CloudDirectConfigurationTests(unittest.TestCase):
         self.assertFalse((self.home / '.gemini/antigravity-cli/magpie-ssh-settings.json').exists())
         self.assertTrue(set(backups()).issubset(before))
 
-    def test_partial_apply_restores_completed_agents_and_stops_before_later_agents(self):
+    def test_partial_apply_keeps_successful_agents_and_continues_after_failure(self):
         codex = self.write('.codex/config.toml', b'model = "native-codex"\n')
         claude = self.write('.claude/settings.json', b'{"model":"native-claude"}\n')
         broken_gateway = self.write('.gemini/config/config.json', b'{broken JSON')
@@ -1441,11 +1486,12 @@ class CloudDirectConfigurationTests(unittest.TestCase):
         self.assertFalse(result['data']['success'])
         self.assertEqual([(item['tool'], item['ok'], item.get('rolledBack'), item.get('notRun'))
                           for item in result['data']['results']], [
-            ('codex', True, True, None), ('claude', True, True, None),
-            ('agy-gateway', False, None, None), ('agy', False, None, True),
-        ])
-        for file, raw in originals.items():
-            self.assertEqual(file.read_bytes(), raw)
+            ('codex', True, None, None), ('claude', True, None, None),
+            ('agy-gateway', False, None, None), ('agy', False, None, None),
+        ], result)
+        self.assertNotEqual(codex.read_bytes(), originals[codex])
+        self.assertNotEqual(claude.read_bytes(), originals[claude])
+        self.assertEqual(broken_gateway.read_bytes(), originals[broken_gateway])
         self.assertFalse((self.home / '.gemini/antigravity-cli/magpie-ssh-settings.json').exists())
 
     def test_t3_cloud_bridge_uses_one_fixed_snapshot_and_restores_with_the_agents(self):
@@ -1507,22 +1553,20 @@ class CloudDirectConfigurationTests(unittest.TestCase):
         self.assertEqual(result, {'ok': False, 'error': 'Cloud Magpie gateway key was rejected'})
         self.assertEqual(list(self.home.iterdir()), [])
 
-    def test_apply_and_rollback_errors_redact_gateway_key(self):
-        dispatch = Mock(side_effect=[{'applied': True},
-                                     ValueError('apply failed for ' + CLOUD_KEY)])
-        class Transaction:
-            def __enter__(self): return self
-            def __exit__(self, *_): return False
-            def rollback(self): return None
-        with patch.object(cloud, 'load_native', return_value=SimpleNamespace(dispatch=dispatch,
-                                                                             ConfigurationTransaction=Transaction)):
-            result = self.call(self.opener(), tools=['codex', 'claude'])
+    def test_apply_failure_does_not_rollback_another_agent_and_redacts_key(self):
+        with patch.object(cloud, 'apply_one', side_effect=[
+                {'applied': True}, ValueError('apply failed for ' + CLOUD_KEY), {'applied': True}]), patch.object(
+                cloud, 'load_native', return_value=native):
+            result = self.call(self.opener(), tools=['codex', 'claude', 'agy'])
         self.assertTrue(result['ok'], result)
         self.assertFalse(result['data']['success'])
-        codex, claude = result['data']['results']
+        codex, claude, agy = result['data']['results']
         self.assertEqual(claude['error'], 'apply failed for [redacted]')
-        self.assertTrue(codex['rolledBack'])
+        self.assertTrue(codex['ok'])
+        self.assertNotIn('rolledBack', codex)
         self.assertNotIn('rollbackError', codex)
+        self.assertTrue(agy['ok'])
+        self.assertNotIn('notRun', agy)
 
 
 if __name__ == '__main__':

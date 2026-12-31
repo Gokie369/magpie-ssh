@@ -43,6 +43,8 @@ class AgyTests(unittest.TestCase):
     def test_apply_uses_separate_gemini_settings_and_leaves_google_settings_untouched(self):
         result = self.apply()
         self.assertTrue(result['native']['active'])
+        self.assertEqual(result['native']['mode'], 'gateway')
+        self.assertFalse(result['native']['cloud'])
         self.assertFalse(result['native']['changed'])
         self.assertEqual(self.user.read_bytes(), self.user_bytes)
         config = json.loads(self.settings.read_bytes())
@@ -59,7 +61,12 @@ class AgyTests(unittest.TestCase):
 
     def test_cloud_gateway_credentials_are_saved_in_private_overlay_and_survive_catalog_refresh(self):
         gateway = {'baseUrl': 'https://magpie.invalid', 'apiKey': 'CLOUD_KEY_FOR_TEST', 'auth': 'apiKey'}
-        self.apply(action='agy-cloud', gateway=gateway, extra=['gemini-cloud', 'other-cloud'])
+        applied = self.apply(action='agy-cloud', gateway=gateway, extra=['gemini-cloud', 'other-cloud'])
+        for status in (applied['native'], agy.status(self.home)):
+            self.assertEqual(status['mode'], 'direct')
+            self.assertTrue(status['cloud'])
+            self.assertEqual(status['provider'], 'magpie-cloud')
+            self.assertIsNone(status['port'])
         config = json.loads(self.settings.read_bytes())
         self.assertEqual(config['gateway'], {'baseUrl': gateway['baseUrl'], 'apiKey': gateway['apiKey']})
         self.assertIn(b'_mps_url=', (self.home / '.bashrc').read_bytes())
@@ -69,6 +76,12 @@ class AgyTests(unittest.TestCase):
         self.assertEqual(agy.dispatch({'action': 'agy-cloud', 'tool': 'agy', 'port': 3425, 'model': 'gemini-new',
             'extra': ['gemini-new'], 'gateway': gateway}, self.home)['count'], 1)
         self.assertEqual(json.loads(self.settings.read_bytes())['gateway'], config['gateway'])
+
+    def test_inactive_status_identifies_the_original_login_mode(self):
+        status = agy.status(self.home)
+        self.assertFalse(status['active'])
+        self.assertEqual(status['mode'], 'original')
+        self.assertFalse(status['cloud'])
 
     def test_restore_is_byte_exact_for_unchanged_startup_files(self):
         self.apply()

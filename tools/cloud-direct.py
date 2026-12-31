@@ -511,34 +511,24 @@ def restore_one(native, home, tool, request):
 
 def run_agents(native, home, tools, operation, catalog, request):
     results = []
-    with native.ConfigurationTransaction() as transaction:
-        try:
-            for tool in tools:
+    # Keep each Agent atomic while isolating unrelated integrations. A server
+    # without a supported Antigravity CLI must not undo a successful Codex or
+    # Claude configuration. A failure rolls back only files touched by that Agent.
+    for tool in tools:
+        with native.ConfigurationTransaction() as transaction:
+            try:
+                value = (apply_one(native, home, tool, catalog, request) if operation == "apply"
+                         else restore_one(native, home, tool, request))
+                results.append({"tool": tool, "ok": True, "data": value})
+            except Exception as error:
+                result = {"tool": tool, "ok": False,
+                          "error": scrub_error(error, [request.get("apiKey"), request.get("baseUrl")])}
                 try:
-                    value = (apply_one(native, home, tool, catalog, request) if operation == "apply"
-                             else restore_one(native, home, tool, request))
-                    results.append({"tool": tool, "ok": True, "data": value})
-                except Exception as error:
-                    results.append({"tool": tool, "ok": False,
-                                    "error": scrub_error(error, [request.get("apiKey"), request.get("baseUrl")])})
-                    for skipped in tools[len(results):]:
-                        results.append({"tool": skipped, "ok": False, "notRun": True,
-                                        "error": "Not run after a previous Agent failed"})
-                    try:
-                        transaction.rollback()
-                    except Exception as rollback_error:
-                        message = scrub_error(rollback_error, [request.get("apiKey"), request.get("baseUrl")])
-                        for item in results:
-                            if item.get("ok"):
-                                item["rollbackError"] = message
-                    else:
-                        for item in results:
-                            if item.get("ok"):
-                                item["rolledBack"] = True
-                    break
-        except Exception:
-            transaction.rollback()
-            raise
+                    transaction.rollback()
+                except Exception as rollback_error:
+                    result["rollbackError"] = scrub_error(
+                        rollback_error, [request.get("apiKey"), request.get("baseUrl")])
+                results.append(result)
     return results
 
 

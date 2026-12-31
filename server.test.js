@@ -59,7 +59,7 @@ async function runNativeScript(script, child) {
   return { out: JSON.stringify({ ok: true, data: { results } }) };
 }
 cp.spawn = (cmd, args, options) => {
-  assert.ok(['ssh', 'python', 'python3', path.join(dir, 'synthetic-magpie.exe')].includes(cmd));
+  assert.ok(['ssh', 'python', 'python3', 'powershell.exe', path.join(dir, 'synthetic-magpie.exe')].includes(cmd));
   const p = new EventEmitter();
   p.pid = 100000 + children.length;
   p.stdout = new PassThrough(); p.stderr = new PassThrough(); p.stdin = new PassThrough();
@@ -69,7 +69,14 @@ cp.spawn = (cmd, args, options) => {
   p.options = options;
   p.unref = () => {};
   p.kill = () => { p.killed = true; process.nextTick(() => p.emit('close', 0)); return true; };
-  children.push(p);
+  if (cmd !== 'powershell.exe') children.push(p);
+  if (cmd === 'powershell.exe') p.stdin.on('finish', () => {
+    const script = args.at(-1);
+    const encoded = script.includes('ConvertFrom-SecureString')
+      ? 'TESTDPAPI:' + Buffer.from(p.input).toString('base64')
+      : Buffer.from(p.input.replace(/^TESTDPAPI:/, ''), 'base64').toString();
+    p.stdout.end(encoded); p.stderr.end(''); p.emit('close', 0);
+  });
   if (cmd === path.join(dir, 'synthetic-magpie.exe')) process.nextTick(() => p.emit('spawn'));
   if (cmd === 'python' || cmd === 'python3') process.nextTick(async () => {
     const result = localReply ? await localReply(JSON.parse(p.input), args, options) : { out: '{}', code: 0 };
@@ -2062,6 +2069,142 @@ async function cloudDirectPanel() {
   return { base, headers, post: (route, body) => fetch(base + route, { method: 'POST', headers, body: JSON.stringify(body) }) };
 }
 
+test('cloud-direct settings persist Base URL and key locally without returning the secret', async () => {
+  const { base, headers } = await cloudDirectPanel();
+  const route = '/api/cloud-direct/settings';
+  const apiKey = cloudDirectFixture.apiKey;
+  const settingsFile = path.join(runtime, 'cloud-direct.json');
+  const before = children.length;
+  assert.equal((await fetch(base + route)).status, 401, 'settings reads require panel authentication');
+  assert.equal((await fetch(base + route, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ baseUrl: cloudDirectFixture.baseUrl, apiKey }) })).status, 401);
+  assert.equal((await fetch(base + route, { method: 'DELETE' })).status, 401);
+  const emptySettings = await (await fetch(base + route, { headers })).json();
+  assert.deepEqual(emptySettings, { baseUrl: '', auth: 'bearer', keySaved: false });
+  const missingKey = await fetch(base + route, { method: 'PUT', headers, body: JSON.stringify({ baseUrl: cloudDirectFixture.baseUrl }) });
+  assert.equal(missingKey.status, 400, 'initial settings require a key');
+  assert.equal((await missingKey.json()).code, 'cloudDirectKeyRequired');
+  const firstSave = await fetch(base + route, { method: 'PUT', headers, body: JSON.stringify({ baseUrl: cloudDirectFixture.baseUrl, apiKey }) });
+  assert.equal(firstSave.status, 200, await firstSave.text());
+  let savedResponse = await fetch(base + route, { headers });
+  assert.equal(savedResponse.status, 200);
+  let saved = await savedResponse.json();
+  assert.deepEqual(saved, { baseUrl: cloudDirectFixture.baseUrl, auth: 'bearer', keySaved: true });
+  assert.equal(Object.hasOwn(saved, 'apiKey'), false);
+  assert.ok(!JSON.stringify(saved).includes(apiKey));
+
+  const record = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
+  assert.equal(record.baseUrl, cloudDirectFixture.baseUrl);
+  assert.equal(record.auth, 'bearer');
+  assert.equal(record.key.scheme, process.platform === 'win32' ? 'dpapi-user' : 'private-file');
+  if (process.platform === 'win32') assert.ok(!record.key.value.includes(apiKey), 'Windows stores a DPAPI-protected value');
+  else assert.equal(fs.statSync(settingsFile).mode & 0o077, 0, 'non-Windows settings are readable only by the current user');
+
+  const update = await fetch(base + route, { method: 'PUT', headers, body: JSON.stringify({
+    baseUrl: 'https://second-cloud.invalid/v1', auth: 'apiKey',
+  }) });
+  assert.equal(update.status, 200, 'an empty key keeps the previously saved key');
+  saved = await (await fetch(base + route, { headers })).json();
+  assert.deepEqual(saved, { baseUrl: 'https://second-cloud.invalid/v1', auth: 'apiKey', keySaved: true });
+
+  const reusedWithoutKey = await fetch(base + route, { method: 'PUT', headers, body: JSON.stringify({ baseUrl: cloudDirectFixture.baseUrl }) });
+  assert.equal(reusedWithoutKey.status, 200, 'the stored key can be reused after changing back the URL');
+  const cleared = await fetch(base + route, { method: 'DELETE', headers });
+  assert.deepEqual(await cleared.json(), { baseUrl: '', auth: 'bearer', keySaved: false });
+  assert.equal(fs.existsSync(settingsFile), false);
+  saved = await (await fetch(base + route, { headers })).json();
+  assert.deepEqual(saved, { baseUrl: '', auth: 'bearer', keySaved: false });
+  assert.equal(children.length, before, 'saving connection settings never starts an SSH operation');
+});
+
+test('cloud-direct settings UI leaves the key blank when loading and reuses saved keys without sending them again', async () => {
+  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const loadStart = html.indexOf('async function loadCloudDirectSettings(');
+  const loadEnd = html.indexOf('async function saveCloudDirectPanelSettings()', loadStart);
+  assert.ok(loadStart >= 0 && loadEnd > loadStart);
+  const fields = { cloudDirectBase: { value: '' }, cloudDirectAuth: { value: 'bearer' }, cloudDirectKey: { value: '' } };
+  const context = { cloudDirectSettingsPending: false, cloudDirectSettingsLoaded: false, cloudDirectSettingsSaved: false,
+    cloudDirectSettingsMessage: null, cloudDirectSavedBaseUrl: '', cloudDirectSavedAuth: 'bearer',
+    exited: false, $: id => fields[id], renderCloudDirectControls() {},
+    api: async () => ({ baseUrl: 'https://saved-cloud.invalid/v1', auth: 'apiKey', keySaved: true }), URL };
+  const dirtyStart = html.indexOf('function normalizedCloudDirectBase(value) {');
+  const dirtyEnd = html.indexOf('function renderCloudDirectControls()', dirtyStart);
+  assert.ok(dirtyStart >= 0 && dirtyEnd > dirtyStart);
+  vm.runInNewContext(html.slice(dirtyStart, dirtyEnd), context);
+  vm.runInNewContext(html.slice(loadStart, loadEnd), context);
+  await context.loadCloudDirectSettings();
+  assert.equal(fields.cloudDirectBase.value, 'https://saved-cloud.invalid/v1');
+  assert.equal(fields.cloudDirectAuth.value, 'apiKey');
+  assert.equal(fields.cloudDirectKey.value, '', 'the saved secret is not returned to the browser');
+  assert.equal(context.cloudDirectSettingsSaved, true);
+
+  const saveStart = html.indexOf('async function saveCloudDirectPanelSettings() {');
+  const saveEnd = html.indexOf('async function clearCloudDirectPanelSettings()', saveStart);
+  assert.ok(saveStart >= 0 && saveEnd > saveStart);
+  const requests = [];
+  fields.cloudDirectKey.value = '';
+  context.cloudDirectSettingsPending = false;
+  context.cloudDirectPending = false;
+  context.t = key => key;
+  context.api = async (method, route, body) => { requests.push({ method, route, body }); return { baseUrl: body.baseUrl, keySaved: true }; };
+  vm.runInNewContext(html.slice(saveStart, saveEnd), context);
+  await context.saveCloudDirectPanelSettings();
+  assert.equal(requests.length, 1);
+  assert.equal(Object.hasOwn(requests[0].body, 'apiKey'), false);
+  assert.equal(context.cloudDirectSettingsSaved, true);
+
+  assert.equal(context.cloudDirectSettingsDirty(), false, 'the just-saved Base URL and auth method are clean');
+  fields.cloudDirectBase.value += '/';
+  assert.equal(context.cloudDirectSettingsDirty(), false, 'a trailing slash does not make a normalized URL look unsaved');
+  fields.cloudDirectAuth.value = 'bearer';
+  assert.equal(context.cloudDirectSettingsDirty(), true, 'changing authentication is shown as an unsaved edit');
+  fields.cloudDirectKey.value = 'replacement-key';
+  assert.equal(context.cloudDirectSettingsDirty(), true, 'a replacement key is treated as an unsaved edit');
+});
+
+test('cloud-direct status view preserves direct mode in legacy and current status records', () => {
+  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const start = html.indexOf('function cloudDirectStatus(agent) {');
+  const end = html.indexOf('function renderCloudDirectStatus()', start);
+  assert.ok(start >= 0 && end > start, 'the status-mode mapper is present');
+  const context = {};
+  vm.runInNewContext(html.slice(start, end), context);
+  const mode = agent => JSON.parse(JSON.stringify(context.cloudDirectStatus(agent)));
+  assert.deepEqual(mode({ active: true, mode: 'direct', provider: 'magpie-cloud' }), ['cloudDirectModeDirect', 'info']);
+  assert.deepEqual(mode({ active: true, cloud: true }), ['cloudDirectModeDirect', 'info']);
+  assert.deepEqual(mode({ active: true, mode: 'direct', provider: 'another-provider' }), ['cloudDirectModeOtherDirect', 'info']);
+  assert.deepEqual(mode({ active: true, mode: 'gateway', port: 3425 }), ['cloudDirectModeGateway', 'ok']);
+  assert.deepEqual(mode({ active: false, mode: 'original' }), ['cloudDirectModeOriginal', '']);
+  assert.deepEqual(mode({ active: true, mode: 'direct', configurationMismatch: true }), ['cloudDirectModeConflict', 'err']);
+  assert.deepEqual(mode(null), ['cloudDirectStatusUnknown', '']);
+});
+
+test('cloud-direct status refresh is explicit and reports servers whose native config could not be read', async () => {
+  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const start = html.indexOf('async function refreshCloudDirectStatus() {');
+  const end = html.indexOf('function renderCloudDirectResults()', start);
+  assert.ok(start >= 0 && end > start, 'the manual refresh action is present');
+  const requests = [];
+  const context = {
+    state: { hosts: [{ alias: 'one' }, { alias: 'two' }, { alias: 'three' }] },
+    cloudDirectStatusPending: false, cloudDirectStatusMessage: null, exited: false,
+    enc: encodeURIComponent, renderCloudDirectStatus() {},
+    api: async (method, route) => {
+      requests.push([method, route]);
+      return route.includes('/two/') ? { ok: true, nativeError: 'unavailable' } : { ok: true, native: { codex: { active: true, mode: 'direct' } } };
+    },
+    refresh: async () => {},
+  };
+  vm.runInNewContext(html.slice(start, end), context);
+  await context.refreshCloudDirectStatus();
+  assert.equal(requests.length, 3);
+  assert.deepEqual(JSON.parse(JSON.stringify(requests.map(item => item[1]))), [
+    '/api/hosts/one/check', '/api/hosts/two/check', '/api/hosts/three/check',
+  ]);
+  assert.equal(context.cloudDirectStatusMessage.failed, 1);
+  assert.equal(context.cloudDirectStatusPending, false);
+});
+
 function cloudDirectRequest(script) {
   assert.match(script, / > "\$d\/tools\/cloud-direct\.py"/, 'the Python worker is staged remotely');
   const heredoc = script.match(/(?:^|\n)[^\n]*python3[^\n]*cloud-direct\.py["']?\s+<<\s*'([A-Z_0-9]+)'\r?\n([^\r\n]+)\r?\n\1(?:\r?\n|$)/);
@@ -2152,6 +2295,10 @@ test('cloud-direct HTTP applies selected Agents over SSH stdin and restores them
     assert.equal(report.results[0].modelCount, 17);
     assert.deepEqual(report.results[0].results.map(item => [item.tool, item.ok]), tools.map(tool => [tool, true]));
     assert.equal(report.results[0].daemon, undefined, 'an unchanged Codex configuration is not restarted');
+    const reused = await post('/api/cloud-direct/apply', { aliases: [host.alias], tools, baseUrl: body.baseUrl, auth: body.auth });
+    assert.equal(reused.status, 200, 'a later apply can use the saved key with the panel key field left blank');
+    const reusedText = await reused.text();
+    assert.ok(!reusedText.includes(body.apiKey));
     const restored = await post('/api/cloud-direct/restore', { aliases: [host.alias], tools });
     assert.equal(restored.status, 200);
     const restoredText = await restored.text();
@@ -2160,8 +2307,8 @@ test('cloud-direct HTTP applies selected Agents over SSH stdin and restores them
     assert.equal(restoreReport.success, true);
     assert.deepEqual(restoreReport.results[0].results.map(item => [item.tool, item.ok]), tools.map(tool => [tool, true]));
     assert.equal(restoreReport.results[0].results.find(item => item.tool === 'agy').skipped, true);
-    assert.deepEqual(requests.map(request => request.operation), ['apply', 'restore']);
-    for (const value of [appliedText, restoredText, JSON.stringify(app.data()), fs.readFileSync(dataFile, 'utf8'),
+    assert.deepEqual(requests.map(request => request.operation), ['apply', 'apply', 'restore']);
+    for (const value of [appliedText, reusedText, restoredText, JSON.stringify(app.data()), fs.readFileSync(dataFile, 'utf8'),
       fs.readFileSync(path.join(runtime, 'events.jsonl'), 'utf8'), await (await fetch(base + '/api/logs', { headers })).text()]) {
       assert.ok(!value.includes(body.apiKey));
     }

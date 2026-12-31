@@ -46,6 +46,8 @@ class AgyGatewayTest(unittest.TestCase):
         self.assertTrue(res['changed'])
         self.assertEqual(res['count'], 2)
         self.assertTrue(res['native']['active'])
+        self.assertEqual(res['native']['mode'], 'gateway')
+        self.assertFalse(res['native']['cloud'])
 
         data = json.loads(cfg.read_text(encoding='utf-8'))
         self.assertEqual(data['theme'], 'dark')
@@ -171,6 +173,7 @@ class AgyGatewayTest(unittest.TestCase):
         res = MOD.dispatch({'action': 'agy-gateway-catalog', 'extra': ['gemini-2.5-pro']}, self.home)
         self.assertTrue(res['skipped'])
         self.assertFalse(res['native']['active'])
+        self.assertEqual(res['native']['mode'], 'original')
 
     def test_cloud_gateway_auth_and_model_catalog_survive_refresh_and_restore(self):
         cfg = self.cfg_path()
@@ -181,6 +184,11 @@ class AgyGatewayTest(unittest.TestCase):
         result = MOD.dispatch({'action': 'agy-gateway-cloud', 'tool': 'agy-gateway', 'model': 'gemini-cloud',
             'extra': ['gemini-cloud', 'other'], 'gateway': gateway}, self.home)
         self.assertEqual(result['count'], 2)
+        for status in (result['native'], MOD.status(self.home)):
+            self.assertEqual(status['mode'], 'direct')
+            self.assertTrue(status['cloud'])
+            self.assertEqual(status['provider'], 'magpie-cloud')
+            self.assertIsNone(status['port'])
         value = json.loads(cfg.read_bytes())['gateway']
         self.assertEqual(value['baseUrl'], gateway['baseUrl'])
         self.assertEqual(value['apiKey'], gateway['apiKey'])

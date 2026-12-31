@@ -436,7 +436,7 @@ def codex_managed_hash(raw, full_provider=False):
     return digest(json.dumps(managed, sort_keys=True, ensure_ascii=False).encode("utf-8"))
 
 
-def codex_direct_state(raw, record):
+def codex_direct_state(raw, record, codex_home=None):
     """Read the active direct provider from disk without exposing credentials."""
     try:
         parsed = toml.loads((raw or b"").decode("utf-8-sig"))
@@ -448,19 +448,34 @@ def codex_direct_state(raw, record):
     if not isinstance(provider, dict):
         provider = {}
     managed_hash = record.get("managedHash")
-    managed_match = bool(managed_hash and codex_managed_hash(raw, record.get("mode") == "direct") == managed_hash)
-    if not managed_hash:
-        # Records created before managedHash was introduced can still be
-        # checked against their non-secret provider fields.
-        auth = record.get("auth")
-        headers = provider.get("http_headers")
-        auth_shape = (auth == "bearer" and isinstance(provider.get("experimental_bearer_token"), str)) or (
-            auth == "apiKey" and isinstance(headers, dict) and isinstance(headers.get("x-api-key"), str))
-        managed_match = (provider_id == record.get("managedProvider") and
-                         provider.get("name") == record.get("provider") and
-                         provider.get("base_url") == record.get("baseUrl") and
-                         provider.get("wire_api") == "responses" and
-                         provider.get("requires_openai_auth") is False and auth_shape)
+    auth = record.get("auth")
+    headers = provider.get("http_headers")
+    auth_shape = (auth == "bearer" and isinstance(provider.get("experimental_bearer_token"), str)
+                  and bool(provider.get("experimental_bearer_token"))) or (
+                  auth == "apiKey" and isinstance(headers, dict) and isinstance(headers.get("x-api-key"), str)
+                  and bool(headers.get("x-api-key")))
+    provider_match = (provider_id == record.get("managedProvider") and
+                      provider.get("name") == record.get("provider") and
+                      provider.get("base_url") == record.get("baseUrl") and
+                      provider.get("wire_api") == "responses" and
+                      provider.get("requires_openai_auth") is False and auth_shape)
+    catalog_match = True
+    if record.get("provider") == "magpie-cloud":
+        catalog = parsed.get("model_catalog_json")
+        if codex_home is None:
+            catalog_match = isinstance(catalog, str) and bool(catalog)
+        else:
+            expected = os.path.join(os.path.realpath(codex_home), "magpie-cloud-models.json")
+            try:
+                catalog_match = (isinstance(catalog, str) and
+                                 os.path.realpath(os.path.expanduser(catalog)) == expected)
+            except (OSError, ValueError):
+                catalog_match = False
+    hash_match = (not managed_hash or
+                  codex_managed_hash(raw, record.get("mode") == "direct") == managed_hash)
+    # Hashes can faithfully describe a broken legacy config, so also validate
+    # the provider Codex actually selects and the cloud catalog it should load.
+    managed_match = bool(provider_match and catalog_match and hash_match)
     return {
         "providerId": provider_id if isinstance(provider_id, str) else None,
         "provider": provider.get("name") if isinstance(provider.get("name"), str) else None,
@@ -1051,7 +1066,7 @@ def status(home, tool, state_dir, codex_home=None):
     changed = bool(active and digest(raw) != record.get("appliedHash"))
     direct = active and record.get("mode") == "direct"
     if direct and tool == "codex":
-        direct_state = codex_direct_state(raw, record)
+        direct_state = codex_direct_state(raw, record, codex_home)
     if direct and tool == "claude":
         direct_state = claude_direct_state(raw, record)
     managed_mismatch = bool(direct and tool in ("codex", "claude") and not direct_state["managedMatch"])
@@ -1076,6 +1091,7 @@ def status(home, tool, state_dir, codex_home=None):
     return {
         "active": bool(active),
         "mode": "direct" if direct else "gateway" if active else "original",
+        "cloud": bool(cloud),
         **({"provider": provider_name, "baseUrl": base_url, "auth": record["auth"],
             "configurationMismatch": managed_mismatch} if direct else {}),
         "changed": changed,
@@ -1298,7 +1314,7 @@ def dispatch(request, home=None):
         managed_fields_unchanged = False
         if action == "apply" or (action == "restore" and request.get("cloudOnly") and cloud_active):
             if tool == "codex":
-                managed_fields_unchanged = (codex_direct_state(raw, record)["managedMatch"] if record.get("mode") == "direct"
+                managed_fields_unchanged = (codex_direct_state(raw, record, codex_home)["managedMatch"] if record.get("mode") == "direct"
                                             else codex_catalog_compatible(raw, record, codex_home))
             elif tool == "claude" and record.get("mode") == "direct" and record.get("managedHash"):
                 managed_fields_unchanged = claude_managed_hash(raw) == record.get("managedHash")

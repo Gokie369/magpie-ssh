@@ -382,6 +382,9 @@
   .cloud-direct-head p { margin: 3px 0 0; color: var(--muted); font-size: 12px; }
   .cloud-direct-fields, .cloud-direct-targets { display: grid; gap: 14px; padding: 16px 18px; }
   .cloud-direct-fields { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, .8fr); }
+  .cloud-direct-credential-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 18px 12px; }
+  .cloud-direct-credential-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+  .cloud-direct-credential-status { min-width: 0; margin: 0; }
   .cloud-direct-targets { grid-template-columns: repeat(2, minmax(0, 1fr)); border-top: 1px solid var(--line); }
   .cloud-direct-group { min-width: 0; border: 0; margin: 0; padding: 0; }
   .cloud-direct-group legend { padding: 0 0 8px; color: var(--fg-2); font-weight: 650; font-size: 12px; }
@@ -398,6 +401,20 @@
   .cloud-direct-outcome .sync-detail-note { max-width: none; }
   .cloud-direct-agents { display: grid; gap: 0 18px; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 0; padding: 0; list-style: none; }
   .cloud-direct-agents li { min-width: 0; padding: 7px 0; }
+  .cloud-direct-status-card { margin-top: 16px; padding: 15px 16px; }
+  .cloud-direct-status-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+  .cloud-direct-status-head h2 { margin: 0; }
+  .cloud-direct-status-head p { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
+  .cloud-direct-status-list { display: grid; gap: 8px; margin-top: 13px; }
+  .cloud-direct-status-host { display: grid; grid-template-columns: minmax(120px, .65fr) minmax(0, 1.35fr); align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; }
+  .cloud-direct-status-host-title { min-width: 0; display: grid; gap: 3px; }
+  .cloud-direct-status-agents { display: flex; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
+  .cloud-direct-agent-state { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11px; }
+  .cloud-direct-status-message { margin: 10px 0 0; }
+  .cloud-direct-status-warning { grid-column: 1 / -1; color: var(--muted); font-size: 11px; }
+  .cloud-direct-agent-name { color: var(--fg-2); }
+  @media (max-width: 720px) { .cloud-direct-status-host { grid-template-columns: 1fr; } .cloud-direct-status-agents { justify-content: flex-start; } .cloud-direct-status-head { align-items: flex-start; flex-direction: column; } }
+  @media (max-width: 620px) { .cloud-direct-credential-row { align-items: flex-start; flex-direction: column; } .cloud-direct-credential-actions { width: 100%; } .cloud-direct-credential-actions button { flex: 1; } }
   .cloud-direct-agents + .cloud-direct-daemon { border-top: 1px solid var(--line); margin-top: 5px; padding-top: 10px; }
   .sync-activity-grid { display: grid; grid-template-columns: 1.15fr .85fr; gap: 14px; margin-top: 14px; }
   .sync-activity-item { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 11px; }
@@ -531,6 +548,13 @@
           <label class="f"><span data-i18n="cloudDirectKey"></span><input id="cloudDirectKey" type="password" maxlength="4096" spellcheck="false" autocomplete="new-password" aria-describedby="cloudDirectKeyHint"></label>
           <label class="f"><span data-i18n="cloudDirectAuth"></span><select id="cloudDirectAuth"><option value="bearer">Authorization · Bearer</option><option value="apiKey">x-api-key</option></select></label>
         </div>
+        <div class="cloud-direct-credential-row">
+          <p id="cloudDirectCredentialStatus" class="cloud-direct-credential-status small muted" role="status" aria-live="polite"></p>
+          <div class="cloud-direct-credential-actions">
+            <button type="button" id="cloudDirectSaveSettings" data-i18n="cloudDirectSettingsSave"></button>
+            <button type="button" id="cloudDirectClearSettings" data-i18n="cloudDirectSettingsClear" disabled></button>
+          </div>
+        </div>
         <div class="cloud-direct-targets">
           <fieldset id="cloudDirectServerGroup" class="cloud-direct-group">
             <legend data-i18n="cloudDirectServers"></legend>
@@ -552,6 +576,14 @@
           <p id="cloudDirectMessage" class="cloud-direct-message small" role="status" hidden></p>
         </div>
       </form>
+    </section>
+    <section class="card cloud-direct-status-card" aria-labelledby="cloudDirectStatusTitle">
+      <div class="cloud-direct-status-head">
+        <div><h2 id="cloudDirectStatusTitle" data-i18n="cloudDirectStatusTitle"></h2><p data-i18n="cloudDirectStatusHint"></p></div>
+        <button type="button" id="cloudDirectRefreshStatus" data-i18n="cloudDirectRefreshStatus"></button>
+      </div>
+      <p id="cloudDirectStatusMessage" class="cloud-direct-status-message small" role="status" hidden></p>
+      <div id="cloudDirectStatusList" class="cloud-direct-status-list" aria-live="polite"></div>
     </section>
     <section id="cloudDirectResults" aria-labelledby="cloudDirectResultsTitle" hidden>
       <div class="cloud-direct-result-head"><h2 id="cloudDirectResultsTitle" data-i18n="cloudDirectResultsTitle"></h2><span id="cloudDirectSummary" class="badge" role="status"></span></div>
@@ -725,6 +757,10 @@ let activeView = 'dashboard';
 let selectedHostAlias = '';
 let cloudDirectHostSignature = null;
 let cloudDirectPending = false, cloudDirectReport = null, cloudDirectMessage = null;
+let cloudDirectStatusPending = false, cloudDirectStatusMessage = null;
+let cloudDirectSettingsPending = false, cloudDirectSettingsLoaded = false, cloudDirectSettingsSaved = false;
+let cloudDirectSettingsMessage = null;
+let cloudDirectSavedBaseUrl = '', cloudDirectSavedAuth = 'bearer';
 
 function el(tag, attrs, ...kids) {
   const e = document.createElement(tag);
@@ -821,7 +857,9 @@ function activateView(view) {
   if (view === 'sync' && state) { syncDetailsSignature = null; renderSyncDetails(); }
   if (view === 'cloud-direct') {
     renderCloudDirectHosts();
+    renderCloudDirectStatus();
     renderCloudDirectResults();
+    if (!cloudDirectSettingsLoaded && !cloudDirectSettingsPending) loadCloudDirectSettings();
   }
 }
 
@@ -851,7 +889,7 @@ function hostCard(h) {
       !c.tools.opencode ? t('ocMissing') : c.opencodeConfigured ? t('ocConfigured') : t('ocNotConfigured')));
     for (const [tool, label] of [['codex', 'Codex'], ['claude', 'Claude Code'], ['agy', 'Antigravity CLI']]) {
       const n = native[tool];
-      if (n && n.active) checks.push(el('span', { class: 'badge ' + (n.conflict || n.mode === 'direct' ? 'info' : 'ok') }, t(n.conflict ? 'nativeChanged' : n.mode === 'direct' ? 'directActive' : 'nativeActive', { label })));
+      if (n && n.active) checks.push(el('span', { class: 'badge ' + (n.conflict || n.mode === 'direct' || n.cloud === true ? 'info' : 'ok') }, t(n.conflict ? 'nativeChanged' : n.mode === 'direct' || n.cloud === true ? 'directActive' : 'nativeActive', { label })));
     }
     checks.push(el('span', { class: 'small muted' }, t('checkedAgo', { ago: ago(c.at) })));
   } else if (c && !c.ok) {
@@ -893,11 +931,17 @@ function hostCard(h) {
     ['codex', t('codexLabel')],
     ['claude', t('claudeLabel')],
   ].map(([tool, label]) => {
-    const n = native[tool] || {};
+    const current = native[tool] || {};
+    const n = current.active && current.cloud === true
+      ? { ...current, mode: 'direct', provider: current.provider || t('cloudDirectModeShort'), port: null }
+      : current;
     const active = !!n.active;
-    const direct = active && n.mode === 'direct';
+    // Older Antigravity status records report cloud=true without a mode field.
+    // Treat those cached records as direct so reopening the panel cannot show
+    // an active cloud config as the local gateway.
+    const direct = active && (n.mode === 'direct' || n.cloud === true);
     const disabledByMissing = tool === 'agy' && !active && c?.ok && c.tools?.agy === false;
-    const wrongPort = active && n.port && n.port !== h.remotePort;
+    const wrongPort = active && !direct && n.port && n.port !== h.remotePort;
     const warning = n.conflict || wrongPort;
     const sub = active
       ? (wrongPort ? t('nativeStale', { old: n.port, port: h.remotePort })
@@ -1286,7 +1330,10 @@ function render() {
   renderSidebarHosts();
   renderHostCards();
   renderSyncDetails();
-  if (activeView === 'cloud-direct') renderCloudDirectHosts();
+  if (activeView === 'cloud-direct') {
+    renderCloudDirectHosts();
+    renderCloudDirectStatus();
+  }
 
   const nextSshSignature = JSON.stringify(state.sshConfigHosts) + LANG;
   if (nextSshSignature !== sshSignature) {
@@ -1322,14 +1369,121 @@ const CLOUD_DIRECT_T3 = {
   done: ['ok', 'cloudDirectT3Done'], skipped: ['', 'cloudDirectT3Skipped'], failed: ['err', 'cloudDirectT3Failed'],
 };
 const cloudDirectSelection = id => Array.from($(id).querySelectorAll('input:checked'), input => input.value);
+function normalizedCloudDirectBase(value) {
+  try { return new URL(String(value || '').trim()).href.replace(/\/+$/, ''); }
+  catch { return String(value || '').trim(); }
+}
+function cloudDirectSettingsDirty() {
+  return cloudDirectSettingsLoaded && (!!$('cloudDirectKey').value.trim() ||
+    normalizedCloudDirectBase($('cloudDirectBase').value) !== cloudDirectSavedBaseUrl ||
+    $('cloudDirectAuth').value !== cloudDirectSavedAuth);
+}
 
 function renderCloudDirectControls() {
   const ready = cloudDirectSelection('cloudDirectHosts').length && cloudDirectSelection('cloudDirectAgentGroup').length;
-  $('cloudDirectApply').disabled = $('cloudDirectRestore').disabled = cloudDirectPending || !ready;
+  const pending = cloudDirectPending || cloudDirectSettingsPending;
+  const baseUrl = $('cloudDirectBase').value.trim();
+  const hasKey = !!$('cloudDirectKey').value.trim() || cloudDirectSettingsSaved;
+  $('cloudDirectApply').disabled = $('cloudDirectRestore').disabled = pending || !ready;
+  $('cloudDirectApply').disabled ||= !baseUrl || !hasKey;
+  $('cloudDirectSaveSettings').disabled = pending || !baseUrl || !hasKey;
+  $('cloudDirectClearSettings').disabled = pending || !cloudDirectSettingsSaved;
   for (const id of ['cloudDirectBase', 'cloudDirectKey', 'cloudDirectAuth', 'cloudDirectServerGroup', 'cloudDirectAgentGroup']) {
-    $(id).disabled = cloudDirectPending;
+    $(id).disabled = pending;
   }
-  $('cloudDirectForm').setAttribute('aria-busy', String(cloudDirectPending));
+  $('cloudDirectForm').setAttribute('aria-busy', String(pending));
+  const status = $('cloudDirectCredentialStatus');
+  status.className = 'cloud-direct-credential-status small ' + (cloudDirectSettingsMessage?.kind || 'muted');
+  status.textContent = cloudDirectSettingsMessage
+    ? t(cloudDirectSettingsMessage.key)
+    : !cloudDirectSettingsLoaded ? t('cloudDirectSettingsLoading')
+      : cloudDirectSettingsDirty() ? t('cloudDirectSettingsUnsavedHint')
+        : cloudDirectSettingsSaved ? t('cloudDirectSettingsSavedHint') : t('cloudDirectSettingsMissingHint');
+  $('cloudDirectKeyHint').textContent = t(cloudDirectSettingsSaved ? 'cloudDirectKeyReuseHint' : 'cloudDirectKeyHint');
+}
+
+async function loadCloudDirectSettings(force = false) {
+  if (cloudDirectSettingsPending || (cloudDirectSettingsLoaded && !force) || exited) return;
+  cloudDirectSettingsPending = true;
+  cloudDirectSettingsMessage = null;
+  renderCloudDirectControls();
+  try {
+    const settings = await api('GET', '/api/cloud-direct/settings');
+    $('cloudDirectBase').value = settings.baseUrl || '';
+    $('cloudDirectAuth').value = settings.auth === 'apiKey' ? 'apiKey' : 'bearer';
+    $('cloudDirectKey').value = '';
+    cloudDirectSettingsSaved = settings.keySaved === true;
+    cloudDirectSavedBaseUrl = normalizedCloudDirectBase(settings.baseUrl || '');
+    cloudDirectSavedAuth = $('cloudDirectAuth').value;
+    cloudDirectSettingsLoaded = true;
+  } catch {
+    cloudDirectSettingsMessage = { key: 'cloudDirectSettingsLoadFailed', kind: 'err-text' };
+  } finally {
+    cloudDirectSettingsPending = false;
+    renderCloudDirectControls();
+  }
+}
+
+async function saveCloudDirectPanelSettings() {
+  if (cloudDirectSettingsPending || cloudDirectPending || exited) return;
+  const baseUrl = $('cloudDirectBase').value.trim();
+  const apiKey = $('cloudDirectKey').value.trim();
+  let url;
+  try { url = new URL(baseUrl); } catch { /* Show the localized validation message below. */ }
+  if (!url || url.protocol !== 'https:' || url.username || url.password || url.search || url.hash ||
+      (apiKey && !/^[!-~]{1,4096}$/.test(apiKey))) {
+    cloudDirectSettingsMessage = { key: 'cloudDirectInvalid', kind: 'err-text' };
+    renderCloudDirectControls();
+    return;
+  }
+  if (!apiKey && !cloudDirectSettingsSaved) {
+    cloudDirectSettingsMessage = { key: 'cloudDirectKeyRequired', kind: 'err-text' };
+    renderCloudDirectControls();
+    return;
+  }
+  cloudDirectSettingsPending = true;
+  cloudDirectSettingsMessage = { key: 'cloudDirectSettingsSaving', kind: 'info-text' };
+  renderCloudDirectControls();
+  try {
+    const settings = await api('PUT', '/api/cloud-direct/settings', { baseUrl, auth: $('cloudDirectAuth').value, ...(apiKey ? { apiKey } : {}) });
+    $('cloudDirectBase').value = settings.baseUrl || baseUrl;
+    $('cloudDirectKey').value = '';
+    cloudDirectSettingsSaved = settings.keySaved === true;
+    cloudDirectSavedBaseUrl = normalizedCloudDirectBase(settings.baseUrl || baseUrl);
+    cloudDirectSavedAuth = $('cloudDirectAuth').value;
+    cloudDirectSettingsLoaded = true;
+    cloudDirectSettingsMessage = { key: 'cloudDirectSettingsSaveDone', kind: 'ok-text' };
+  } catch (error) {
+    cloudDirectSettingsMessage = { key: error.code === 'cloudDirectKeyRequired' ? 'cloudDirectKeyRequired'
+      : error.code === 'cloudDirectInvalid' ? 'cloudDirectInvalid' : 'cloudDirectSettingsSaveFailed', kind: 'err-text' };
+  } finally {
+    cloudDirectSettingsPending = false;
+    renderCloudDirectControls();
+  }
+}
+
+async function clearCloudDirectPanelSettings() {
+  if (cloudDirectSettingsPending || cloudDirectPending || exited || !cloudDirectSettingsSaved) return;
+  if (!confirm(t('cloudDirectSettingsClearConfirm'))) return;
+  cloudDirectSettingsPending = true;
+  cloudDirectSettingsMessage = { key: 'cloudDirectSettingsSaving', kind: 'info-text' };
+  renderCloudDirectControls();
+  try {
+    await api('DELETE', '/api/cloud-direct/settings');
+    $('cloudDirectBase').value = '';
+    $('cloudDirectKey').value = '';
+    $('cloudDirectAuth').value = 'bearer';
+    cloudDirectSettingsSaved = false;
+    cloudDirectSavedBaseUrl = '';
+    cloudDirectSavedAuth = 'bearer';
+    cloudDirectSettingsLoaded = true;
+    cloudDirectSettingsMessage = { key: 'cloudDirectSettingsClearDone', kind: 'ok-text' };
+  } catch {
+    cloudDirectSettingsMessage = { key: 'cloudDirectSettingsClearFailed', kind: 'err-text' };
+  } finally {
+    cloudDirectSettingsPending = false;
+    renderCloudDirectControls();
+  }
 }
 
 function renderCloudDirectHosts() {
@@ -1345,6 +1499,79 @@ function renderCloudDirectHosts() {
   renderCloudDirectControls();
 }
 
+const CLOUD_DIRECT_STATUS_AGENTS = [
+  ['codex', 'codexLabel'], ['claude', 'claudeLabel'], ['agy', 'agyCliLabel'], ['agy-gateway', 'cloudDirectAgyGateway'],
+];
+function cloudDirectStatus(agent) {
+  if (!agent || typeof agent.active !== 'boolean') return ['cloudDirectStatusUnknown', ''];
+  if (agent.conflict || agent.configurationMismatch) return ['cloudDirectModeConflict', 'err'];
+  if (!agent.active) return ['cloudDirectModeOriginal', ''];
+  if (agent.cloud === true || agent.provider === 'magpie-cloud') return ['cloudDirectModeDirect', 'info'];
+  if (agent.mode === 'direct') return ['cloudDirectModeOtherDirect', 'info'];
+  return ['cloudDirectModeGateway', 'ok'];
+}
+function renderCloudDirectStatus() {
+  const hosts = state?.hosts || [];
+  const button = $('cloudDirectRefreshStatus');
+  button.disabled = cloudDirectStatusPending || !hosts.length;
+  button.textContent = t(cloudDirectStatusPending ? 'cloudDirectStatusRefreshing' : 'cloudDirectRefreshStatus');
+  const message = $('cloudDirectStatusMessage');
+  message.hidden = !cloudDirectStatusMessage;
+  message.className = 'cloud-direct-status-message small ' + (cloudDirectStatusMessage?.failed ? 'err-text' : 'ok-text');
+  message.textContent = cloudDirectStatusMessage
+    ? cloudDirectStatusMessage.failed
+      ? t('cloudDirectStatusRefreshPartial', { failed: cloudDirectStatusMessage.failed })
+      : t('cloudDirectStatusRefreshDone')
+    : '';
+  if (!hosts.length) {
+    $('cloudDirectStatusList').replaceChildren(el('div', { class: 'small muted' }, t('cloudDirectStatusNoHosts')));
+    return;
+  }
+  $('cloudDirectStatusList').replaceChildren(...hosts.map(host => {
+    const agents = CLOUD_DIRECT_STATUS_AGENTS.map(([tool, label]) => {
+      const entry = host.native?.[tool];
+      const [modeKey, kind] = cloudDirectStatus(entry);
+      const checkedAt = host.nativeAt?.[tool];
+      const title = checkedAt ? t('cloudDirectStatusReadAt', { ago: ago(checkedAt) }) : '';
+      return el('span', { class: 'cloud-direct-agent-state', title },
+        el('span', { class: 'cloud-direct-agent-name' }, t(label)),
+        el('span', { class: 'badge ' + kind }, t(modeKey)));
+    });
+    return el('article', { class: 'cloud-direct-status-host' },
+      el('div', { class: 'cloud-direct-status-host-title' },
+        el('strong', {}, host.alias),
+        host.ssh ? el('span', { class: 'small muted' }, (host.ssh.user ? host.ssh.user + '@' : '') + host.ssh.hostname) : null),
+      el('div', { class: 'cloud-direct-status-agents' }, agents),
+      host.nativeCheckError ? el('div', { class: 'cloud-direct-status-warning' }, t('cloudDirectStatusReadFailed')) : null);
+  }));
+}
+
+async function refreshCloudDirectStatus() {
+  if (cloudDirectStatusPending || exited) return;
+  const aliases = (state?.hosts || []).map(host => host.alias);
+  if (!aliases.length) return;
+  cloudDirectStatusPending = true;
+  cloudDirectStatusMessage = null;
+  renderCloudDirectStatus();
+  let next = 0, failed = 0;
+  try {
+    await Promise.all(Array.from({ length: Math.min(3, aliases.length) }, async () => {
+      while (next < aliases.length) {
+        const alias = aliases[next++];
+        try {
+          const result = await api('POST', '/api/hosts/' + enc(alias) + '/check');
+          if (!result?.ok || !result.native || result.nativeError) failed++;
+        } catch { failed++; }
+      }
+    }));
+    cloudDirectStatusMessage = { failed };
+    await refresh();
+  } finally {
+    cloudDirectStatusPending = false;
+    renderCloudDirectStatus();
+  }
+}
+
 function renderCloudDirectResults() {
   const message = $('cloudDirectMessage');
   message.hidden = !cloudDirectMessage;
@@ -1355,10 +1582,16 @@ function renderCloudDirectResults() {
   if (!report) return;
   const restore = report.operation === 'restore';
   const successful = report.results.filter(host => host.success).length;
+  const partial = report.results.filter(host => !host.success && host.results.some(agent => agent.ok && !agent.rolledBack)).length;
   const summary = $('cloudDirectSummary');
-  summary.className = 'badge ' + (report.success ? 'ok' : successful ? 'info' : 'err');
-  summary.textContent = t(restore ? 'cloudDirectRestoreSummary' : 'cloudDirectApplySummary', { ok: successful, total: report.results.length });
+  summary.className = 'badge ' + (report.success ? 'ok' : successful || partial ? 'info' : 'err');
+  const summaryKey = partial
+    ? (restore ? 'cloudDirectRestorePartialSummary' : 'cloudDirectApplyPartialSummary')
+    : (restore ? 'cloudDirectRestoreSummary' : 'cloudDirectApplySummary');
+  summary.textContent = t(summaryKey, { ok: successful, total: report.results.length, partial });
   $('cloudDirectResultList').replaceChildren(...report.results.map(host => {
+    const hasCompletedAgent = host.results.some(agent => agent.ok && !agent.rolledBack);
+    const hostPartial = !host.success && hasCompletedAgent;
     const agents = host.results.map(agent => {
       const [kind, key] = agent.rollbackError ? ['err', 'cloudDirectRollbackFailed']
         : agent.rolledBack ? ['info', 'cloudDirectRolledBack']
@@ -1378,9 +1611,11 @@ function renderCloudDirectResults() {
       el('div', { class: 'sync-host-head' },
         el('div', { class: 'sync-host-title' }, el('strong', {}, host.alias)),
         Number.isInteger(host.modelCount) ? el('span', { class: 'small muted' }, t('cloudDirectModelCount', { n: host.modelCount })) : null,
-        el('span', { class: 'badge ' + (host.success ? 'ok' : 'err') }, t(host.success ? (restore ? 'cloudDirectRestoreDone' : 'cloudDirectApplyDone') : 'cloudDirectIncomplete'))),
+        el('span', { class: 'badge ' + (host.success ? 'ok' : hostPartial ? 'info' : 'err') },
+          t(host.success ? (restore ? 'cloudDirectRestoreDone' : 'cloudDirectApplyDone') : hostPartial ? 'cloudDirectPartial' : 'cloudDirectIncomplete'))),
       el('div', { class: 'cloud-direct-outcome' },
         host.error ? el('div', { class: 'small err-text' }, host.error) : null,
+        hostPartial ? el('div', { class: 'small muted' }, t('cloudDirectPartialHint')) : null,
         agents.length ? el('ul', { class: 'cloud-direct-agents' }, agents) : null,
         daemonKey ? el('div', { class: 'cloud-direct-daemon' },
           el('div', { class: 'row small' }, el('span', { class: 'grow' }, t('cloudDirectDaemon')), el('span', { class: 'badge ' + daemonKind }, t(daemonKey))),
@@ -1403,14 +1638,20 @@ async function submitCloudDirect(operation) {
   if (operation === 'apply') {
     let url;
     try { url = new URL(baseUrl); } catch { /* Report the invalid address below. */ }
-    if (!url || url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || !/^[!-~]{1,4096}$/.test(apiKey)) {
+    if (!url || url.protocol !== 'https:' || url.username || url.password || url.search || url.hash ||
+        (apiKey && !/^[!-~]{1,4096}$/.test(apiKey))) {
       cloudDirectMessage = { key: 'cloudDirectInvalid', kind: 'err-text' };
+      renderCloudDirectResults();
+      return;
+    }
+    if (!apiKey && !cloudDirectSettingsSaved) {
+      cloudDirectMessage = { key: 'cloudDirectKeyRequired', kind: 'err-text' };
       renderCloudDirectResults();
       return;
     }
   }
   const redact = value => typeof value === 'string' && apiKey ? value.replaceAll(apiKey, '[redacted]') : value;
-  const body = operation === 'apply' ? { aliases, tools, baseUrl, apiKey, auth: $('cloudDirectAuth').value } : { aliases, tools };
+  const body = operation === 'apply' ? { aliases, tools, baseUrl, auth: $('cloudDirectAuth').value, ...(apiKey ? { apiKey } : {}) } : { aliases, tools };
   keyField.value = '';
   cloudDirectPending = true;
   cloudDirectReport = null;
@@ -1419,6 +1660,12 @@ async function submitCloudDirect(operation) {
   renderCloudDirectResults();
   try {
     const reply = await api('POST', '/api/cloud-direct/' + operation, body);
+    if (operation === 'apply') {
+      cloudDirectSettingsSaved = true;
+      cloudDirectSettingsLoaded = true;
+      cloudDirectSavedBaseUrl = normalizedCloudDirectBase(baseUrl);
+      cloudDirectSavedAuth = $('cloudDirectAuth').value;
+    }
     if (!Array.isArray(reply.results)) throw Object.assign(new Error(t('cloudDirectTransport')), { code: 'cloudDirectTransport' });
     const results = aliases.map(alias => {
       const host = reply.results.find(item => item.alias === alias);
@@ -1440,8 +1687,10 @@ async function submitCloudDirect(operation) {
     cloudDirectMessage = null;
   } catch (error) {
     const key = error.code === 'cloudDirectInvalid' ? 'cloudDirectInvalid'
+      : error.code === 'cloudDirectKeyRequired' ? 'cloudDirectKeyRequired'
       : error.code === 'cloudDirectTransport' ? 'cloudDirectTransport' : 'cloudDirectRequestFailed';
     cloudDirectMessage = { key, kind: 'err-text', detail: key === 'cloudDirectInvalid' ? '' : redact(error.message) };
+    if (operation === 'apply' && apiKey) await loadCloudDirectSettings(true);
   } finally {
     cloudDirectPending = false;
     renderCloudDirectControls();
@@ -1450,9 +1699,19 @@ async function submitCloudDirect(operation) {
   }
 }
 
-$('cloudDirectForm').addEventListener('change', renderCloudDirectControls);
+$('cloudDirectForm').addEventListener('change', () => {
+  if (!['cloudDirectSettingsLoadFailed', 'cloudDirectSettingsClearFailed'].includes(cloudDirectSettingsMessage?.key)) cloudDirectSettingsMessage = null;
+  renderCloudDirectControls();
+});
+$('cloudDirectForm').addEventListener('input', () => {
+  if (!['cloudDirectSettingsLoadFailed', 'cloudDirectSettingsClearFailed'].includes(cloudDirectSettingsMessage?.key)) cloudDirectSettingsMessage = null;
+  renderCloudDirectControls();
+});
 $('cloudDirectForm').addEventListener('submit', event => { event.preventDefault(); submitCloudDirect('apply'); });
+$('cloudDirectSaveSettings').onclick = saveCloudDirectPanelSettings;
+$('cloudDirectClearSettings').onclick = clearCloudDirectPanelSettings;
 $('cloudDirectRestore').onclick = () => submitCloudDirect('restore');
+$('cloudDirectRefreshStatus').onclick = refreshCloudDirectStatus;
 
 function renderLogs() {
   const signature = JSON.stringify(latestLogs) + LANG;

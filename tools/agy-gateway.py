@@ -184,14 +184,17 @@ def status(home):
         conflict = bool(changed and (read_error or not gateway_matches(current_raw, record)))
     except Exception:
         conflict = bool(changed)
+    cloud = bool(record.get('cloud')) if active else False
     return {
         'active': active,
-        'cloud': bool(record.get('cloud')) if active else False,
+        'mode': 'direct' if cloud else 'gateway' if active else 'original',
+        'cloud': cloud,
+        'provider': 'magpie-cloud' if cloud else None,
         'changed': bool(changed),
         'conflict': conflict,
         'canRestore': active and not conflict and (record.get('cloud') or not changed),
         'model': record.get('model') if active else None,
-        'port': record.get('port') if active else None,
+        'port': record.get('port') if active and not cloud else None,
         'count': count,
         'file': str(cfg_path),
     }

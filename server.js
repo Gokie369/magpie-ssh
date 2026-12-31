@@ -15,6 +15,7 @@ const APP_DIR = __dirname;
 const SERVER_BOOT_STAT = (() => { try { const s = fs.statSync(__filename); return { size: s.size, mtimeMs: s.mtimeMs }; } catch { return null; } })();
 const LOCAL_DIR = path.join(process.platform === 'win32' ? process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local') : process.env.XDG_STATE_HOME || path.join(HOME, '.local', 'state'), 'magpie-ssh-panel');
 const DATA_FILE = path.join(LOCAL_DIR, 'hosts.json');
+const CLOUD_DIRECT_SETTINGS_FILE = path.join(LOCAL_DIR, 'cloud-direct.json');
 const LEGACY_DATA_FILE = path.join(APP_DIR, 'hosts.json');
 const SSH_DIR = path.join(HOME, '.ssh');
 const SSH_CONFIG = path.join(SSH_DIR, 'config');
@@ -163,9 +164,74 @@ function validCloudBase(value) {
     return url.href.replace(/\/+$/, '');
   } catch { return ''; }
 }
-function atomicWrite(file, text, mode = 0o600) {
+function readCloudDirectSettingsRecord() {
+  let record;
+  try { record = JSON.parse(fs.readFileSync(CLOUD_DIRECT_SETTINGS_FILE, 'utf8')); }
+  catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw httpError(500, 'cloudDirectSettingsUnavailable');
+  }
+  if (!record || record.version !== 1 || !validCloudBase(record.baseUrl) || !['bearer', 'apiKey'].includes(record.auth) ||
+      !record.key || typeof record.key.value !== 'string' || !record.key.value ||
+      !['dpapi-user', 'private-file'].includes(record.key.scheme)) throw httpError(500, 'cloudDirectSettingsUnavailable');
+  return record;
+}
+async function cloudDirectKeyTransform(value, protect) {
+  if (process.platform !== 'win32') {
+    if (protect) return { scheme: 'private-file', value };
+    if (typeof value !== 'string') throw httpError(500, 'cloudDirectSettingsUnavailable');
+    return value;
+  }
+  const script = protect
+    ? "$ErrorActionPreference='Stop';$text=[Console]::In.ReadToEnd();$secure=ConvertTo-SecureString -String $text -AsPlainText -Force;[Console]::Write((ConvertFrom-SecureString -SecureString $secure))"
+    : "$ErrorActionPreference='Stop';$text=[Console]::In.ReadToEnd();$secure=ConvertTo-SecureString -String $text;$ptr=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure);try{[Console]::Write([Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr))}finally{[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)}";
+  const result = await run('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
+    input: value, timeout: 15000, maxOutput: 16384,
+  });
+  const output = result.out.trim();
+  if (result.code !== 0 || !output) throw httpError(500, 'cloudDirectSettingsUnavailable');
+  return protect ? { scheme: 'dpapi-user', value: output } : output;
+}
+async function loadCloudDirectSettings() {
+  const record = readCloudDirectSettingsRecord();
+  if (!record) return { baseUrl: '', auth: 'bearer', apiKey: '' };
+  if (process.platform === 'win32' && record.key.scheme !== 'dpapi-user' ||
+      process.platform !== 'win32' && record.key.scheme !== 'private-file') throw httpError(500, 'cloudDirectSettingsUnavailable');
+  const apiKey = await cloudDirectKeyTransform(record.key.value, false);
+  if (typeof apiKey !== 'string' || !/^[!-~]{1,4096}$/.test(apiKey)) throw httpError(500, 'cloudDirectSettingsUnavailable');
+  return { baseUrl: record.baseUrl, auth: record.auth, apiKey };
+}
+function cloudDirectSettingsMetadata() {
+  const record = readCloudDirectSettingsRecord();
+  return record
+    ? { baseUrl: record.baseUrl, auth: record.auth, keySaved: true }
+    : { baseUrl: '', auth: 'bearer', keySaved: false };
+}
+async function saveCloudDirectSettings(body) {
+  const baseUrl = validCloudBase(typeof body?.baseUrl === 'string' ? body.baseUrl.trim() : '');
+  const auth = body?.auth || 'bearer';
+  if (!baseUrl || !['bearer', 'apiKey'].includes(auth)) throw httpError(400, 'cloudDirectInvalid');
+  const suppliedKey = typeof body.apiKey === 'string' ? body.apiKey : '';
+  if (suppliedKey && !/^[!-~]{1,4096}$/.test(suppliedKey)) throw httpError(400, 'cloudDirectInvalid');
+  const previous = suppliedKey ? null : await loadCloudDirectSettings();
+  const apiKey = suppliedKey || previous?.apiKey || '';
+  if (!apiKey || !/^[!-~]{1,4096}$/.test(apiKey)) throw httpError(400, 'cloudDirectKeyRequired');
+  const key = await cloudDirectKeyTransform(apiKey, true);
+  fs.mkdirSync(LOCAL_DIR, { recursive: true, mode: 0o700 });
+  atomicWrite(CLOUD_DIRECT_SETTINGS_FILE, JSON.stringify({ version: 1, baseUrl, auth, key }), 0o600, false);
+  if (process.platform !== 'win32') fs.chmodSync(CLOUD_DIRECT_SETTINGS_FILE, 0o600);
+  return { baseUrl, auth, keySaved: true };
+}
+function clearCloudDirectSettings() {
+  try { fs.unlinkSync(CLOUD_DIRECT_SETTINGS_FILE); }
+  catch (error) { if (error.code !== 'ENOENT') throw httpError(500, 'cloudDirectSettingsUnavailable'); }
+  return { baseUrl: '', auth: 'bearer', keySaved: false };
+}
+function atomicWrite(file, text, mode = 0o600, preserveExistingMode = true) {
   let existingMode = mode;
-  try { existingMode = fs.statSync(file).mode & 0o777; } catch { /* new file */ }
+  if (preserveExistingMode) {
+    try { existingMode = fs.statSync(file).mode & 0o777; } catch { /* new file */ }
+  }
   const temporary = file + '.tmp-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
   try {
     fs.writeFileSync(temporary, text, { mode: existingMode });
@@ -1531,6 +1597,7 @@ echo "user=$(id -un)"
   for (const line of r.out.split(/\r?\n/)) { const i = line.indexOf('='); if (i > 0) kv[line.slice(0, i)] = line.slice(i + 1).trim(); }
   if (r.code !== 0 || !('user' in kv)) {
     const result = { ok: false, error: explainSshError(tail(r.err)) || M('connectFailed'), at: Date.now() };
+    h.nativeCheckError = result.error;
     h.lastCheck = result; saveData();
     return result;
   }
@@ -1542,7 +1609,16 @@ echo "user=$(id -un)"
     opencodeConfigured: kv.opencodecfg === 'magpie',
   };
   const native = await nativeStatus(alias);
-  if (!native.error) { result.native = native; h.native = native; }
+  if (!native.error) {
+    const checkedAt = Date.now();
+    result.native = native;
+    h.native = native;
+    h.nativeAt = Object.fromEntries(Object.keys(native).filter(tool => tool !== 't3AgyCloud').map(tool => [tool, checkedAt]));
+    h.nativeCheckError = null;
+  } else {
+    result.nativeError = native.error;
+    h.nativeCheckError = native.error;
+  }
   h.lastCheck = result; saveData();
   return result;
 }
@@ -1729,7 +1805,13 @@ async function nativeStatus(alias) {
 }
 async function refreshNativeStatus(alias) {
   const native = await nativeStatus(alias);
-  if (!native.error) { getHost(alias).native = native; saveData(); }
+  if (!native.error) {
+    const host = getHost(alias), checkedAt = Date.now();
+    host.native = native;
+    host.nativeAt = Object.fromEntries(Object.keys(native).filter(tool => tool !== 't3AgyCloud').map(tool => [tool, checkedAt]));
+    host.nativeCheckError = null;
+    saveData();
+  }
   return native;
 }
 async function syncCodexCatalog(alias, fp, metadata = modelMetadata(fp)) {
@@ -2336,6 +2418,8 @@ function hostView(h, entries) {
     authMode: h.authMode || 'key', passwordReady: sshPasswords.has(h.alias),
     ssh: e ? { hostname: e.hostname, user: e.user, port: e.port } : null,
     native: h.native || null,
+    nativeAt: h.nativeAt || null,
+    nativeCheckError: h.nativeCheckError || null,
     magpieSync: h.magpieSync || null,
     nativeStale: Object.values(h.native || {}).some(n => n?.active && n.port && n.port !== h.remotePort),
     busy: operationLocks.has(h.alias),
@@ -2379,9 +2463,14 @@ async function cloudDirect(operation, body) {
   const request = { action: 'cloud-direct', operation, tools };
   if (operation === 'apply') {
     const baseUrl = validCloudBase(typeof body.baseUrl === 'string' ? body.baseUrl.trim() : '');
-    if (!baseUrl || typeof body.apiKey !== 'string' || !/^[!-~]{1,4096}$/.test(body.apiKey) ||
+    const suppliedKey = typeof body.apiKey === 'string' ? body.apiKey : '';
+    if (!baseUrl || (suppliedKey && !/^[!-~]{1,4096}$/.test(suppliedKey)) ||
         !['bearer', 'apiKey'].includes(auth)) throw httpError(400, 'cloudDirectInvalid');
-    Object.assign(request, { baseUrl, apiKey: body.apiKey, auth });
+    const saved = suppliedKey ? null : await loadCloudDirectSettings();
+    const apiKey = suppliedKey || saved?.apiKey || '';
+    if (!apiKey || !/^[!-~]{1,4096}$/.test(apiKey)) throw httpError(400, 'cloudDirectKeyRequired');
+    await saveCloudDirectSettings({ baseUrl, apiKey, auth });
+    Object.assign(request, { baseUrl, apiKey, auth });
   }
   const results = new Array(hosts.length);
   let next = 0;
@@ -2411,8 +2500,13 @@ async function cloudDirect(operation, body) {
             entry.data = { count: countValue(value.count), cacheCount: countValue(value.cacheCount),
               t3CacheCount: countValue(value.t3CacheCount),
               changed: operation === 'restore' || !!(value.changed || value.catalogChanged) };
-            if (native) host.native = { ...host.native, [entry.tool]: native };
-            else if (operation === 'restore' && value.restored) host.native = { ...host.native, [entry.tool]: { active: false } };
+            if (native) {
+              host.native = { ...host.native, [entry.tool]: native };
+              host.nativeAt = { ...host.nativeAt, [entry.tool]: Date.now() };
+            } else if (operation === 'restore' && value.restored) {
+              host.native = { ...host.native, [entry.tool]: { active: false } };
+              host.nativeAt = { ...host.nativeAt, [entry.tool]: Date.now() };
+            }
             if (host.magpieSync?.targets) {
               delete host.magpieSync.targets[entry.tool === 'agy-gateway' ? 'agyGateway' : entry.tool];
               if (value.t3Bridge?.changed) delete host.magpieSync.targets.t3;
@@ -2480,6 +2574,11 @@ route('GET', '/api/state', async (_m, _b, url) => {
   };
 });
 route('POST', '/api/sync/all', async () => syncAllMagpie('manual', null, true));
+route('GET', '/api/cloud-direct/settings', async () => {
+  return cloudDirectSettingsMetadata();
+});
+route('PUT', '/api/cloud-direct/settings', async (_m, b) => saveCloudDirectSettings(b));
+route('DELETE', '/api/cloud-direct/settings', async () => clearCloudDirectSettings());
 route('POST', '/api/cloud-direct/(apply|restore)', async (m, b) => cloudDirect(m[1], b));
 route('POST', '/api/hosts/([^/]+)/sync-target', async (m, b) => syncAllMagpie('manual', { alias: m[1], target: String(b.target || '') }, true));
 route('POST', '/api/logs/clear', async () => clearLogs());
@@ -2601,7 +2700,7 @@ const server = http.createServer(async (req, res) => {
     let m;
     try { m = url.pathname.match(r.re).map((v, i) => (i ? decodeURIComponent(v) : v)); }
     catch { return fail(400, 'aliasInvalid'); }
-    const body = req.method === 'POST' ? await readBody(req) : {};
+    const body = req.method === 'POST' || req.method === 'PUT' ? await readBody(req) : {};
     const lock = req.method === 'POST' && url.pathname === '/api/hosts' ? 'add-host' :
       req.method === 'DELETE' && /^\/api\/hosts\/[^/]+$/.test(url.pathname) ? m[1] :
       req.method === 'POST' && /\/(update|sync|auth|key|test|check|codex-daemon|codex-repair|native\/(?:apply|restore)|codex-backups\/(?:preview|cleanup|clear|policy))$/.test(url.pathname) ? url.pathname.startsWith('/api/local/') ? LOCAL_TARGET : m[1] : null;

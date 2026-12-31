@@ -397,9 +397,11 @@ def status(home):
                 model = entry['modelName']
         except Exception:
             pass
-    return {'active': active, 'cloud': bool(record.get('cloud')) if active else False,
+    cloud = bool(record.get('cloud')) if active else False
+    return {'active': active, 'mode': 'direct' if cloud else 'gateway' if active else 'original',
+            'cloud': cloud, 'provider': 'magpie-cloud' if cloud else None,
             'changed': changed, 'conflict': conflict, 'canRestore': active and not conflict and (record.get('cloud') or not changed),
-            'model': model, 'port': record.get('port') if active else None,
+            'model': model, 'port': record.get('port') if active and not cloud else None,
             'file': str(home / SETTINGS), 'profiles': [str(home / name) for name in record.get('files', {}) if name in PROFILES]}
 
 

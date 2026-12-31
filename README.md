@@ -149,6 +149,8 @@ Reapplying keeps the current Agent model when it is still available. The T3 Clau
 
 If a write is interrupted, retry **Apply direct access** or **Restore settings** on that server. The helper checks unfinished work before making new changes. If a conflict is reported, save manual edits separately and review the named file before restoring a known version and retrying. The temporary record at `~/.magpie-tunet/cloud-direct.pending.json` may contain earlier credentials. Keep it private and let the helper remove it when complete.
 
+If the panel reports **Partial**, check the individual Agent results. The configuration may already be active even if a Codex or T3 catalog refresh failed. Search the logs page or downloaded log for the **Request ID** shown in the failure details to find each server's outcome and error code. Keep keys, private configuration files and recovery records out of support messages.
+
 ### Restore the original configuration
 
 Select the same servers and Agents, leave the key fields empty, and choose **Restore settings**. The panel restores only cloud-direct state owned by this project. It keeps unrelated edits where the file format supports a safe field-level merge. If a managed endpoint, credential, provider route or T3 bridge file was edited after activation, restore stops with a conflict and leaves the current file intact. Review the edit and run restore again only after it is safe to replace the managed fields.

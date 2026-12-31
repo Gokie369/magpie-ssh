@@ -11,7 +11,8 @@ const { spawn } = require('child_process');
 const I18N = require('./i18n.js');
 const { ApiRouter, createPanelRequestHandler } = require('./lib/http-api.js');
 const { createCloudDirectSettingsStore } = require('./lib/cloud-direct-settings.js');
-const { createCloudDirectService, cloudHelperResponse } = require('./lib/cloud-direct-service.js');
+const { appendCapped, createPanelEvents } = require('./lib/panel-events.js');
+const { createCloudDirectService, cloudHelperResponse, isCloudDiagnosticCode } = require('./lib/cloud-direct-service.js');
 const { parseSshDirectives: sshDirectives, matchesSshPattern: sshPattern,
   entriesFromSshDirectives } = require('./lib/ssh-config.js');
 
@@ -33,28 +34,6 @@ const CONSOLE_LANG = /^zh/i.test(process.env.MAGPIE_PANEL_LANG || Intl.DateTimeF
 
 // Hidden-launcher mode: append console output to a UTF-8 log file capped at 1 MB.
 // Old lines are dropped from the front, so the newest diagnostics always survive.
-const MAX_LOG_BYTES = 1024 * 1024;
-function appendCapped(file, text, max = MAX_LOG_BYTES) {
-  const buf = Buffer.from(text, 'utf8');
-  if (buf.length >= max) {
-    let tail = buf.subarray(buf.length - max);
-    while (tail.length && (tail[0] & 0xC0) === 0x80) tail = tail.subarray(1);
-    fs.writeFileSync(file, tail);
-    return;
-  }
-  let size = 0;
-  try { size = fs.statSync(file).size; } catch { /* file does not exist yet */ }
-  if (size + buf.length > max) {
-    let old = Buffer.alloc(0);
-    try { old = fs.readFileSync(file); } catch { /* keep an empty tail */ }
-    // Trim to half the cap so a full log does not cause a full-file rewrite
-    // for every following line.
-    let tail = old.subarray(Math.max(0, old.length - Math.min(max - buf.length, Math.floor(max / 2))));
-    while (tail.length && (tail[0] & 0xC0) === 0x80) tail = tail.subarray(1);
-    fs.writeFileSync(file, tail);
-  }
-  fs.appendFileSync(file, buf);
-}
 const LOG_FILE = (() => {
   const i = process.argv.indexOf('--log');
   return i > 0 && process.argv[i + 1] ? path.resolve(LOCAL_DIR, process.argv[i + 1]) : '';
@@ -241,50 +220,10 @@ function getHost(alias) {
 }
 
 // ---------- log ----------
-const logs = [];
-const EVENT_FILE = path.join(LOCAL_DIR, 'events.jsonl');
-const EVENT_PARAM_KEYS = Object.fromEntries(Object.entries(I18N.MESSAGES.en).map(([key, message]) => [
-  key, [...message.matchAll(/\{(\w+)\}/g)].map(match => match[1]),
-]));
-function eventRecord(entry) {
-  if (!entry || !Number.isFinite(entry.t) || !ALIAS_RE.test(entry.alias) && !['', '@local'].includes(entry.alias) ||
-      !entry.msg || !Object.hasOwn(I18N.MESSAGES.en, entry.msg.key) || entry.msg.key === 'raw') return null;
-  const params = Object.fromEntries(EVENT_PARAM_KEYS[entry.msg.key].map(key => [key, '—']));
-  // Errors, model replies, session names and command output stay in memory only.
-  for (const [key, value] of Object.entries(entry.msg.params || {})) {
-    if (['port', 'n', 'count', 'ok', 'total', 'delay', 'added', 'removed'].includes(key) && Number.isFinite(value)) params[key] = value;
-    if (key === 'tool' && ['Codex', 'Claude Code', 'Antigravity CLI', 'Antigravity Gateway'].includes(value)) params[key] = value;
-  }
-  return { t: entry.t, alias: entry.alias, msg: M(entry.msg.key, params) };
-}
-try {
-  const size = fs.statSync(EVENT_FILE).size;
-  if (size <= MAX_LOG_BYTES) for (const line of fs.readFileSync(EVENT_FILE, 'utf8').split('\n')) {
-    try { const entry = eventRecord(JSON.parse(line)); if (entry) logs.push(entry); } catch { /* truncated or old record */ }
-  }
-  logs.splice(0, Math.max(0, logs.length - 400));
-} catch { /* no event history yet */ }
-function log(alias, key, params) {
-  const msg = typeof key === 'object' ? key : M(key, params);
-  logs.push({ t: Date.now(), alias: alias || '', msg });
-  if (logs.length > 400) logs.shift();
-  try {
-    const entry = eventRecord(logs.at(-1));
-    if (entry) {
-      fs.mkdirSync(LOCAL_DIR, { recursive: true, mode: 0o700 });
-      appendCapped(EVENT_FILE, JSON.stringify(entry) + '\n');
-    }
-  } catch { /* diagnostics must never break an operation */ }
-}
-function clearLogs() {
-  logs.length = 0;
-  for (const file of [EVENT_FILE, LOG_FILE]) {
-    if (!file) continue;
-    try { fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 }); fs.writeFileSync(file, ''); }
-    catch { /* the in-memory log is still cleared */ }
-  }
-  return { cleared: true };
-}
+const { log, clearLogs, eventRecord, recentEvents } = createPanelEvents({
+  directory: LOCAL_DIR, consoleFile: LOG_FILE, aliasPattern: ALIAS_RE, messages: I18N.MESSAGES.en,
+  isCloudCode: isCloudDiagnosticCode,
+});
 function serverChangedOnDisk() {
   try {
     const current = fs.statSync(__filename);
@@ -2389,7 +2328,8 @@ const cloudDirectService = createCloudDirectService({
   refreshCodex: refreshCloudCodex,
   syncT3: syncT3AntigravityCatalog,
   saveData,
-  log: (alias, fields) => log(alias, 'logCloudDirect', fields),
+  log: (alias, { operation, status, requestId, errorCode }) =>
+    log(alias, 'logCloudDirect', { operation, status }, { requestId, errorCode }),
 });
 
 route('GET', '/api/state', async (_m, _b, url) => {
@@ -2426,14 +2366,14 @@ route('GET', '/api/cloud-direct/settings', async () => {
 });
 route('PUT', '/api/cloud-direct/settings', async (_m, b) => saveCloudDirectSettings(b));
 route('DELETE', '/api/cloud-direct/settings', async () => clearCloudDirectSettings());
-route('POST', '/api/cloud-direct/(apply|restore|probe)', async (m, b) => cloudDirectService.run(m[1], b));
+route('POST', '/api/cloud-direct/(apply|restore|probe)', (m, b, _url, context) => cloudDirectService.run(m[1], b, context));
 route('POST', '/api/hosts/([^/]+)/sync-target', async (m, b) => syncAllMagpie('manual', { alias: m[1], target: String(b.target || '') }, true));
 route('POST', '/api/logs/clear', async () => clearLogs());
 route('POST', '/api/ssh/rescan', async () => {
   const ssh = stateSshConfig(true);
   return { hostCount: ssh.entries.length, fileCount: ssh.fileCount, warnings: ssh.warnings };
 });
-route('GET', '/api/logs', async () => logs.slice(-200));
+route('GET', '/api/logs', recentEvents);
 route('POST', '/api/magpie/start', async () => { await startMagpie(); return {}; });
 route('POST', '/api/settings', async (m, b) => { updateSettings(b); return {}; });
 route('POST', '/api/hosts', async (m, b) => addHost(b), { lockKey: 'add-host' });
@@ -2492,6 +2432,7 @@ const server = http.createServer(createPanelRequestHandler({
   token: TOKEN,
   defaultLanguage: CONSOLE_LANG,
   router: apiRouter,
+  onFailure: ({ status, code, requestId }) => log('', 'logApiFailure', { status }, { errorCode: code, requestId }),
   locks: operationLocks,
   makeError: (status, key) => httpError(status, key),
   formatMessage: (language, key) => I18N.format(language, key),

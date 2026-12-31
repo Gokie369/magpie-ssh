@@ -22,6 +22,14 @@ This document describes the local panel HTTP API and the remote helper boundary.
 - API result `data.success` is reserved for operations that can partially succeed across hosts or Agents. An HTTP 200 response can therefore contain `data.success: false` and a per-target result list.
 - No response may contain an SSH password or cloud gateway key. Store credentials only through the dedicated configuration paths described below.
 
+## Request diagnostics
+
+The server generates each request ID. A caller-supplied ID in the request body does not override it. Authenticated HTTP errors produce an event with the response status, a known error code and the request ID. Rejected sessions and cross-origin traffic do not create events. The panel never forwards request bodies, exception text or raw SSH output to the diagnostic callback.
+
+Cloud probe, apply and restore responses also include the header ID as `data.requestId`, including HTTP 200 batches with target failures. Each host has one matching event. `GET /api/v1/logs` returns up to 200 recent events. An event may include requestId and errorCode alongside t, alias and msg. The downloadable log includes the same identifiers. For a failed refresh, look for `daemon-failed` or `t3-failed` when no earlier configuration error takes priority.
+
+Each host has an outcome of `OK`, `PARTIAL` or `FAILED`. `OK` covers a successful probe or configuration with no explicit refresh failure. `PARTIAL` covers some committed Agents with other failures, including a committed configuration whose runtime refresh failed. `FAILED` covers unsuccessful probes and operations without an applied Agent. The existing success fields keep their configuration semantics. Inspect `daemon.status` and `t3.status` separately for waiting or unsupported refreshes.
+
 ## Route groups
 
 All paths below are shown with the canonical `/api/v1` prefix. `{alias}` is one configured SSH alias.
@@ -106,6 +114,7 @@ A successful probe returns `operation`, `success`, `modelCount` and `catalogHash
 | `lib/http-api.js` | Route matching, method errors, body limits, response envelope, request ID, session gate and route locks |
 | `lib/cloud-direct-settings.js` | Protected local Base URL/key storage and compatibility migration |
 | `lib/cloud-direct-service.js` | Cloud probe/apply/restore validation, bounded fan-out, result shaping and secret redaction |
+| `lib/panel-events.js` | Bounded logs, diagnostic field filtering, reload and cleanup |
 | `lib/ssh-config.js` | SSH config parsing and host-pattern resolution |
 | `tools/cloud-direct.py` | Remote catalog read, Agent adapters and per-Agent transaction boundary |
 | `tools/cloud-transaction.py` | Remote user lock, bounded private undo journal, path checks, commit and crash recovery |

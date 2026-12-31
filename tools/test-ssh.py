@@ -14,6 +14,7 @@ import tarfile
 
 def test_files():
     files = ["server.js", "server.test.js", "i18n.js", "index.html", "app.css", "app.js", "native-cli.py", "native-cli.test.py",
+             "lib/panel-events.js", "lib/panel-events.test.js",
              "lib/http-api.js", "lib/http-api.test.js", "lib/ssh-config.js", "lib/ssh-config.test.js",
              "lib/cloud-direct-service.js", "lib/cloud-direct-service.test.js",
              "lib/cloud-direct-settings.js", "lib/cloud-direct-settings.test.js",

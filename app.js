@@ -100,6 +100,9 @@ async function api(method, path, body) {
     error.status = res.status;
     error.code = detail.code || null;
     error.requestId = detail.requestId || res.headers.get('x-request-id');
+    if (error.requestId && !apiPath.startsWith('/api/v1/cloud-direct/') && !['sessionExpired', 'forbidden', 'crossSite'].includes(error.code)) {
+      error.message += ' · ' + t('requestIdLabel') + ' ' + error.requestId;
+    }
     throw error;
   }
   return j.data;
@@ -684,6 +687,7 @@ function renderCloudDirectControls() {
     : !cloudDirectSettingsLoaded ? t('cloudDirectSettingsLoading')
       : cloudDirectSettingsDirty() ? t('cloudDirectSettingsUnsavedHint')
         : cloudDirectSettingsSaved ? t('cloudDirectSettingsSavedHint') : t('cloudDirectSettingsMissingHint');
+  if (cloudDirectSettingsMessage?.requestId) status.textContent += ' · ' + t('requestIdLabel') + ' ' + cloudDirectSettingsMessage.requestId;
   $('cloudDirectKeyHint').textContent = t(cloudDirectSettingsSaved ? 'cloudDirectKeyReuseHint' : 'cloudDirectKeyHint');
   renderCloudDirectProbe();
 }
@@ -702,6 +706,7 @@ function renderCloudDirectProbe() {
   const successes = report.results.filter(item => item.success).length;
   box.className = 'cloud-direct-probe-result small ' + (successes === report.results.length ? 'ok-text' : successes ? 'info-text' : 'err-text');
   box.append(el('strong', {}, t('cloudDirectProbeSummary', { ok: successes, total: report.results.length })));
+  if (report.requestId && successes < report.results.length) box.append(el('div', {}, t('requestIdLabel') + ' ' + report.requestId));
   box.append(el('ul', { class: 'cloud-direct-probe-list' }, ...report.results.map(item => el('li', {},
     el('span', {}, item.alias),
     item.success ? el('span', { class: 'cloud-direct-probe-catalog' },
@@ -738,14 +743,14 @@ async function probeCloudDirect() {
     const reply = await api('POST', '/api/cloud-direct/probe', { aliases, baseUrl, ...(apiKey ? { apiKey } : {}) });
     if (!Array.isArray(reply.results)) throw Object.assign(new Error(t('cloudDirectTransport')), { code: 'cloudDirectTransport' });
     const redact = value => typeof value === 'string' && apiKey ? value.replaceAll(apiKey, '[redacted]') : value;
-    cloudDirectProbeReport = { success: reply.success === true, results: aliases.map(alias => {
+    cloudDirectProbeReport = { requestId: reply.requestId, success: reply.success === true, results: aliases.map(alias => {
       const item = reply.results.find(value => value.alias === alias);
       return item ? { alias, success: item.success === true, modelCount: item.modelCount,
         catalogHash: item.catalogHash, error: redact(item.error) }
         : { alias, success: false, error: t('cloudDirectTransport') };
     }) };
   } catch (error) {
-    cloudDirectProbeReport = { results: aliases.map(alias => ({ alias, success: false, error: error.code === 'cloudDirectInvalid'
+    cloudDirectProbeReport = { requestId: error.requestId, results: aliases.map(alias => ({ alias, success: false, error: error.code === 'cloudDirectInvalid'
       ? t('cloudDirectInvalid') : error.code === 'cloudDirectKeyRequired' ? t('cloudDirectKeyRequired')
         : redactProbeError(error.message, apiKey) })) };
   } finally {
@@ -769,8 +774,8 @@ async function loadCloudDirectSettings(force = false) {
     cloudDirectSettingsSaved = settings.keySaved === true;
     cloudDirectSavedBaseUrl = normalizedCloudDirectBase(settings.baseUrl || '');
     cloudDirectSettingsLoaded = true;
-  } catch {
-    cloudDirectSettingsMessage = { key: 'cloudDirectSettingsLoadFailed', kind: 'err-text' };
+  } catch (error) {
+    cloudDirectSettingsMessage = { key: 'cloudDirectSettingsLoadFailed', kind: 'err-text', requestId: error.requestId };
   } finally {
     cloudDirectSettingsPending = false;
     renderCloudDirectControls();
@@ -807,7 +812,7 @@ async function saveCloudDirectPanelSettings() {
     cloudDirectSettingsMessage = { key: 'cloudDirectSettingsSaveDone', kind: 'ok-text' };
   } catch (error) {
     cloudDirectSettingsMessage = { key: error.code === 'cloudDirectKeyRequired' ? 'cloudDirectKeyRequired'
-      : error.code === 'cloudDirectInvalid' ? 'cloudDirectInvalid' : 'cloudDirectSettingsSaveFailed', kind: 'err-text' };
+      : error.code === 'cloudDirectInvalid' ? 'cloudDirectInvalid' : 'cloudDirectSettingsSaveFailed', kind: 'err-text', requestId: error.requestId };
   } finally {
     cloudDirectSettingsPending = false;
     renderCloudDirectControls();
@@ -828,8 +833,8 @@ async function clearCloudDirectPanelSettings() {
     cloudDirectSavedBaseUrl = '';
     cloudDirectSettingsLoaded = true;
     cloudDirectSettingsMessage = { key: 'cloudDirectSettingsClearDone', kind: 'ok-text' };
-  } catch {
-    cloudDirectSettingsMessage = { key: 'cloudDirectSettingsClearFailed', kind: 'err-text' };
+  } catch (error) {
+    cloudDirectSettingsMessage = { key: 'cloudDirectSettingsClearFailed', kind: 'err-text', requestId: error.requestId };
   } finally {
     cloudDirectSettingsPending = false;
     renderCloudDirectControls();
@@ -927,13 +932,13 @@ function renderCloudDirectResults() {
   message.hidden = !cloudDirectMessage;
   message.className = 'cloud-direct-message small ' + (cloudDirectMessage?.kind || '');
   message.textContent = cloudDirectMessage ? t(cloudDirectMessage.key) + (cloudDirectMessage.detail ? ' ' + cloudDirectMessage.detail : '') : '';
+  if (cloudDirectMessage?.requestId) message.textContent += ' · ' + t('requestIdLabel') + ' ' + cloudDirectMessage.requestId;
   const report = cloudDirectReport;
   $('cloudDirectResults').hidden = !report;
   if (!report) return;
   const restore = report.operation === 'restore';
   const successful = report.results.filter(host => host.success).length;
-  const hasAppliedAgent = host => host.results.some(agent => agent.ok && !agent.rolledBack && !agent.skipped && !agent.notRun);
-  const partial = report.results.filter(host => !host.success && hasAppliedAgent(host)).length;
+  const partial = report.results.filter(host => host.partial).length;
   const summary = $('cloudDirectSummary');
   summary.className = 'badge ' + (report.success ? 'ok' : successful || partial ? 'info' : 'err');
   const summaryKey = partial
@@ -941,7 +946,7 @@ function renderCloudDirectResults() {
     : (restore ? 'cloudDirectRestoreSummary' : 'cloudDirectApplySummary');
   summary.textContent = t(summaryKey, { ok: successful, total: report.results.length, partial });
   $('cloudDirectResultList').replaceChildren(...report.results.map(host => {
-    const hostPartial = !host.success && hasAppliedAgent(host);
+    const hostPartial = host.partial;
     const agents = host.results.map(agent => {
       const [kind, key] = agent.rollbackError ? ['err', 'cloudDirectRollbackFailed']
         : agent.rolledBack ? ['info', 'cloudDirectRolledBack']
@@ -964,6 +969,7 @@ function renderCloudDirectResults() {
         el('span', { class: 'badge ' + (host.success ? 'ok' : hostPartial ? 'info' : 'err') },
           t(host.success ? (restore ? 'cloudDirectRestoreDone' : 'cloudDirectApplyDone') : hostPartial ? 'cloudDirectPartial' : 'cloudDirectIncomplete'))),
       el('div', { class: 'cloud-direct-outcome' },
+        !host.success && report.requestId ? el('div', { class: 'small muted' }, t('requestIdLabel') + ' ' + report.requestId) : null,
         host.recoveredTool ? el('div', { class: 'small info-text' },
           t('cloudDirectRecovered', { agent: t(CLOUD_DIRECT_AGENT_LABELS[host.recoveredTool]) })) : null,
         host.error ? el('div', { class: 'small err-text' }, host.error) : null,
@@ -1038,16 +1044,19 @@ async function submitCloudDirect(operation) {
       } : null;
       const t3 = Object.hasOwn(CLOUD_DIRECT_T3, host.t3?.status)
         ? { status: host.t3.status, error: redact(host.t3.error) } : null;
-      return { alias, success: host.success, modelCount: host.modelCount, catalogHash: host.catalogHash,
+      const success = host.outcome ? host.outcome === 'OK' : host.success && daemon?.status !== 'failed' && t3?.status !== 'failed';
+      const partial = host.outcome ? host.outcome === 'PARTIAL' : !success && results.some(item =>
+        item.ok && !item.skipped && !item.rolledBack && !item.notRun && !item.rollbackError);
+      return { alias, success, partial, modelCount: host.modelCount, catalogHash: host.catalogHash,
         recoveredTool: host.recoveredTool, errorCode: host.errorCode, error: redact(host.error), results, daemon, t3 };
     });
-    cloudDirectReport = { operation, success: reply.success && results.every(host => host.success), results };
+    cloudDirectReport = { operation, requestId: reply.requestId, success: reply.success && results.every(host => host.success), results };
     cloudDirectMessage = null;
   } catch (error) {
     const key = error.code === 'cloudDirectInvalid' ? 'cloudDirectInvalid'
       : error.code === 'cloudDirectKeyRequired' ? 'cloudDirectKeyRequired'
       : error.code === 'cloudDirectTransport' ? 'cloudDirectTransport' : 'cloudDirectRequestFailed';
-    cloudDirectMessage = { key, kind: 'err-text', detail: key === 'cloudDirectInvalid' ? '' : redact(error.message) };
+    cloudDirectMessage = { key, kind: 'err-text', requestId: error.requestId, detail: key === 'cloudDirectInvalid' ? '' : redact(error.message) };
     if (operation === 'apply' && apiKey) await loadCloudDirectSettings(true);
   } finally {
     cloudDirectPending = false;
@@ -1075,6 +1084,9 @@ $('cloudDirectClearSettings').onclick = clearCloudDirectPanelSettings;
 $('cloudDirectRestore').onclick = () => submitCloudDirect('restore');
 $('cloudDirectRefreshStatus').onclick = refreshCloudDirectStatus;
 
+function eventText(entry) {
+  return [R(entry.msg), entry.errorCode, entry.requestId].filter(Boolean).join(' · ');
+}
 function renderLogs() {
   const signature = JSON.stringify(latestLogs) + LANG;
   if (signature === logSignature) return;
@@ -1083,7 +1095,7 @@ function renderLogs() {
   const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
   box.replaceChildren(...latestLogs.map(l => el('div', {},
     el('span', { class: 't' }, new Date(l.t).toLocaleTimeString()),
-    l.alias ? el('span', { class: 'a' }, l.alias) : null, R(l.msg))));
+    l.alias ? el('span', { class: 'a' }, l.alias) : null, eventText(l))));
   if (atBottom) box.scrollTop = box.scrollHeight;
 }
 $('hosts').addEventListener('focusout', () => setTimeout(render, 0));
@@ -1514,7 +1526,7 @@ $('keySubmit').onclick = () => {
   act(alias + ':key', () => api('POST', `/api/hosts/${enc(alias)}/key`, { password }), t('keyDone', { alias }));
 };
 $('downloadLogs').onclick = () => {
-  const text = latestLogs.map(l => `${new Date(l.t).toISOString()} [${l.alias || 'panel'}] ${R(l.msg)}`).join('\n');
+  const text = latestLogs.map(l => `${new Date(l.t).toISOString()} [${l.alias || 'panel'}] ${eventText(l)}`).join('\n');
   const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
   const link = el('a', { href: url, download: 'magpie-panel-logs.txt' });
   link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);

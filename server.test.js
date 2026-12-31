@@ -23,6 +23,7 @@ fs.writeFileSync(path.join(dir, 'server.js'), fs.readFileSync(path.join(__dirnam
   .replace('const HOME = os.homedir();', 'const HOME = ' + JSON.stringify(home) + ';')
   .replace(/^const LOCAL_DIR = .+;$/m, 'const LOCAL_DIR = ' + JSON.stringify(runtime) + ';'));
 fs.mkdirSync(path.join(dir, 'lib'), { recursive: true });
+fs.copyFileSync(path.join(__dirname, 'lib/panel-events.js'), path.join(dir, 'lib/panel-events.js'));
 fs.copyFileSync(path.join(__dirname, 'lib/http-api.js'), path.join(dir, 'lib/http-api.js'));
 fs.copyFileSync(path.join(__dirname, 'lib/cloud-direct-settings.js'), path.join(dir, 'lib/cloud-direct-settings.js'));
 fs.copyFileSync(path.join(__dirname, 'lib/cloud-direct-service.js'), path.join(dir, 'lib/cloud-direct-service.js'));
@@ -1885,6 +1886,11 @@ test('HTTP API rejects missing token, foreign origin, invalid JSON and SSH optio
   assert.equal(wrongMethod.status, 405);
   assert.equal(wrongMethod.headers.get('allow'), 'GET');
   assert.equal((await apiResult(wrongMethod)).code, 'methodNotAllowed');
+  const diagnostics = await apiResult(await fetch(base + '/api/v1/logs', { headers: { 'X-Panel-Token': token } }));
+  const methodEvent = diagnostics.find(row => row.requestId === wrongMethod.headers.get('x-request-id'));
+  assert.equal(methodEvent.errorCode, 'methodNotAllowed');
+  assert.equal(methodEvent.msg.params.status, 405);
+  assert.equal(diagnostics.some(row => row.requestId === failureEnvelope.error.requestId), false);
   const zh = await fetch(base + '/api/hosts/nope/check', { method: 'POST', headers: { 'X-Panel-Token': token, 'X-Panel-Lang': 'zh', 'Content-Type': 'application/json' }, body: '{}' });
   assert.match((await apiResult(zh)).error, /面板里没有/);
   const en = await fetch(base + '/api/hosts/nope/check', { method: 'POST', headers: { 'X-Panel-Token': token, 'X-Panel-Lang': 'en', 'Content-Type': 'application/json' }, body: '{}' });
@@ -2338,6 +2344,36 @@ test('cloud-direct probe renders the full model catalog fingerprint', () => {
   const rendered = flatten({ children: box.children });
   assert.match(rendered, /cloudDirectProbeFingerprint/);
   assert.match(rendered, new RegExp('b'.repeat(64)));
+  context.cloudDirectProbeReport = { requestId: 'probe-id', results: [{ alias: 'server-a', success: false, error: 'gateway-auth' }] };
+  context.renderCloudDirectProbe();
+  assert.match(flatten({ children: box.children }), /probe-id/);
+});
+
+test('cloud UI distinguishes a successful write with a failed refresh and links it to the same log entry', async () => {
+  const source = readUiSource();
+  const start = source.indexOf('function renderCloudDirectResults() {');
+  const end = source.indexOf("$('cloudDirectForm').addEventListener", start);
+  assert.ok(start >= 0 && end > start);
+  const fields = { cloudDirectKey: { value: '' }, cloudDirectBase: { value: 'https://cloud.invalid/v1' },
+    cloudDirectResults: {}, cloudDirectMessage: {}, cloudDirectSummary: {},
+    cloudDirectResultList: { replaceChildren(...children) { this.children = children; } } };
+  const requestId = require('node:crypto').randomUUID();
+  const context = {
+    URL, cloudDirectPending: false, exited: false, cloudDirectSettingsSaved: true,
+    CLOUD_DIRECT_AGENT_LABELS: { codex: 'codexLabel' }, CLOUD_DIRECT_DAEMON: { failed: ['err', 'daemonFailed'] }, CLOUD_DIRECT_T3: {},
+    cloudDirectSelection: id => id === 'cloudDirectHosts' ? ['server-a'] : ['codex'],
+    $: id => fields[id], t: key => key, el: (tag, attrs, ...children) => ({ tag, attrs, children }),
+    renderCloudDirectControls() {}, normalizedCloudDirectBase: value => value, refresh: async () => {},
+    api: async () => ({ requestId, success: true, results: [{ alias: 'server-a', success: true, outcome: 'PARTIAL',
+      results: [{ tool: 'codex', ok: true }], daemon: { status: 'failed' } }] }),
+  };
+  vm.runInNewContext(source.slice(start, end), context);
+  await context.submitCloudDirect('apply');
+  assert.equal(fields.cloudDirectSummary.textContent, 'cloudDirectApplyPartialSummary');
+  const output = JSON.stringify(fields.cloudDirectResultList.children);
+  assert.ok(output.includes(requestId));
+  assert.match(output, /daemonFailed/);
+  assert.match(output, /cloudDirectApplied/);
 });
 
 test('cloud-direct status view preserves direct mode in legacy and current status records', () => {
@@ -2458,6 +2494,28 @@ test('cloud-direct probe reads the cloud catalog on selected servers without sav
     assert.equal(Object.hasOwn(requests[0], 'auth'), false);
     assert.deepEqual(fs.existsSync(settingsFile) ? fs.readFileSync(settingsFile) : null, before,
       'a probe does not persist a newly supplied key');
+  } finally { remoteReply = null; }
+});
+
+test('a cloud transport failure ties the UI report to the HTTP header and safe event record', async () => {
+  const { base, headers } = await cloudDirectPanel();
+  remoteReply = () => ({ code: 255, out: 'PRIVATE_STDOUT', err: 'PRIVATE_STDERR' });
+  try {
+    const response = await fetch(base + '/api/v1/cloud-direct/probe', { method: 'POST', headers,
+      body: JSON.stringify({ aliases: ['test-host'], ...cloudDirectFixture, requestId: 'PRIVATE_INPUT' }) });
+    const reply = await apiResult(response);
+    assert.equal(reply.requestId, response.headers.get('x-request-id'));
+    assert.equal(reply.success, false);
+    const events = await apiResult(await fetch(base + '/api/v1/logs', { headers }));
+    const matching = events.filter(row => row.requestId === reply.requestId);
+    assert.equal(matching.length, 1);
+    assert.equal(matching[0].errorCode, 'cloudDirectTransport');
+    assert.deepEqual(matching[0].msg.params, { operation: 'probe', status: 'FAILED' });
+    const persisted = fs.readFileSync(path.join(runtime, 'events.jsonl'), 'utf8');
+    assert.ok(persisted.includes(reply.requestId));
+    const report = JSON.stringify([reply, matching, persisted]);
+    assert.doesNotMatch(report, /PRIVATE_(STDOUT|STDERR|INPUT)/);
+    assert.ok(!report.includes(cloudDirectFixture.apiKey));
   } finally { remoteReply = null; }
 });
 
@@ -2735,6 +2793,7 @@ test('cloud-direct HTTP safely refreshes changed Codex and reports a deferred re
     assert.equal(response.status, 200);
     const report = await response.json();
     assert.equal(report.success, true, 'daemon refresh is separate from application of the Agent config');
+    assert.deepEqual(report.results.map(result => result.outcome), ['OK', 'OK', 'OK', 'PARTIAL']);
     assert.deepEqual(report.results.map(result => result.daemon?.status), ['done', 'waiting', 'unsupported', 'failed']);
     assert.equal(report.results[1].daemon.params?.activeThreads, 1);
     assert.deepEqual(daemonRequests.slice().sort(), body.aliases.slice().sort());

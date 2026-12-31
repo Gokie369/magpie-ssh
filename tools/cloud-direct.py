@@ -504,12 +504,17 @@ def t3_bridge_restore(native, home, request):
     return {"managed": True, "cloud": False, "changed": True}
 
 
+def agent_status(native, home, tool):
+    if tool in ("codex", "claude"):
+        return native.dispatch({"action": "cli-status", "tool": tool}, home)
+    return native.agy_adapter(tool).status(home)
+
+
 def apply_one(native, home, tool, catalog, request):
     requested = request.get(tool + "Model") or request.get("model")
     if not requested:
         # A catalog refresh should not reset the model selected in the Agent.
-        current = (native.dispatch({"action": "cli-status", "tool": tool}, home)
-                   if tool in ("codex", "claude") else native.agy_adapter(tool).status(home))
+        current = agent_status(native, home, tool)
         if current.get("cloud"):
             requested = current.get("model")
     common = {"action": "apply", "tool": tool, "model": choose_model(tool, catalog["models"], requested),
@@ -603,6 +608,27 @@ def run_agents(native, home, tools, operation, catalog, request):
     return response
 
 
+def restore_from_host(home, request):
+    """The server card restores just one Agent and keeps its original response shape."""
+    native = load_native()
+    tool = requested_tools([request.get("tool")])[0]
+    # Read the target's state, since the panel can have an old cached mode.
+    if not agent_status(native, home, tool).get("cloud") and not load_transactions().has_pending(home):
+        return native.dispatch(request, home)
+    report = run_agents(native, home, [tool], "restore", None, request)
+    entry = report["results"][0]
+    if not entry["ok"]:
+        raise ValueError(entry.get("rollbackError") or entry["error"])
+    if entry.get("skipped"):
+        # An interrupted initial apply may just have been undone. Do not
+        # restore an unrelated tunnel configuration underneath that apply.
+        current = agent_status(native, home, tool)
+        if report.get("recoveredTool") == tool and not current.get("active"):
+            return {"restored": True, "native": current}
+        raise ValueError("Configuration recovered or changed. Refresh the remote status and retry.")
+    return entry["data"]
+
+
 def read_catalog(request):
     base = normalize_base(request.get("baseUrl"))
     key = request.get("apiKey")
@@ -628,6 +654,8 @@ def run(request):
     if not isinstance(home, str) or not home:
         home = os.path.expanduser("~")
     home = str(Path(home).expanduser().resolve())
+    if request.get("action") == "restore":
+        return restore_from_host(home, request)
     if operation == "probe":
         catalog = read_catalog(request)
         return {"operation": "probe", "success": True,

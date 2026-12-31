@@ -2,17 +2,10 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A small Windows web panel for managing SSH reverse tunnels from a local [magpie](https://github.com/yetone/magpie) gateway to one or more Linux/Unix servers. It uses the native `ssh`, `codex`, and `claude` commands; it does not install or maintain wrapper packages.
+Manage Codex, Claude Code and Antigravity on one or more Linux or Unix servers from Windows. You can switch and restore each Agent separately.
 
-## What it does
-
-The panel creates this forwarding path for each server:
-
-```text
-remote 127.0.0.1:<remote-port>  <-- SSH reverse tunnel -->  local 127.0.0.1:<local-magpie-port>
-```
-
-This lets a CLI running on the remote server use the magpie instance running on your Windows machine. Servers can be started independently or together, and interrupted tunnels reconnect with backoff.
+- **Already have a cloud Magpie Base URL and key?** Follow [Cloud direct](#cloud-direct-agent-configuration). The panel writes the configuration over SSH. Agents then reach the cloud gateway directly, even after you close the panel and tunnel.
+- **Running Magpie on this PC?** Follow the [local gateway quick start](#local-gateway-quick-start). Keep the SSH reverse tunnel open while remote Agents use the local gateway.
 
 ## Requirements
 
@@ -21,7 +14,7 @@ This lets a CLI running on the remote server use the magpie instance running on 
 - Windows 10 or Windows 11.
 - Node.js 18 or newer: <https://nodejs.org/>
 - The Windows OpenSSH client (`ssh`, `ssh-keygen`, and `scp` are normally included with Windows).
-- magpie, running locally or available for the panel to start: <https://github.com/yetone/magpie>
+- Local gateway mode requires [Magpie](https://github.com/yetone/magpie) on this PC.
 
 ### Remote server
 
@@ -53,7 +46,7 @@ Server selections, ports and local settings are stored in `%LOCALAPPDATA%\magpie
 
 The event list survives restarts in a capped `events.jsonl` in the same user data directory. It stores event types, server aliases, numeric counts and known CLI names; error text, conversation names, model replies and credentials are omitted. Detailed messages remain in process memory for the current run. Panel-owned SSH processes have bounded shutdown and timeout handling, with forced termination of a stuck local child when needed. Concurrent magpie start requests share one launch.
 
-## Quick start
+## Local gateway quick start
 
 1. Start magpie and confirm that its local API is listening on port `3425`, or set the port in **Settings**.
 2. Open the panel and choose **Add server**.
@@ -68,18 +61,6 @@ Different physical servers may use the same remote port. Different users on the 
 The first SSH connection uses OpenSSH `StrictHostKeyChecking=accept-new`: a new fingerprint is recorded, but a changed fingerprint is rejected. Verify the server address and fingerprint in security-sensitive environments.
 
 Local SSH files, private keys and passwords are never included in configuration sync to servers or in repository content. Discovery results are served only by the loopback panel. Runtime configuration, the password helper and new logs live in the user data directory outside the checkout. Git also ignores `hosts*.json`, `.ssh/`, environment files, private key files, logs, database snapshots and local exports. Source and tests use fictional server and conversation examples.
-
-## Direct provider connections on this PC or a server
-
-Direct mode changes one CLI on one machine. Codex or Claude Code sends inference requests directly to the provider without going through Magpie or the reverse tunnel. Other clients keep their own settings. The panel edits CLI configuration and leaves the installed Magpie application intact.
-
-1. If Magpie manages the local CLI, disconnect it in Magpie or select a native model first. Close the client and its persistent backend. Use Python 3.7 or later, available as `python` on Windows or `python3` on the server.
-2. Choose a CLI under **Direct on this PC**, or select **Direct** for that CLI on a server card. Pick a compatible provider or enter an HTTPS base URL without credentials. Codex uses the Responses API, usually with a base ending in `/v1`. Claude Code uses the Anthropic API with `x-api-key` or Bearer authentication. Omit the full `/v1/responses` or `/v1/messages` request path.
-3. To stop local Magpie routing, fallback and regular background refreshes for that entry, confirm **Disable in Magpie** separately. This runs `magpie provider off` and **affects every client sharing the local gateway**, even when triggered from a server card. Disabled entries remain available for direct use. Check other entries for the same provider and any temporary pauses. Manual URLs have no linked switch.
-4. Check the provider's original model ID, supply a dedicated API key and confirm **Apply direct mode**. The panel does not export existing keys from Magpie. **The target CLI stores the dedicated key in plain text.** Codex uses `config.toml` under `CODEX_HOME`, defaulting to `~/.codex/`. Claude Code uses `~/.claude/settings.json`. Only a confirmed remote application sends the key over SSH. Verify the server identity first.
-5. Restart the client and its backend and verify in a new session. **Test gateway model** still uses the gateway. Direct mode skips Magpie routing, fallback, proxy settings and catalog updates. Model capabilities depend on the CLI and provider. Codex uses a separate `panel_direct` provider, so older conversations grouped by provider may be temporarily hidden.
-
-Choose **Restore original** in the same dialog to return to the configuration from before the first panel activation and restart the client. The provider switch is independent. Select **Enable in Magpie** separately if needed. Check CLI arguments, environment variables, profiles and later writes by Magpie for overrides. Previous calls, background tasks and other entries can still identify Magpie to the provider. Direct mode cannot guarantee invisibility.
 
 ## Native Codex, Claude Code and Antigravity CLI through the gateway
 
@@ -142,16 +123,16 @@ The **Cloud direct** page configures selected Agents on selected SSH servers to 
 
 When Antigravity CLI is selected, the remote login shell must find an `agy` executable that supports `--settings`. If the command is missing or too old, the selected Agents on that server are rolled back as one transaction. The Antigravity shared gateway does not depend on the `agy` CLI.
 
-The page reads /v1/models before writing anything. It accepts both data and models catalog shapes, follows bounded pagination, merges the optional Codex versioned catalog, and keeps the complete model ID set consistent across the selected Agents. Codex metadata includes context limits, output limits, reasoning levels such as ultra and persistent when the cloud catalog publishes them, service tiers and supported capabilities. Claude Code receives the same complete catalog in its model cache.
+Each server reads /v1/models before writing Agent files. It accepts both data and models catalog shapes, follows bounded pagination, merges the optional Codex versioned catalog, and keeps the complete model ID set consistent across the selected Agents. Codex metadata includes context limits, output limits, reasoning levels such as ultra and persistent when the cloud catalog publishes them, service tiers and supported capabilities. Claude Code receives the same complete catalog in its model cache.
 
 ### Apply cloud direct access
 
-1. Start the panel and add each remote SSH server on the **Servers** page.
+1. Start the panel and choose **Add Server** to configure SSH access. Leave the tunnel off for cloud-only use.
 2. Open **Cloud direct** in the sidebar.
 3. Enter the HTTPS Base URL supplied by the cloud Magpie deployment. A URL ending in /v1 is accepted. Do not append /models, /responses, /messages, /chat/completions or /v1beta.
 4. Enter the gateway key. The model catalog, Codex, and Claude Code use the common Authorization: Bearer scheme. Antigravity uses the key format required by its Gemini gateway protocol.
 5. Select the target servers. Choose **Check cloud connection** to verify the key and model catalog from each server without writing Agent files or saving a new key.
-6. Select the Agents to change, then choose **Apply**.
+6. Select the Agents to change, then choose **Apply direct access**.
 7. Review each server and Agent result. Each Agent has its own transaction. After a successful rollback the remaining Agents continue. An unresolved rollback pauses further writes on that server.
 
 The key field is cleared after submission. The key is never written to hosts.json, the event log or an API response. The panel stores the Base URL and key in a separate cloud-direct.json file. Windows protects the key with the current user's DPAPI. Linux and macOS use a file readable and writable only by the current user (0600). The selected remote Agent configuration also retains the key so that the Agent can connect after the panel is closed. The panel uses a fixed original snapshot per configuration and never creates a timestamped backup chain.
@@ -166,13 +147,13 @@ The project-managed T3 Antigravity bridge is updated when its managed provider i
 
 Reapplying keeps the current Agent model when it is still available. The T3 Claude picker can also contain existing custom entries. The two Antigravity adapters share the managed T3 bridge. Restoring the last active cloud adapter restores the bridge.
 
-If a write is interrupted, retry **Apply** or **Restore** on that server. The helper checks unfinished work before making new changes. If a conflict is reported, save manual edits separately and review the named file before restoring a known version and retrying. The temporary record at `~/.magpie-tunet/cloud-direct.pending.json` may contain earlier credentials. Keep it private and let the helper remove it when complete.
+If a write is interrupted, retry **Apply direct access** or **Restore settings** on that server. The helper checks unfinished work before making new changes. If a conflict is reported, save manual edits separately and review the named file before restoring a known version and retrying. The temporary record at `~/.magpie-tunet/cloud-direct.pending.json` may contain earlier credentials. Keep it private and let the helper remove it when complete.
 
 ### Restore the original configuration
 
-Select the same servers and Agents, leave the key fields empty, and choose **Restore**. The panel restores only cloud-direct state owned by this project. It keeps unrelated edits where the file format supports a safe field-level merge. If a managed endpoint, credential, provider route or T3 bridge file was edited after activation, restore stops with a conflict and leaves the current file intact. Review the edit and run restore again only after it is safe to replace the managed fields.
+Select the same servers and Agents, leave the key fields empty, and choose **Restore settings**. The panel restores only cloud-direct state owned by this project. It keeps unrelated edits where the file format supports a safe field-level merge. If a managed endpoint, credential, provider route or T3 bridge file was edited after activation, restore stops with a conflict and leaves the current file intact. Review the edit and run restore again only after it is safe to replace the managed fields.
 
-Local Magpie and SSH reverse-tunnel synchronization remain available through the normal **Sync** page. They are separate from the Cloud direct page, so a local model watcher does not overwrite an active cloud-direct configuration. Use the local sync controls when the remote Agents should call the local Magpie gateway again.
+Local Magpie and SSH reverse-tunnel synchronization remain available through the normal **Sync** page. They are separate from the Cloud direct page, so a local model watcher does not overwrite an active cloud-direct configuration. To switch back, restore the cloud configuration, start the tunnel, then select **Gateway** for the Agent on its server card.
 
 The UI is split across index.html, app.css, app.js and i18n.js. The canonical API path is `/api/v1/...`. Existing `/api/...` paths remain compatible during migration. All JSON responses use `{ ok: true, data }` or `{ ok: false, error: { code, message, requestId } }`. API responses also include `X-Magpie-Api-Version: 1` and `X-Request-Id`. The panel client adds the version segment centrally, so view code can keep using the same route helpers. See [API_CONTRACT.md](API_CONTRACT.md) for route groups and behavior.
 

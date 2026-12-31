@@ -1613,6 +1613,22 @@ class CloudDirectConfigurationTests(unittest.TestCase):
                 self.assertTrue(self.call(operation='restore', tools=[last])['data']['success'])
                 self.assertEqual(self.read_json(bridge), original)
 
+    def test_server_card_restores_cloud_bridge_and_still_handles_local_tunnel(self):
+        original = self.setup_t3_cloud_bridge()
+        gateway = self.write('.gemini/config/config.json', b'{"theme":"keep"}')
+        self.assertTrue(self.call(self.opener(), tools=['agy-gateway'])['data']['success'])
+        request = {'action': 'restore', 'home': str(self.home), 'tool': 'agy-gateway'}
+        restored = cloud.run(request)
+        self.assertTrue(restored['restored'])
+        self.assertTrue(restored['t3Bridge']['changed'])
+        self.assertEqual(self.read_json('.t3/userdata/antigravity-magpie-cloud.json'), original)
+        self.assertEqual(gateway.read_bytes(), b'{"theme":"keep"}')
+        native.dispatch({'action': 'apply', 'tool': 'agy-gateway', 'port': 3425, 'model': 'gemini'}, str(self.home))
+        restored = cloud.run(request)
+        self.assertTrue(restored['restored'])
+        self.assertNotIn('t3Bridge', restored)
+        self.assertEqual(gateway.read_bytes(), b'{"theme":"keep"}')
+
     def test_t3_cloud_bridge_refuses_a_manual_edit_and_keeps_agent_configuration_intact(self):
         self.setup_t3_cloud_bridge()
         original_agy = self.write('.gemini/antigravity-cli/settings.json', b'{"theme":"original"}\n').read_bytes()

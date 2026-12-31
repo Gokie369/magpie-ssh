@@ -45,10 +45,18 @@ def check_private(path, directory=False):
         raise RecoveryError("Cloud transaction storage must be private and owned by the current user")
 
 
+def pending_path(home):
+    return Path(home) / ".magpie-tunet/cloud-direct.pending.json"
+
+
+def has_pending(home):
+    return os.path.lexists(pending_path(home))
+
+
 @contextmanager
 def lock(home, timeout=10):
     """OS locks are released on exit, including a killed SSH helper."""
-    directory = Path(home) / ".magpie-tunet"
+    directory = pending_path(home).parent
     directory.mkdir(mode=0o700, exist_ok=True)
     check_private(directory, directory=True)
     path = directory / "cloud-direct.lock"
@@ -79,7 +87,7 @@ def lock(home, timeout=10):
                 if time.monotonic() >= deadline:
                     raise Busy("Another cloud-direct operation is still running") from error
                 time.sleep(0.1)
-        yield directory / "cloud-direct.pending.json"
+        yield pending_path(home)
     finally:
         os.close(fd)
 

@@ -46,7 +46,7 @@ class LocalTests(unittest.TestCase):
         parent.mkdir(parents=True, exist_ok=True)
         self.temp = tempfile.TemporaryDirectory(prefix="codex-local-test-", dir=str(parent))
         self.addCleanup(self.temp.cleanup)
-        self.home = Path(self.temp.name) / "codex-home"
+        self.home = Path(self.temp.name).resolve() / "codex-home"
         self.home.mkdir()
         self.source = self.home / "sessions/2026/01/01" / ("rollout-2026-01-01T00-00-00-" + THREAD + ".jsonl")
         self.source.parent.mkdir(parents=True)

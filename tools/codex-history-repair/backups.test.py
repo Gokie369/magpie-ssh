@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
 import time
 import unittest
@@ -21,7 +22,7 @@ class BackupTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="codex-backup-test-")
         self.addCleanup(self.temporary.cleanup)
-        self.home = Path(self.temporary.name) / ".codex"
+        self.home = Path(self.temporary.name).resolve() / ".codex"
         self.root = self.home / "backups/history-repair"
         self.root.mkdir(parents=True)
         self.now = time.time()
@@ -277,7 +278,24 @@ class BackupTests(unittest.TestCase):
                     backups.enforce_single_locked(self.home, THREAD_A)
 
 
-@unittest.skipUnless(os.name == "posix", "Linux clear-all filesystem checks")
+    @unittest.skipUnless(os.name == "posix" and sys.platform != "linux", "Non-Linux POSIX backup interface")
+    def test_clear_all_is_unavailable_but_normal_preview_still_works(self):
+        entry = self.create_backup(1)
+        output = io.StringIO()
+        with patch("sys.argv", ["backups.py", "--codex-home", str(self.home)]), \
+                patch("sys.stdin", io.StringIO('{"action":"preview"}')), patch("sys.stdout", output):
+            backups.main()
+        preview = json.loads(output.getvalue())
+        self.assertTrue(preview["ok"])
+        self.assertEqual(preview["data"]["totalCount"], 1)
+        self.assertFalse(preview["data"]["clearAll"]["ready"])
+        with self.assertRaises(backups.CleanupError) as error:
+            backups.clear_all(self.home, preview["data"]["snapshot"])
+        self.assertEqual(error.exception.code, "unsupported")
+        self.assertTrue((entry / "original-rollout.jsonl").is_file())
+
+
+@unittest.skipUnless(sys.platform == "linux", "Clear-all requires Linux O_PATH and /proc/self/fdinfo")
 class ClearAllTests(unittest.TestCase):
     setUp = BackupTests.setUp
     create_backup = BackupTests.create_backup

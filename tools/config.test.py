@@ -21,6 +21,19 @@ sync = load("sync_opencode", "sync-opencode.py")
 
 
 class ConfigTests(unittest.TestCase):
+    def test_ssh_test_bundle_includes_panel_modules_and_all_test_suites(self):
+        root = Path(__file__).resolve().parent.parent
+        files = load('test_ssh', 'test-ssh.py').test_files()
+        required = {'app.js', 'app.css', 'index.html', 'tools/cloud-direct.py', 'tools/cloud-transaction.py',
+                    'tools/codex-history-repair/windows_test_paths.py'}
+        for pattern in ('lib/**/*.js', 'tools/**/*.test.py', 'tools/**/*.test.mjs', '*.test.py', '*.test.js'):
+            required.update(file.relative_to(root).as_posix() for file in root.glob(pattern))
+        self.assertFalse(required.difference(files))
+        self.assertEqual(len(files), len(set(files)))
+        for name in files:
+            self.assertTrue((root / name).is_file(), name)
+            self.assertNotIn(Path(name).name, ('hosts.json', 'cloud-direct.json', 'events.jsonl', 'panel.log'))
+
     def test_bundled_parser_works_without_stdlib_or_installed_toml_packages(self):
         original_import = builtins.__import__
         def without_optional(name, *args, **kwargs):

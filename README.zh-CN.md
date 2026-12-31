@@ -2,17 +2,10 @@
 
 [English](README.md) | 简体中文
 
-这是一个运行在 Windows 上的 SSH 反向隧道管理面板，用来把本机运行的 [magpie](https://github.com/yetone/magpie) 网关连接到一台或多台 Linux/Unix 服务器。面板使用系统自带的 `ssh`、原生 `codex` 和原生 `claude` 命令，不安装或维护任何 CLI 包装器。
+在 Windows 面板中管理一台或多台 Linux/Unix 服务器上的 Codex、Claude Code 和 Antigravity。每个 Agent 都可以单独切换和恢复。
 
-## 功能原理
-
-每台服务器建立如下转发：
-
-```text
-远程 127.0.0.1:<远程端口>  <-- SSH 反向隧道 -->  本机 127.0.0.1:<本机 magpie 端口>
-```
-
-这样，服务器上的 CLI 就能使用 Windows 本机的 magpie。每台服务器可以单独开启，也可以全部开启；隧道断开后会自动退避重连。
+- **已有云端 Magpie 的 Base URL 和 Key**，请按[云端直连](#云端直连-agent-配置)操作。面板通过 SSH 写入配置，之后远端 Agent 直接访问云端。可以关闭面板和隧道。
+- **使用本机 Magpie**，请按[本地网关快速开始](#本地网关快速开始)操作。远端 Agent 通过 SSH 反向隧道访问本机网关，使用期间需要保持隧道连接。
 
 ## 环境要求
 
@@ -21,7 +14,7 @@
 - Windows 10 或 Windows 11。
 - Node.js 18 或更新版本：<https://nodejs.org/>。
 - Windows OpenSSH 客户端（Windows 通常自带 `ssh`、`ssh-keygen` 和 `scp`）。
-- 本机已经运行 magpie，或者允许面板启动 magpie：<https://github.com/yetone/magpie>。
+- 仅本地网关模式需要在本机运行 [Magpie](https://github.com/yetone/magpie)。
 
 ### 远程服务器
 
@@ -53,7 +46,7 @@ wscript start-hidden.vbs
 
 事件列表保存在同一用户数据目录的 `events.jsonl`，有大小上限，重启后仍可查看。文件仅保存事件类型、服务器别名、数值计数和已知 CLI 名称；错误原文、会话名称、模型回复和凭据不落盘，完整消息只保留在本次进程内存中。面板管理的 SSH 进程有关闭和超时上限，必要时强制结束卡住的本地子进程；同时点击启动 magpie 只会执行一次启动。
 
-## 快速开始
+## 本地网关快速开始
 
 1. 启动 magpie，确认本机 API 监听 `3425` 端口；也可以在“设置”里改端口。
 2. 打开面板，选择“添加服务器”。
@@ -68,18 +61,6 @@ wscript start-hidden.vbs
 首次 SSH 连接使用 OpenSSH `StrictHostKeyChecking=accept-new`：新指纹会自动记录，但已记录的指纹发生变化时会拒绝连接。安全要求较高时，请提前人工核对服务器指纹。
 
 本地 SSH 文件、私钥和密码不会作为配置同步内容发送到远程或仓库。扫描结果仅供本机回环面板使用。运行配置、密码助手和新日志写入仓库外的用户数据目录；仓库还忽略 `hosts*.json`、`.ssh/`、环境变量文件、私钥文件、日志、数据库备份和本地导出。代码和测试使用虚构服务器与会话示例。
-
-## 在本机或服务器直连供应商
-
-直连按机器和 CLI 生效。选中的 Codex 或 Claude Code 会直接访问供应商，推理请求不经过 Magpie 或反向隧道。其他客户端继续使用各自的配置。面板修改的是 CLI 配置，不修改 Magpie 程序。
-
-1. 如果 Magpie 正在管理本机 CLI，先在 Magpie 中断开该客户端或选回原生模型。关闭待切换的客户端及其常驻进程。本机需要可用的 `python` 命令，远端需要 `python3`，版本均为 3.7 或更高。
-2. 在“本机直连”中选择 Codex 或 Claude Code。要改服务器，请点对应服务器卡片中该 CLI 的“直连”。选择协议匹配的供应商，或手填不含密钥的 HTTPS 基础地址。Codex 使用 Responses API，地址通常以 `/v1` 结尾。Claude Code 使用 Anthropic API，按供应商要求选择 `x-api-key` 或 Bearer。不要填完整的 `/v1/responses` 或 `/v1/messages` 请求地址。
-3. 如需停止本机 Magpie 对该条目的路由、回退和常规后台刷新，单独确认“在 Magpie 中停用”。该开关调用 `magpie provider off`，**影响共用本机网关的所有客户端**，包括从远端直连弹窗操作时。停用项仍可直连。请核对同一供应商的其他条目和临时停用的到期时间。手填地址没有关联开关。
-4. 核对供应商原始模型 ID，填入专用 API Key，确认“应用直连”。面板不会从 Magpie 导出已有密钥。**专用密钥会明文保存在目标 CLI 配置中**。Codex 使用 `CODEX_HOME` 下的 `config.toml`，默认在 `~/.codex/`。Claude Code 使用 `~/.claude/settings.json`。只有确认远端应用时才会通过 SSH 发送专用密钥，请先核对服务器身份。
-5. 重新启动客户端和常驻后台，通过新会话验证。面板的“网关推理测试”仍走网关。直连不使用 Magpie 的路由、回退、代理或模型目录，模型能力由 CLI 和供应商决定。Codex 使用独立的 `panel_direct`，按供应商分组的旧会话可能暂时不可见。
-
-在同一弹窗点“恢复原配置”可还原面板首次接入前的配置，重启客户端后生效。恢复不会更改 Magpie 的供应商开关，需要时单独点“在 Magpie 中启用”。请检查 CLI 启动参数、环境变量、配置档和 Magpie 后续写入是否覆盖了直连设置。已有请求、后台任务和其他条目仍可能被供应商识别，直连无法保证供应商看不到任何 Magpie 活动。
 
 ## 通过网关原生接入 Codex、Claude Code 和 Antigravity CLI
 
@@ -142,11 +123,11 @@ Codex/Claude 接入都会先按字节保存一份固定原始快照，不会反�
 
 勾选 Antigravity CLI 时，远端登录 shell 的 PATH 中必须有支持 `--settings` 的 `agy`。如果缺少该命令或版本不支持，只回滚 Antigravity CLI 自己的配置，Codex、Claude Code 和 Antigravity 共享网关仍会继续处理。Antigravity 共享网关不依赖 `agy` CLI。
 
-面板在写入前会读取 /v1/models。它兼容 data 和 models 两种返回格式，限制分页规模，并合并可选的 Codex 版本化目录。选定的 Agent 会使用同一份完整模型 ID 集合。Codex 会接收上下文上限、输出上限、ultra 和 persistent 等推理档位、服务等级和能力字段，只要云端目录发布了这些字段。Claude Code 也会使用同一份完整目录更新模型缓存。
+每台服务器在写入 Agent 配置前会读取 /v1/models。它兼容 data 和 models 两种返回格式，限制分页规模，并合并可选的 Codex 版本化目录。选定的 Agent 会使用同一份完整模型 ID 集合。Codex 会接收上下文上限、输出上限、ultra 和 persistent 等推理档位、服务等级和能力字段，只要云端目录发布了这些字段。Claude Code 也会使用同一份完整目录更新模型缓存。
 
 ### 应用云端直连
 
-1. 启动面板，并在**服务器**页面添加需要管理的 SSH 服务器。
+1. 启动面板，通过**添加服务器**配置目标 SSH 服务器。仅使用云端直连时，保持隧道开关关闭。
 2. 打开侧栏的**云端直连**。
 3. 填写云端 Magpie 提供的 HTTPS Base URL。地址可以以 /v1 结尾，不要再追加 /models、/responses、/messages、/chat/completions 或 /v1beta。
 4. 填写网关 Key。云端目录、Codex 和 Claude Code 统一使用 Authorization: Bearer。Antigravity 使用 Gemini 网关自身的 Key 传递方式。
@@ -172,7 +153,7 @@ Codex 会获得独立的云端模型目录。模型目录或配置确实变化�
 
 选择相同的服务器和 Agent，不需要填写 Key，点击**一键恢复**。面板只恢复本项目拥有的云端直连字段。文件格式允许时，其他无关修改会通过字段级合并保留。如果激活后的网关地址、凭据、Provider 路由或 T3 bridge 被手工修改，恢复会报告冲突并保持当前文件不变。检查修改内容后，再次执行恢复即可。
 
-本地 Magpie 和 SSH 反向隧道同步仍保留在原来的**模型同步**页面。两条路径相互隔离，本地模型监听器不会覆盖正在使用的云端直连配置。需要远端 Agent 再次调用本地 Magpie 时，使用模型同步页面的本地同步控制。
+本地 Magpie 和 SSH 反向隧道同步仍保留在原来的**模型同步**页面。两条路径相互隔离，本地模型监听器不会覆盖正在使用的云端直连配置。切回本地时，先恢复云端配置，再开启服务器隧道，在服务器卡片上为对应 Agent 选择**本地网关**。
 
 页面结构文件为 index.html、app.css、app.js 和 i18n.js。规范 API 路径为 `/api/v1/...`，旧的 `/api/...` 路径在迁移期间继续兼容。JSON 响应统一使用 `{ ok: true, data }` 或 `{ ok: false, error: { code, message, requestId } }`，并返回 `X-Magpie-Api-Version: 1` 和 `X-Request-Id`。前端请求客户端集中补齐版本路径，视图代码继续使用稳定的路由辅助函数。路由分组和调用行为见 [API_CONTRACT.md](API_CONTRACT.md)。
 

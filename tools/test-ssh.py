@@ -12,6 +12,24 @@ import subprocess
 import tarfile
 
 
+def test_files():
+    files = ["server.js", "server.test.js", "i18n.js", "index.html", "app.css", "app.js", "native-cli.py", "native-cli.test.py",
+             "lib/http-api.js", "lib/http-api.test.js", "lib/ssh-config.js", "lib/ssh-config.test.js",
+             "lib/cloud-direct-service.js", "lib/cloud-direct-service.test.js",
+             "lib/cloud-direct-settings.js", "lib/cloud-direct-settings.test.js",
+             "tools/cloud-direct.py", "tools/cloud-direct.test.py", "tools/cloud-transaction.py", "tools/test-ssh.py",
+             "package.json", ".gitignore", "tools/test.js", "tools/config.test.py", "tools/toml-config.py", "tools/sync-opencode.py",
+             "tools/codex-daemon.py", "tools/codex-daemon.test.py", "tools/agy-config.py", "tools/agy-config.test.py",
+             "tools/agy-gateway.py", "tools/agy-gateway.test.py", "tools/agy-magpie-acp.mjs", "tools/agy-magpie-acp.test.mjs",
+             "tools/sync-t3-antigravity.mjs", "tools/sync-t3-antigravity.test.mjs"]
+    files += ["tools/codex-history-repair/" + name for name in [
+        "repair.py", "repair.test.py", "backups.py", "backups.test.py", "local.py", "local.test.py",
+        "codex_rpc.py", "windows_io.py", "windows_test_paths.py", "discovery.py", "lineage.integration.py"]]
+    files += ["tools/vendor/tomli/" + name for name in [
+        "__init__.py", "_parser.py", "_re.py", "_types.py", "LICENSE"]]
+    return files
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("alias")
@@ -20,19 +38,9 @@ def main():
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", arguments.alias):
         parser.error("Use a literal SSH alias")
     root = Path(__file__).resolve().parent.parent
-    files = ["server.js", "server.test.js", "i18n.js", "index.html", "native-cli.py", "native-cli.test.py",
-             "package.json", ".gitignore", "tools/test.js", "tools/config.test.py", "tools/toml-config.py", "tools/sync-opencode.py",
-             "tools/codex-daemon.py", "tools/codex-daemon.test.py", "tools/agy-config.py", "tools/agy-config.test.py",
-             "tools/agy-gateway.py", "tools/agy-gateway.test.py", "tools/agy-magpie-acp.mjs", "tools/agy-magpie-acp.test.mjs",
-             "tools/sync-t3-antigravity.mjs", "tools/sync-t3-antigravity.test.mjs"]
-    files += ["tools/codex-history-repair/" + name for name in [
-        "repair.py", "repair.test.py", "backups.py", "backups.test.py", "local.py", "local.test.py",
-        "codex_rpc.py", "windows_io.py", "discovery.py", "lineage.integration.py"]]
-    files += ["tools/vendor/tomli/" + name for name in [
-        "__init__.py", "_parser.py", "_re.py", "_types.py", "LICENSE"]]
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
-        for name in files:
+        for name in test_files():
             archive.add(str(root / name), arcname=name, recursive=False)
     payload = base64.b64encode(buffer.getvalue()).decode("ascii")
     native = """

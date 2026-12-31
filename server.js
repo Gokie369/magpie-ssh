@@ -1675,7 +1675,8 @@ async function nativeCall(alias, request) {
   const tomliStage = tomliFiles.map(name => `printf '%s' '${b64(fs.readFileSync(path.join(APP_DIR, 'tools/vendor/tomli', name)))}' | base64 -d > "$d/tools/vendor/tomli/${name}"`).join('\n');
   const daemonStage = request.action === 'daemon-restart' ? ['tools/codex-daemon.py', 'tools/codex-history-repair/codex_rpc.py']
     .map(name => `printf '%s' '${b64(fs.readFileSync(path.join(APP_DIR, name)))}' | base64 -d > "$d/${name}"`).join('\n') : '';
-  const cloudStage = cloudDirect ? ['cloud-direct.py', 'cloud-transaction.py']
+  const hostRestore = request.action === 'restore';
+  const cloudStage = cloudDirect || hostRestore ? ['cloud-direct.py', 'cloud-transaction.py']
     .map(file => `printf '%s' '${cachedAppFile('tools/' + file).base64}' | base64 -d > "$d/tools/${file}"`).join('\n') : '';
   // A direct credential travels only on SSH stdin, never in argv or a staged request file.
   const includesDirectSecret = cloudDirect || !!request.direct || request.action === 'sync-batch' &&
@@ -1685,7 +1686,7 @@ async function nativeCall(alias, request) {
     ? `python3 -B -X utf8 "$d/tools/cloud-direct.py" <<'PANEL_JSON'\n${JSON.stringify(request)}\nPANEL_JSON`
     : includesDirectSecret
     ? `python3 "$d/native.py" <<'PANEL_JSON'\n${JSON.stringify(request)}\nPANEL_JSON`
-    : `echo '${b64(JSON.stringify(request))}' | base64 -d > "$d/request"\npython3 "$d/native.py" < "$d/request"`;
+    : `echo '${b64(JSON.stringify(request))}' | base64 -d > "$d/request"\n${hostRestore ? 'python3 -B -X utf8 "$d/tools/cloud-direct.py"' : 'python3 "$d/native.py"'} < "$d/request"`;
   const script = `set -e
 umask 077
 ${remoteCodexEnv(alias)}
@@ -1693,7 +1694,7 @@ d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT HUP INT TERM
 mkdir -p "$d/tools/vendor/tomli" "$d/tools/codex-history-repair"
 echo '${b64(helper)}' | base64 -d > "$d/native.py"
-${cloudDirect ? `mv "$d/native.py" "$d/native-cli.py"\n${cloudStage}` : ''}
+${cloudDirect || hostRestore ? `mv "$d/native.py" "$d/native-cli.py"\n${cloudStage}` : ''}
 echo '${b64(tomlHelper)}' | base64 -d > "$d/tools/toml-config.py"
 echo '${b64(agyHelper)}' | base64 -d > "$d/tools/agy-config.py"
 echo '${b64(agyGwHelper)}' | base64 -d > "$d/tools/agy-gateway.py"
@@ -1930,7 +1931,7 @@ async function nativeApply(alias, tool, force) {
   };
   const result = await nativeCallSafe(alias, request);
   h.native = { ...(h.native || {}), [tool]: result.native || { active: true, changed: false, canRestore: true, port: result.port, model: result.model, backup: result.backup } };
-  if (h.magpieSync?.targets) delete h.magpieSync.targets[tool];
+  if (h.magpieSync?.targets) delete h.magpieSync.targets[tool === 'agy-gateway' ? 'agyGateway' : tool];
   if (tool === 'codex') {
     if (result.changed || result.catalogChanged) {
       h.codexCatalogPending = true;
@@ -1950,7 +1951,8 @@ async function nativeRestore(alias, tool, force) {
   if (alias === LOCAL_TARGET) return result;
   const h = getHost(alias);
   h.native = { ...(h.native || {}), [tool]: { active: false, changed: false, canRestore: false } };
-  if (h.magpieSync?.targets) delete h.magpieSync.targets[tool];
+  if (h.magpieSync?.targets) delete h.magpieSync.targets[tool === 'agy-gateway' ? 'agyGateway' : tool];
+  if (result.t3Bridge?.changed && h.magpieSync?.targets) delete h.magpieSync.targets.t3;
   if (tool === 'codex') h.codexCatalogPending = h.codexCatalogEmpty = h.codexCatalogRefreshDeferred = false;
   saveData();
   if (tool === 'codex') {

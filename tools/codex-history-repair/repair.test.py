@@ -479,7 +479,7 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(report["applied_files"], [str(parent.relative_to(self.home))])
         self.assertEqual(child.read_bytes(), plan.original)
         self.assertEqual((destination / "original-segment-0000.jsonl").read_bytes(), plan.segments[0]["original"])
-        self.assertEqual([call.args[1] for call in daemon.call_args_list], ["stop", "start"])
+        self.assertEqual([args[1] for args, _ in daemon.call_args_list], ["stop", "start"])
         self.assertFalse(any(child.parent.glob("*.repair-*")))
 
     def test_cipher_mode_does_not_remove_compaction_ciphertext(self):
@@ -697,7 +697,7 @@ class RepairTests(unittest.TestCase):
                 repair.apply_repair(self.home, THREAD, self.source, self.original, candidate, report, destination)
         self.assertTrue(report["applied"])
         self.assertEqual(self.source.read_bytes(), candidate)
-        self.assertEqual([call.args[1] for call in daemon.call_args_list], ["stop", "start"])
+        self.assertEqual([args[1] for args, _ in daemon.call_args_list], ["stop", "start"])
 
     @unittest.skipUnless(os.name == "posix", "Linux backup lock and rotation")
     def test_repair_holds_cleanup_lock_through_apply_and_verification(self):
@@ -728,7 +728,7 @@ class RepairTests(unittest.TestCase):
                 patch.object(repair, "daemon_binary", return_value=Path("/fake/codex")), \
                 patch.object(repair, "run_daemon") as daemon:
             repair.apply_repair(self.home, THREAD, self.source, self.original, candidate, report, destination)
-        self.assertEqual([call.args[1] for call in daemon.call_args_list], ["stop", "start"])
+        self.assertEqual([args[1] for args, _ in daemon.call_args_list], ["stop", "start"])
         self.assertEqual(self.source.read_bytes(), candidate)
         self.assertEqual((destination / "original-rollout.jsonl").read_bytes(), self.original)
         self.assertEqual((self.home / "config.toml").read_bytes(), self.config)
@@ -751,7 +751,7 @@ class RepairTests(unittest.TestCase):
                 patch.object(repair, "run_daemon", side_effect=daemon_action) as daemon:
             with self.assertRaisesRegex(RuntimeError, "备份后发生变化"):
                 repair.apply_repair(self.home, THREAD, self.source, self.original, candidate, report, destination)
-        self.assertEqual([call.args[1] for call in daemon.call_args_list], ["stop", "start"])
+        self.assertEqual([args[1] for args, _ in daemon.call_args_list], ["stop", "start"])
         self.assertEqual(self.source.read_bytes(), changed)
         self.assertFalse(report["applied"])
 

@@ -175,9 +175,16 @@ async function cloudDirectKeyTransform(value, protect) {
     if (typeof value !== 'string') throw httpError(500, 'cloudDirectSettingsUnavailable');
     return value;
   }
-  const script = protect
-    ? "$ErrorActionPreference='Stop';$text=[Console]::In.ReadToEnd();$secure=ConvertTo-SecureString -String $text -AsPlainText -Force;[Console]::Write((ConvertFrom-SecureString -SecureString $secure))"
-    : "$ErrorActionPreference='Stop';$text=[Console]::In.ReadToEnd();$secure=ConvertTo-SecureString -String $text;$ptr=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure);try{[Console]::Write([Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr))}finally{[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)}";
+  // A panel started from pwsh can inherit PowerShell 7 module paths. Load
+  // the Security cmdlets belonging to the Windows PowerShell process itself.
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    "Import-Module ([IO.Path]::Combine($PSHOME,'Modules','Microsoft.PowerShell.Security','Microsoft.PowerShell.Security.psd1'))",
+    '$text=[Console]::In.ReadToEnd()',
+    protect
+      ? '$secure=ConvertTo-SecureString -String $text -AsPlainText -Force;[Console]::Write((ConvertFrom-SecureString -SecureString $secure))'
+      : '$secure=ConvertTo-SecureString -String $text;$ptr=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure);try{[Console]::Write([Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr))}finally{[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)}',
+  ].join(';');
   const result = await run('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
     // DPAPI hex encodes UTF-16 plus its own metadata. A 4096-character key
     // already occupies 16384 characters before that overhead.

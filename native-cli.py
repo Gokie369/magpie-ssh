@@ -618,11 +618,20 @@ def discover_claude_models(port):
     return models
 
 
+def claude_cache_file(home):
+    # Normalize the home itself (macOS /var, Windows short names), then
+    # refuse redirection anywhere under the supplied home.
+    directory = os.path.join(os.path.realpath(home), ".claude", "cache")
+    file = os.path.join(directory, "gateway-models.json")
+    if os.path.normcase(os.path.realpath(directory)) != os.path.normcase(directory) or os.path.islink(file):
+        return None
+    return file
+
+
 def sync_claude_cache(home, port, expected_count, discovered_models=None):
     # Only maintain an existing Claude cache bound to this exact tunnel.
-    directory = os.path.join(home, ".claude", "cache")
-    file = os.path.join(directory, "gateway-models.json")
-    if os.path.realpath(directory) != os.path.abspath(directory) or os.path.islink(file):
+    file = claude_cache_file(home)
+    if file is None:
         return None, False
     raw = read_bytes(file)
     if raw is None:
@@ -723,9 +732,8 @@ def discover_direct_claude_models(direct):
 
 
 def prepare_direct_claude_cache(home, base_url, models, allow_managed_migration=False):
-    directory = os.path.join(home, ".claude", "cache")
-    file = os.path.join(directory, "gateway-models.json")
-    if os.path.realpath(directory) != os.path.abspath(directory) or os.path.islink(file):
+    file = claude_cache_file(home)
+    if file is None:
         raise ValueError("Refusing symlink Claude model cache")
     raw = read_bytes(file)
     cache = load_json(raw) if raw is not None else {}

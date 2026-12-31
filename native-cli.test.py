@@ -21,7 +21,7 @@ class DirectTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.home = directory.name
+        self.home = os.path.realpath(directory.name)
         self.key = 'test-only-direct-credential'
 
     def call(self, tool, action='apply', **settings):
@@ -511,6 +511,24 @@ http_headers = { old = "gateway" }
 
 
 class CatalogTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'posix', 'Directory symlink fixtures require POSIX')
+    def test_claude_cache_accepts_home_alias_but_not_redirected_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            home, alias = root / 'home', root / 'alias'
+            (home / '.claude').mkdir(parents=True)
+            alias.symlink_to(home, target_is_directory=True)
+            cache = home / '.claude/cache'
+            self.assertEqual(native.claude_cache_file(alias), str(cache / 'gateway-models.json'))
+            other = root / 'outside'
+            other.mkdir()
+            cache.symlink_to(other, target_is_directory=True)
+            self.assertIsNone(native.claude_cache_file(alias))
+            self.assertEqual(native.sync_claude_cache(alias, 3425, 1), (None, False))
+            with self.assertRaisesRegex(ValueError, 'Refusing symlink'):
+                native.prepare_direct_claude_cache(alias, 'https://cloud.invalid', [{'id': 'model'}])
+            self.assertEqual(list(other.iterdir()), [])
+
     def test_claude_cache_reconciles_aliases_and_preserves_selection(self):
         models = [{'id': 'anthropic/magpie-%d' % i, 'display_name': 'Model %d' % i} for i in range(88)]
         with tempfile.TemporaryDirectory() as home, patch.object(native, 'discover_claude_models', return_value=models) as discovery:
@@ -636,7 +654,7 @@ name = "keep"
                 self.assertEqual(parsed['model_reasoning_effort'], 'high')
                 self.assertEqual(parsed['model_providers']['Other'], {'name': 'keep'})
                 self.assertEqual(parsed['model_providers']['Open.AI']['request_max_retries'], 3)
-                self.assertEqual(parsed['model_catalog_json'], os.path.join(custom, 'magpie-models.json'))
+                self.assertEqual(parsed['model_catalog_json'], os.path.join(os.path.realpath(custom), 'magpie-models.json'))
                 native.dispatch(dict(request, model='model/b'), home)
                 self.assertTrue(native.dispatch({'action': 'status', 'codexHome': custom}, home)['codex']['active'])
                 self.assertFalse(native.dispatch({'action': 'status', 'codexHome': os.path.join(home, 'other')}, home)['codex']['active'])
@@ -1345,7 +1363,7 @@ class CloudDirectConfigurationTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.home = Path(directory.name)
+        self.home = Path(directory.name).resolve()
         env = patch.dict(os.environ, {'CODEX_HOME': '', 'SHELL': ''})
         env.start()
         self.addCleanup(env.stop)

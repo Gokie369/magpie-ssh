@@ -1,90 +1,134 @@
-# magpie_tunet 项目审阅与优化建议
+# magpie_tunet 架构复审与优化记录
 
-审阅日期：2026-12-30。当前结论是保留轻量架构，继续加强云端直连、模型目录一致性、配置恢复保护和运行时验证。项目范围只包含 `magpie_tunet`，未修改同级的 `tunnel agent`。
+复审日期为 2026-12-31。范围仅包含 magpie_tunet，没有修改同级的 tunnel agent。本次检查云端直连凭据、Agent 模型目录应用、只读连通性预检、HTTP 接口边界、配置回滚、前后端模块职责与回归测试。
 
-## 当前已经落地的能力
+## 结论摘要
 
-### 本地 Magpie 同步
+项目继续采用零运行时依赖的 Node.js 单进程面板，并由 Python/Node 原生助手在目标机执行各 Agent 的配置写入。SSH 隧道同步与云端直连保持为两条独立数据路径。云端直连写入目标 Agent 后，目标 Agent 可直接请求云端 Magpie，面板和 SSH 隧道不需要常驻。
 
-本机面板监听 Magpie 和 OpenCode 配置文件，默认使用触发机制，文件变化后等待短暂稳定窗口再同步。也可以切换到检查模式，并自定义检查间隔。23:00 到次日 09:00 暂停自动同步，失败后使用退避重试。同步任务具备重入保护，每台主机最多并发三台，同一主机内按一次批处理串行写入。
+本次落地的结构改进包括
 
-本地同步会处理 OpenCode、Codex、Claude Code、Antigravity CLI、共享 gateway 和 T3 Antigravity。目录变化后会更新目标模型和元数据，Codex 变化会尝试刷新后台目录。有活动 Codex 任务时会延后刷新，避免中断正在运行的会话。
+- 将 HTTP 路由匹配、JSON 请求体限制、统一响应包络、安全响应头和请求 ID 提取到 lib/http-api.js
+- 将云端 Base URL 与 Key 的本机安全存取提取到 lib/cloud-direct-settings.js
+- 将云端多主机编排、响应校验、并发限制、状态更新与密钥脱敏提取到 lib/cloud-direct-service.js
+- 增加按目标服务器执行的只读云端连接检查。它读取模型目录、验证 Key 并返回模型数量与目录指纹，不保存新 Key 或写 Agent 文件
+- 将 SSH 配置文件的词法解析、通配符匹配和 Host 条目合并提取到 lib/ssh-config.js
+- 将单页拆成 index.html、app.css、app.js 与 i18n.js，并删除重复的国际化脚本引用
+- 将云端 Key 的状态检查改为实际解密。无法由当前用户恢复的凭据会报为配置不可用，不再仅凭文件存在显示“已保存”
+- 保持旧的云端认证字段只用于迁移兼容。新本机设置记录和远端 Agent 管理记录不再保存认证模式，面板只提供通用网关 Key
 
-### 云端 Magpie 直连
-
-面板现在把本地 Magpie 同步和云端 Magpie 直连分成两条独立路径。`/api/cloud-direct/apply` 会在远端读取云端 `/v1/models`，兼容 `data` 和 `models` 响应格式，合并 Codex 版本化目录与模型元数据，再一次性写入选中的 Codex、Claude Code、Antigravity CLI 和 Antigravity 共享 gateway。云端目录只在远端助手执行期间使用，面板不会保存网关 Key。
-
-应用云端配置时，Key 通过 SSH 标准输入传给远端助手，不进入事件日志、API 返回或 SSH 命令参数。远端配置会保存实际连接所需的 Key，这是 Agent 直接访问云端 Magpie 的必要条件。恢复操作不需要再次提供 Key。
-
-云端直连对每台 Agent 只保留一份固定的原始快照。重复应用不会生成时间戳备份链，恢复会校验应用后文件指纹，发现用户手工修改时拒绝覆盖。多 Agent 写入采用远端事务，后续 Agent 失败时回滚本次已经写入的配置。
-
-T3 Antigravity 使用固定的云端 bridge 文件和固定原始快照，避免本地 Magpie 同步把云端配置覆盖。云端直连不会改变本地 Magpie 的来源状态，也不会让本地自动同步接管云端 bridge。
-
-## 关键限制和设计取舍
-
-- 云端 Magpie 只要提供 Base URL 和网关 Key 即可使用。远端服务器必须能访问该 Base URL，TLS 证书、DNS 和出口防火墙由远端环境决定。
-- `/v1/models` 的模型 ID 是远端 Agent 目录的基础。Codex 版本化接口如果返回不同命名空间，会尝试按精确 ID 和唯一后缀匹配合并。无法唯一匹配的条目不会强行覆盖基础目录。
-- Codex 的 `ultra` 和 `persistent` 来自云端目录的能力元数据。云端没有提供对应能力时，面板不会凭空声明该档位可用。
-- 配置已写入只表示目标文件经过校验并写入。客户端是否已经加载配置还取决于 Codex、Claude Code 或 Antigravity 的版本和进程状态。Codex 会自动尝试刷新后台目录，无法安全刷新时会在同步详情中报告延后状态。
-- 原始快照固定保留一份，手工修改管理文件后恢复会停止，以免覆盖用户的新配置。
-
-## 当前架构地图
-
-项目由一个本机 Node.js 面板和一组远端原生助手组成。模型请求在本地模式下由 SSH 隧道转发到本地 Magpie，云端模式下由远端 Agent 直接访问云端 Magpie。面板负责目标选择、目录读取、配置写入、状态验证和失败恢复。
+## 运行时与数据路径
 
 ```text
 浏览器
-  └─ index.html + i18n.js
-       └─ 127.0.0.1 面板 API
-            └─ server.js
-                 ├─ 本地 Magpie：回环 HTTP + 文件指纹 + 触发/间隔调度
-                 ├─ 本地模式 SSH：远端 Agent 请求通过 SSH 隧道回到本地 Magpie
-                 ├─ 云端直连：远端 Agent 直接访问云端 Base URL
-                 ├─ SSH 远端助手：sync-batch、cloud-direct、配置检查和 Codex daemon 刷新
-                 ├─ native-cli.py：Codex、Claude Code 和助手分发
-                 └─ tools：OpenCode、agy、Antigravity Gateway、ACP/T3 和历史修复
+  ├─ index.html  页面结构和 panel token
+  ├─ app.css     主题和布局
+  ├─ i18n.js     中英文文案
+  └─ app.js      视图状态和交互
+       │ 本机回环 HTTP，X-Panel-Token
+       ▼
+lib/http-api.js  API 路由、请求解析、锁和响应包络
+       │
+       ▼
+server.js       状态、同步调度、SSH 执行、业务服务组合和启动关闭
+  ├─ 本地 Magpie  文件变更触发或可配置间隔检查
+  ├─ SSH 隧道     远端 Agent 请求回到本地 Magpie
+  ├─ 云端直连服务 lib/cloud-direct-service.js
+  │    └─ SSH stdin 上的临时助手 tools/cloud-direct.py
+  │         ├─ 远端读取云端模型目录
+  │         ├─ native-cli.py 配置 Codex 与 Claude Code
+  │         ├─ tools/agy-config.py 配置 Antigravity CLI
+  │         └─ tools/agy-gateway.py 配置 Antigravity 共享网关
+  ├─ lib/cloud-direct-settings.js  本机云端凭据存取
+  └─ lib/ssh-config.js             SSH 配置解析
 ```
 
-### 模块边界
+云端直连助手每次由面板通过 SSH 临时传送，凭据通过 SSH 标准输入传入。Key 不进入命令行参数、持久的远端请求文件、面板日志或 HTTP 响应。只读预检不调用配置写入器、不保存 Key，也不创建快照。远端 Agent 配置中会保存其实际连接云端所需的凭据，这是 Agent 在面板关闭后仍能访问网关的必要条件。
 
-- `server.js` 是编排层，管理本地状态、HTTP API、SSH、目录指纹、同步锁、事件日志、云端直连和恢复入口。
-- `index.html` 是无运行时依赖的单页界面，包含布局、样式和交互逻辑。`i18n.js` 提供中英文消息。
-- `native-cli.py` 在远端按白名单修改 Codex 和 Claude Code 配置，并使用固定原始快照保护恢复。
-- `tools/cloud-direct.py` 读取云端目录，生成各 Agent 配置，执行多文件事务并在失败时回滚。
-- `tools/sync-opencode.py` 合并 OpenCode 1.x/2.x provider。`tools/agy-config.py` 处理 agy，`tools/agy-gateway.py` 处理 Antigravity 共享 gateway。
-- `tools/agy-magpie-acp.mjs` 负责 ACP 会话代理和目录更新。`tools/sync-t3-antigravity.mjs` 通过临时授权刷新 T3 Antigravity 缓存。
-- 运行数据放在系统用户数据目录，配置快照和凭据不写入 Git 工作区。面板接入每个 Agent 只保留一份固定原始快照。
+## 云端认证与凭据生命周期
 
-## 已完成的测试覆盖
+认证设置只保留一个网关 Key，不再向用户提供 Bearer 与 x-api-key 之间的选择。模型目录、Codex 和 Claude Code 的云端请求使用 Authorization: Bearer。Antigravity 继续通过 Gemini 网关协议传递同一 Key，因为该客户端使用 Gemini 的凭据接口。旧版本保存的 auth 字段可读取，但新记录会在保存时迁移为统一格式。SSH 主机仍保留密钥或密码登录选择，该设置属于 SSH 连接，不属于云端 Magpie 认证。
 
-Node 测试覆盖本地同步、云端直连输入校验、SSH 批处理并发限制、Key 脱敏、固定 snapshot、手工修改冲突、T3 bridge 回滚、Codex daemon 刷新和配置恢复。Python 测试覆盖 Codex、Claude Code、Antigravity CLI、共享 gateway、云端模型目录解析、事务回滚和跨平台路径处理。
+本机设置存储在用户数据目录的 cloud-direct.json。Windows 使用当前登录用户的 DPAPI。Linux 与 macOS 使用仅当前用户可读写的文件权限。设置 API 只返回 Base URL 和 keySaved。读取状态会先尝试解密 Key，因此“已保存”表示当前面板进程可以恢复并复用该 Key。
 
-每次发布前应执行 `npm test`、`node tools/test.js --check-only` 和 `git diff --check`。远端实机验证应另外确认远端能访问 Base URL，Agent 进程能读取对应配置，模型列表和实际请求使用的是同一组 ID。
+保存凭据只验证格式和本机可恢复性，不证明云端服务可达，也不证明 Key 被云端接受。用户可在选择目标服务器后执行“检查云端连接”，从每台服务器读取目录并查看模型数量和错误。该预检不写 Agent 配置。成功读取目录并返回模型数才证明该远端能连通云端且 Key 可用。面板重启后进入云端直连页，应能看到原 Base URL 与已保存状态，Key 输入框保持空白。若显示配置不可用，应重新录入并保存 Key。
 
-## 下一批具体优化建议
+## Agent 模型目录行为
 
-### P1：增加云端独立预检
+| Agent | 应用时写入 | 模型目录来源 | 认证路径 | 备注 |
+| --- | --- | --- | --- | --- |
+| Codex | provider、Base URL、Bearer Key、模型目录与能力元数据 | 目标服务器读取云端 /v1/models，并尝试合并 Codex 版本化目录 | Authorization: Bearer | 目录变化时由面板尝试刷新 Codex 后台，活动任务可能导致延后 |
+| Claude Code | Base URL、Key、模型缓存 | 与同次应用读取的云端目录保持一致 | Authorization: Bearer | 应用和缓存采用事务式写入与验证 |
+| Antigravity CLI | CLI 私有设置、Gemini 网关参数与自定义模型 | 同次云端模型目录 | Gemini 协议使用同一个 Key | 目标服务器的 agy 需支持 --settings，不支持时会拒绝应用，避免写坏用户全局设置 |
+| Antigravity 共享网关 | 共享网关配置与模型目录 | 同次云端模型目录 | Gemini 网关协议使用同一个 Key | T3 bridge 作为可选集成独立处理 |
 
-云端直连目前会在一次操作中读取目录并写入远端配置。后续可以增加只验证 Base URL、网关 Key、通用模型目录和 Codex 版本化目录的预检按钮，预检成功后再执行应用。这样可以在不修改远端文件的情况下发现地址、Key、TLS 或目录格式问题。
+当云端 Magpie 新增或删除供应商、模型，或者修改模型元数据后，重新执行“一键应用”会重新读取目录并更新所选远端 Agent。当前云端直连没有驻留在远端的同步守护进程，也不会在面板关闭后自动推送变化。这个行为符合 Agent 直接访问云端的运行方式，同时避免让本机面板成为运行时依赖。
 
-### P1：为异常终止补充 pending 和 committed 状态
+Codex 的 ultra 与 persistent 能力取决于云端目录返回的模型元数据或 Codex 版本化目录。服务端没有提供的档位不能由面板可靠推断。模型 ID 与档位元数据必须同时对照远端 /v1/models 与版本化结果排查。
 
-当前每个文件已经使用原子替换，批次失败也会回滚。进程被强制终止或主机断电时，仍可能出现配置文件已经写入而状态记录尚未完成的窗口。可以增加轻量的待提交记录，在下次操作开始时识别并按文件指纹恢复，不增加新的备份副本。
+## HTTP 接口约定
 
-### P1：区分配置、客户端和请求三种状态
+所有 /api/* 请求都要求 X-Panel-Token。写入请求使用 JSON 对象。所有正常 API 响应采用相同结构
 
-同步详情可以分别展示配置已经写入、客户端已经识别和最近一次请求成功。这样能区分配置格式正确但客户端版本不支持、客户端已识别但云端认证失败等情况，也能减少不必要的后台重启。
+```json
+{ "ok": true, "data": {} }
+```
 
-### P2：增加失败项批量重试和修改预览
+错误响应采用稳定错误码、用户可读消息和请求 ID
 
-当前可以查看每个目标的结果并单独重试。后续可以增加仅重试失败项和预览将修改字段，让多服务器同步的恢复成本更低，也让用户在首次应用云端配置前看到 Codex、Claude Code、OpenCode、agy 和 Antigravity 的变更范围。
+```json
+{ "ok": false, "error": { "code": "methodNotAllowed", "message": "...", "requestId": "..." } }
+```
 
-### P2：稳定接口后拆分单体文件
+同时返回 X-Request-Id 和 X-Magpie-Api-Version: 1。错误请求会使用 HTTP 状态码，路由存在但方法错误时返回 405 与 Allow。JSON 请求体按字节限制为 1 MB。并发冲突使用 409。密钥和 SSH 密码不返回给 UI。
 
-可以先按现有边界拆分 `server.js` 的 transport、目录、同步、Agent 适配器、历史和路由模块，再拆分 `index.html` 的主机卡片、同步页面、设置和历史工具。拆分时保持启动脚本、API 数据结构和零 npm 运行依赖不变。
+规范路径为 /api/v1/...，旧 /api/... 路径映射到同一处理器以保持兼容。完整路由表、请求形状、锁语义和远端助手包络见 API_CONTRACT.md。常用端点按用途分组如下
 
-### P3：共享短时目录快照
+| 用途 | 端点 |
+| --- | --- |
+| 面板状态 | GET /api/state |
+| 本地 Magpie 同步 | POST /api/sync/all、POST /api/hosts/{alias}/sync-target |
+| 云端凭据 | GET/PUT/DELETE /api/cloud-direct/settings |
+| 云端直连检查、应用与恢复 | POST /api/cloud-direct/probe、POST /api/cloud-direct/apply、POST /api/cloud-direct/restore |
+| 服务器管理 | /api/hosts 及对应的更新、登录、隧道和检测端点 |
+| Agent 配置 | /api/hosts/{alias}/native/*、Codex 修复与备份端点 |
+| 本机 Codex 工具 | /api/local/* |
+| 日志与面板生命周期 | /api/logs、/api/shutdown |
 
-页面刷新、自动同步和手动同步已经有缓存与重入保护。后续可以让同一时间窗口内的状态查询、同步任务和健康检查共享一份短时 Magpie 快照。当前服务器规模无需引入 SSE 或前端框架。
+内部远端助手沿用 { ok, data } 成功封装。云端批次在 data.results 中按服务器和 Agent 返回细项。单个 Agent 失败只回滚该 Agent 事务，其他 Agent 会继续处理。目标服务器不支持 Antigravity 独立设置时，相关失败会显示具体错误。
 
-建议顺序是先做云端预检和异常终止恢复，再做三态验证与失败项批量重试，最后拆分文件。这样能继续改善云端接入、模型档位完整性和重启判断，同时保持现有轻量部署方式。
+## 配置写入与备份策略
+
+云端直连为各 Agent 保存一份固定原始快照。重复应用更新当前管理配置，不生成按时间无限增长的备份。恢复前比对应用后指纹，发现用户自行改过管理字段时拒绝静默覆盖。多 Agent 由每 Agent 单独事务保护，应用失败时回滚该 Agent 的文件。
+
+本地同步与云端直连状态分开保存。云端模式不会在面板重启时自动把远端切回本地网关。用户清除本机云端凭据只影响本机保存的 Base URL 与 Key，不会改变远端 Agent 已有配置。
+
+原子文件替换和异常回滚已覆盖一般操作失败。当前没有跨重启的事务日志，因此在远端进程被强制终止或主机断电恰好发生在多文件提交期间时，仍可能需要根据面板状态重新应用或恢复。现有固定快照与冲突检测可避免盲目覆盖，但不能把多文件变更升级为文件系统级原子事务。
+
+## 本次测试与需要实机验证的边界
+
+测试入口为 npm test。它会自动发现 lib 下的 Node 测试和根目录、tools 下的 Python 测试，并检查 JavaScript、MJS 与 Python 语法。回归用例覆盖凭据保存及解密、统一 Bearer 请求、远端只读探测、云端目录校验、各 Agent 写入与独立回滚、Codex 刷新、HTTP 统一包络、锁、请求体字节限制和 SSH 配置解析。完整测试最终结果应以本轮最后一次 npm test 输出为准。自动化使用临时用户目录和模拟 SSH 子进程，不访问真实远端服务器或云端 Key。
+
+自动化测试无法替代真实目标环境验证。上线前应在至少一台目标服务器使用只读预检确认 DNS、TLS、防火墙和 Key，再检查 /v1/models 目录及 Codex 版本化目录，随后应用一个 Agent 并验证模型选择与调用。Antigravity CLI 需要支持 --settings。若不支持，界面会报告该 Agent 失败而继续处理后续 Agent。另需确认服务器上的 Agent 版本和 T3 bridge 安装路径。
+
+本轮最终回归测试于 2026-12-31 通过。Node.js 测试 131 项全部通过；Python 共 284 项，其中 233 项通过、51 项按环境条件跳过，失败为 0。`npm run check` 通过。自动化测试没有连接真实云端网关或用户服务器。Windows DPAPI、远端 DNS/TLS、防火墙、Key 接受情况和真实 Agent 运行态仍需在目标环境验证。
+
+## 架构复审结论与后续优化
+
+### 优先项
+
+- 为远端助手的每个 Agent 结果补充统一的错误分类字段，同时保留对旧字符串错误的兼容。这样可以区分目录读取、CLI 能力检查、配置冲突、文件提交、恢复和回滚失败
+- 为 cloud-direct.py 的多文件提交增加可恢复的 pending/committed 标记，以应对强制终止或断电发生在多个文件写入之间的情况。设计需复用每 Agent 的固定快照，不增加滚动备份，并对人工编辑保持冲突保护
+
+### 结构项
+
+- server.js 仍承载同步调度、SSH 命令构造、Agent 状态和路由注册。可按同步、主机、Codex 历史和日志等独立领域继续抽出服务模块，每次拆分应先建立模块测试再移动代码
+- app.js 当前仍包含多个视图和事件绑定。等 API 契约稳定后，可按主机仪表板、同步、云端直连和 Codex 历史拆成浏览器模块，保持无打包器部署和清晰加载顺序
+- 当前 /api/v1 已作为规范路径，旧 /api 路径继续兼容。下一步应根据真实外部调用情况安排旧路径弃用时间，并发布契约版本迁移说明
+- 现有契约测试覆盖路由注册、标准包络和关键云端流程。可再逐步补齐剩余路由的请求字段、错误码和敏感字段契约测试。新增 Agent 应通过统一适配器返回目录指纹、配置写入和回滚状态
+
+### 运行效率
+
+- 目前面板规模适合 Node 单进程和现有文件缓存。除非主机数量或同步耗时明显增加，不建议引入数据库、前端框架、常驻远端守护进程或更重的构建系统
+- 应用时每台服务器各读取一次模型目录，以确认各自可达性。只读预检也按服务器单独访问，当前不做跨操作缓存，避免连接检查结果与随后应用时实际目录不一致。SSH 主机并发限制为 3
+- 继续保持零运行时依赖和无构建步骤。只有在前端状态复杂度或维护成本有实测增长后，再拆分 app.js；新增文件应有独立接口与测试，避免单纯按文件大小拆分

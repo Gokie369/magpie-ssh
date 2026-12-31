@@ -84,7 +84,8 @@ http_headers = { old = "gateway" }
         self.assertTrue(result['native']['cloud'])
         config = native.toml.loads(file.read_text())
         self.assertEqual(config['model_catalog_json'], str(directory / 'magpie-cloud-models.json'))
-        self.assertEqual(config['model_providers']['panel_direct']['http_headers'], {'x-api-key': self.key})
+        self.assertEqual(config['model_providers']['panel_direct']['experimental_bearer_token'], self.key)
+        self.assertNotIn('http_headers', config['model_providers']['panel_direct'])
         self.assertEqual([item['slug'] for item in json.loads((directory / 'magpie-cloud-models.json').read_text())['models']],
                          ['gpt-cloud', 'claude-cloud'])
         self.assertNotIn(self.key, json.dumps(result))
@@ -411,7 +412,7 @@ http_headers = { old = "gateway" }
         updated = json.loads(file.read_bytes())
         self.assertEqual(updated, {'model': 'model-x', 'permissions': original['permissions'], 'env': {
             'ANTHROPIC_BASE_URL': 'https://vendor.invalid', 'ANTHROPIC_MODEL': 'model-x',
-            'ANTHROPIC_API_KEY': self.key, 'OTHER': 'keep'}})
+            'ANTHROPIC_AUTH_TOKEN': self.key, 'OTHER': 'keep'}})
         updated['permissions']['allow'].append('Write')
         native.atomic_write(file, json.dumps(updated).encode())
         self.assertTrue(self.call('claude', 'claude-catalog', extra=['gateway/model'])['skipped'])
@@ -1219,12 +1220,8 @@ class CloudCatalogOpener:
         self.case.assertEqual(request.get_method(), 'GET')
         self.case.assertEqual(url._replace(query='').geturl(), CLOUD_ROOT + '/v1/models')
         headers = {key.lower(): value for key, value in request.header_items()}
-        if self.auth == 'apiKey':
-            self.case.assertEqual(headers.get('x-api-key'), CLOUD_KEY)
-            self.case.assertNotIn('authorization', headers)
-        else:
-            self.case.assertEqual(headers.get('authorization'), 'Bearer ' + CLOUD_KEY)
-            self.case.assertNotIn('x-api-key', headers)
+        self.case.assertEqual(headers.get('authorization'), 'Bearer ' + CLOUD_KEY)
+        self.case.assertNotIn('x-api-key', headers)
         params = parse_qs(url.query)
         if 'client_version' in params:
             self.case.assertEqual(params['client_version'], [cloud.CODEX_VERSION])
@@ -1248,6 +1245,11 @@ class CloudCatalogOpener:
 
 
 class CloudDirectCatalogTests(unittest.TestCase):
+    def test_legacy_auth_preference_is_normalized_to_bearer(self):
+        headers = cloud.auth_headers(CLOUD_KEY, 'apiKey')
+        self.assertEqual(headers['Authorization'], 'Bearer ' + CLOUD_KEY)
+        self.assertNotIn('x-api-key', headers)
+
     def test_merges_and_deduplicates_both_paginated_catalogs(self):
         opener = CloudCatalogOpener(self, {
             ('generic', None): {'data': ['gemini-pro', {'slug': 'openai/gpt-cloud',
@@ -1494,15 +1496,40 @@ class CloudDirectConfigurationTests(unittest.TestCase):
         self.assertEqual(broken_gateway.read_bytes(), originals[broken_gateway])
         self.assertFalse((self.home / '.gemini/antigravity-cli/magpie-ssh-settings.json').exists())
 
+    def test_unsupported_agy_does_not_roll_back_other_agents_or_skip_shared_gateway(self):
+        tools = ['codex', 'claude', 'agy', 'agy-gateway']
+        real_run = native.subprocess.run
+
+        def old_agy(command, **kwargs):
+            if len(command) > 2 and 'agy --help' in command[2]:
+                return SimpleNamespace(stdout='usage: agy [options]', stderr='', returncode=0)
+            return real_run(command, **kwargs)
+
+        with patch.object(native.subprocess, 'run', side_effect=old_agy):
+            result = self.call(self.opener(), tools=tools)
+        self.assertTrue(result['ok'], result)
+        self.assertFalse(result['data']['success'])
+        self.assertEqual([(item['tool'], item['ok'], item.get('notRun')) for item in result['data']['results']], [
+            ('codex', True, None), ('claude', True, None), ('agy', False, None), ('agy-gateway', True, None),
+        ], result)
+        self.assertIn('support --settings', result['data']['results'][2]['error'])
+        codex_home = str((self.home / '.codex').resolve())
+        state_dir = native.state_directory(str(self.home), 'codex', codex_home)
+        self.assertTrue(native.status(str(self.home), 'codex', state_dir, codex_home)['active'])
+        self.assertTrue(native.status(str(self.home), 'claude', state_dir, codex_home)['active'])
+        self.assertTrue(self.read_json('.gemini/config/config.json')['gateway']['enabled'])
+        self.assertFalse((self.home / '.gemini/antigravity-cli/magpie-ssh-settings.json').exists())
+
     def test_t3_cloud_bridge_uses_one_fixed_snapshot_and_restores_with_the_agents(self):
         original = self.setup_t3_cloud_bridge()
+        self.assertTrue(native.t3_agy_cloud(str(self.home)), 'legacy auth metadata should remain readable')
         self.write('.gemini/config/config.json', b'{"theme":"original-agy"}\n')
 
         first = self.call(self.opener(), tools=['agy'])
         self.assertTrue(first['ok'], first)
         self.assertTrue(first['data']['success'], first)
         bridge = self.read_json('.t3/userdata/antigravity-magpie-cloud.json')
-        self.assertEqual(bridge, {'baseUrl': CLOUD_ROOT, 'apiKey': CLOUD_KEY, 'auth': 'bearer'})
+        self.assertEqual(bridge, {'baseUrl': CLOUD_ROOT, 'apiKey': CLOUD_KEY})
         state = self.read_json('.t3/userdata/antigravity-magpie-cloud.panel.json')
         self.assertTrue(state['active'])
         self.assertEqual(self.read_json('.t3/userdata/antigravity-magpie-cloud.original.bak'), original)

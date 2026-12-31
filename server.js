@@ -9,6 +9,11 @@ const os = require('os');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const I18N = require('./i18n.js');
+const { ApiRouter, createPanelRequestHandler } = require('./lib/http-api.js');
+const { createCloudDirectSettingsStore } = require('./lib/cloud-direct-settings.js');
+const { createCloudDirectService } = require('./lib/cloud-direct-service.js');
+const { parseSshDirectives: sshDirectives, matchesSshPattern: sshPattern,
+  entriesFromSshDirectives } = require('./lib/ssh-config.js');
 
 const HOME = os.homedir();
 const APP_DIR = __dirname;
@@ -164,18 +169,6 @@ function validCloudBase(value) {
     return url.href.replace(/\/+$/, '');
   } catch { return ''; }
 }
-function readCloudDirectSettingsRecord() {
-  let record;
-  try { record = JSON.parse(fs.readFileSync(CLOUD_DIRECT_SETTINGS_FILE, 'utf8')); }
-  catch (error) {
-    if (error.code === 'ENOENT') return null;
-    throw httpError(500, 'cloudDirectSettingsUnavailable');
-  }
-  if (!record || record.version !== 1 || !validCloudBase(record.baseUrl) || !['bearer', 'apiKey'].includes(record.auth) ||
-      !record.key || typeof record.key.value !== 'string' || !record.key.value ||
-      !['dpapi-user', 'private-file'].includes(record.key.scheme)) throw httpError(500, 'cloudDirectSettingsUnavailable');
-  return record;
-}
 async function cloudDirectKeyTransform(value, protect) {
   if (process.platform !== 'win32') {
     if (protect) return { scheme: 'private-file', value };
@@ -192,41 +185,20 @@ async function cloudDirectKeyTransform(value, protect) {
   if (result.code !== 0 || !output) throw httpError(500, 'cloudDirectSettingsUnavailable');
   return protect ? { scheme: 'dpapi-user', value: output } : output;
 }
-async function loadCloudDirectSettings() {
-  const record = readCloudDirectSettingsRecord();
-  if (!record) return { baseUrl: '', auth: 'bearer', apiKey: '' };
-  if (process.platform === 'win32' && record.key.scheme !== 'dpapi-user' ||
-      process.platform !== 'win32' && record.key.scheme !== 'private-file') throw httpError(500, 'cloudDirectSettingsUnavailable');
-  const apiKey = await cloudDirectKeyTransform(record.key.value, false);
-  if (typeof apiKey !== 'string' || !/^[!-~]{1,4096}$/.test(apiKey)) throw httpError(500, 'cloudDirectSettingsUnavailable');
-  return { baseUrl: record.baseUrl, auth: record.auth, apiKey };
-}
-function cloudDirectSettingsMetadata() {
-  const record = readCloudDirectSettingsRecord();
-  return record
-    ? { baseUrl: record.baseUrl, auth: record.auth, keySaved: true }
-    : { baseUrl: '', auth: 'bearer', keySaved: false };
-}
-async function saveCloudDirectSettings(body) {
-  const baseUrl = validCloudBase(typeof body?.baseUrl === 'string' ? body.baseUrl.trim() : '');
-  const auth = body?.auth || 'bearer';
-  if (!baseUrl || !['bearer', 'apiKey'].includes(auth)) throw httpError(400, 'cloudDirectInvalid');
-  const suppliedKey = typeof body.apiKey === 'string' ? body.apiKey : '';
-  if (suppliedKey && !/^[!-~]{1,4096}$/.test(suppliedKey)) throw httpError(400, 'cloudDirectInvalid');
-  const previous = suppliedKey ? null : await loadCloudDirectSettings();
-  const apiKey = suppliedKey || previous?.apiKey || '';
-  if (!apiKey || !/^[!-~]{1,4096}$/.test(apiKey)) throw httpError(400, 'cloudDirectKeyRequired');
-  const key = await cloudDirectKeyTransform(apiKey, true);
-  fs.mkdirSync(LOCAL_DIR, { recursive: true, mode: 0o700 });
-  atomicWrite(CLOUD_DIRECT_SETTINGS_FILE, JSON.stringify({ version: 1, baseUrl, auth, key }), 0o600, false);
-  if (process.platform !== 'win32') fs.chmodSync(CLOUD_DIRECT_SETTINGS_FILE, 0o600);
-  return { baseUrl, auth, keySaved: true };
-}
-function clearCloudDirectSettings() {
-  try { fs.unlinkSync(CLOUD_DIRECT_SETTINGS_FILE); }
-  catch (error) { if (error.code !== 'ENOENT') throw httpError(500, 'cloudDirectSettingsUnavailable'); }
-  return { baseUrl: '', auth: 'bearer', keySaved: false };
-}
+const cloudDirectSettingsStore = createCloudDirectSettingsStore({
+  file: CLOUD_DIRECT_SETTINGS_FILE,
+  directory: LOCAL_DIR,
+  platform: process.platform,
+  fs,
+  atomicWrite,
+  validBase: validCloudBase,
+  transformKey: cloudDirectKeyTransform,
+  makeError: httpError,
+});
+const loadCloudDirectSettings = cloudDirectSettingsStore.load;
+const cloudDirectSettingsMetadata = cloudDirectSettingsStore.metadata;
+const saveCloudDirectSettings = cloudDirectSettingsStore.save;
+const clearCloudDirectSettings = cloudDirectSettingsStore.clear;
 function atomicWrite(file, text, mode = 0o600, preserveExistingMode = true) {
   let existingMode = mode;
   if (preserveExistingMode) {
@@ -408,50 +380,7 @@ export CODEX_HOME="$codex_home"
 
 // ---------- SSH config ----------
 function readSshConfig() { try { return fs.readFileSync(SSH_CONFIG, 'utf8'); } catch { return ''; } }
-function sshTokens(value) {
-  const tokens = [];
-  let token = '', quote = '';
-  for (const char of value.trim()) {
-    if (quote) { if (char === quote) quote = ''; else token += char; }
-    else if (char === '"' || char === "'") quote = char;
-    else if (char === '#') break;
-    else if (/\s/.test(char)) { if (token) { tokens.push(token); token = ''; } }
-    else token += char;
-  }
-  if (token) tokens.push(token);
-  return tokens;
-}
-function sshDirectives(text) {
-  return text.replace(/^\uFEFF/, '').split(/\r?\n/).flatMap(line => {
-    const match = line.trim().match(/^([A-Za-z][A-Za-z0-9]*)\s*(?:=|\s)\s*(.*)$/);
-    return match ? [{ key: match[1].toLowerCase(), values: sshTokens(match[2]) }] : [];
-  });
-}
-function sshPattern(pattern, value) {
-  const source = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
-  return new RegExp('^' + source + '$', 'i').test(value);
-}
-function sshEntries(directives) {
-  const aliases = new Map();
-  for (const { key, values } of directives) if (key === 'host') {
-    for (const alias of values) if (ALIAS_RE.test(alias) && !aliases.has(alias.toLowerCase())) aliases.set(alias.toLowerCase(), alias);
-  }
-  return [...aliases.values()].map(alias => {
-    const props = {}, identityFiles = [];
-    let active = true;
-    for (const { key, values } of directives) {
-      if (key === 'host') {
-        active = values.some(p => !p.startsWith('!') && sshPattern(p, alias)) && !values.some(p => p.startsWith('!') && sshPattern(p.slice(1), alias));
-      } else if (key === 'match') active = false;
-      else if (active && values.length) {
-        if (key === 'identityfile') identityFiles.push(values.join(' '));
-        else if (!(key in props)) props[key] = values.join(' ');
-      }
-    }
-    return { alias, hostname: props.hostname?.replace(/%h/g, alias) || alias, user: props.user || '', port: props.port || '22',
-      identityFile: identityFiles[0] || '', identityFiles, proxyJump: props.proxyjump || '' };
-  });
-}
+function sshEntries(directives) { return entriesFromSshDirectives(directives, ALIAS_RE); }
 function parseSshConfig(text) { return sshEntries(sshDirectives(text)); }
 function includeFiles(pattern) {
   if (/^~[/\\]/.test(pattern)) pattern = path.join(HOME, pattern.slice(2));
@@ -2435,115 +2364,30 @@ function hostView(h, entries) {
 }
 
 // ---------- HTTP ----------
-const routes = [];
-function route(method, pattern, handler) { routes.push({ method, re: new RegExp('^' + pattern + '$'), handler }); }
+const apiRouter = new ApiRouter();
+const hostOperationLock = match => match[1];
+const localOperationLock = () => LOCAL_TARGET;
+const operationLocks = new Set();
+function route(method, pattern, handler, options) { apiRouter.add(method, pattern, handler, options); }
 
-const CLOUD_DIRECT_TOOLS = ['codex', 'claude', 'agy', 'agy-gateway'];
-const countValue = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-function directErrorText(value, key) {
-  const message = typeof value === 'string' && value.trim() ? value : say('helperBad');
-  return (key ? message.split(key).join('[redacted]') : message).slice(0, 800);
-}
-function cloudNativeView(value, key) {
-  if (!value || typeof value.active !== 'boolean') return null;
-  return Object.fromEntries(['active', 'canRestore', 'conflict', 'configurationMismatch', 'changed', 'cloud',
-    'provider', 'baseUrl', 'auth', 'mode', 'port', 'model', 'count'].filter(name => value[name] === null ||
-      ['boolean', 'string', 'number'].includes(typeof value[name])).map(name => [name,
-      typeof value[name] === 'string' && key ? value[name].split(key).join('[redacted]') : value[name]]));
-}
-async function cloudDirect(operation, body) {
-  const { aliases, tools, auth = 'bearer' } = body || {};
-  const aliasKeys = Array.isArray(aliases) ? aliases.map(alias => typeof alias === 'string' ? alias.toLowerCase() : alias) : [];
-  if (!Array.isArray(aliases) || !aliases.length || aliases.length > data.hosts.length ||
-      !aliases.every(alias => typeof alias === 'string' && ALIAS_RE.test(alias)) || new Set(aliasKeys).size !== aliases.length ||
-      !Array.isArray(tools) || !tools.length || new Set(tools).size !== tools.length || !tools.every(tool => CLOUD_DIRECT_TOOLS.includes(tool))) {
-    throw httpError(400, 'cloudDirectInvalid');
-  }
-  const hosts = aliases.map(getHost);
-  const request = { action: 'cloud-direct', operation, tools };
-  if (operation === 'apply') {
-    const baseUrl = validCloudBase(typeof body.baseUrl === 'string' ? body.baseUrl.trim() : '');
-    const suppliedKey = typeof body.apiKey === 'string' ? body.apiKey : '';
-    if (!baseUrl || (suppliedKey && !/^[!-~]{1,4096}$/.test(suppliedKey)) ||
-        !['bearer', 'apiKey'].includes(auth)) throw httpError(400, 'cloudDirectInvalid');
-    const saved = suppliedKey ? null : await loadCloudDirectSettings();
-    const apiKey = suppliedKey || saved?.apiKey || '';
-    if (!apiKey || !/^[!-~]{1,4096}$/.test(apiKey)) throw httpError(400, 'cloudDirectKeyRequired');
-    await saveCloudDirectSettings({ baseUrl, apiKey, auth });
-    Object.assign(request, { baseUrl, apiKey, auth });
-  }
-  const results = new Array(hosts.length);
-  let next = 0;
-  await Promise.all(Array.from({ length: Math.min(3, hosts.length) }, async () => {
-    while (next < hosts.length) {
-      const index = next++;
-      const host = hosts[index];
-      const alias = host.alias;
-      const result = results[index] = { alias, success: false };
-      if (operationLocks.has(alias)) { result.error = say('opBusy'); continue; }
-      operationLocks.add(alias);
-      try {
-        const reply = await nativeCall(alias, request);
-        if (reply?.operation !== operation || typeof reply.success !== 'boolean' || !Array.isArray(reply.results) ||
-            !reply.results.length || reply.results.length > tools.length || new Set(reply.results.map(item => item?.tool)).size !== reply.results.length ||
-            !reply.results.every(item => tools.includes(item?.tool) && typeof item.ok === 'boolean')) throw httpError(502, 'helperBad');
-        result.modelCount = countValue(reply.modelCount);
-        result.results = reply.results.map(item => {
-          const entry = { tool: item.tool, ok: item.ok };
-          if (item.skipped === true) entry.skipped = true;
-          if (item.rolledBack === true) entry.rolledBack = true;
-          if (item.rollbackError) entry.rollbackError = directErrorText(item.rollbackError, request.apiKey);
-          if (item.error) entry.error = directErrorText(item.error, request.apiKey);
-          if (item.ok && !item.skipped && !item.rolledBack && !item.rollbackError) {
-            const value = item.data || {};
-            const native = cloudNativeView(value.native, request.apiKey);
-            entry.data = { count: countValue(value.count), cacheCount: countValue(value.cacheCount),
-              t3CacheCount: countValue(value.t3CacheCount),
-              changed: operation === 'restore' || !!(value.changed || value.catalogChanged) };
-            if (native) {
-              host.native = { ...host.native, [entry.tool]: native };
-              host.nativeAt = { ...host.nativeAt, [entry.tool]: Date.now() };
-            } else if (operation === 'restore' && value.restored) {
-              host.native = { ...host.native, [entry.tool]: { active: false } };
-              host.nativeAt = { ...host.nativeAt, [entry.tool]: Date.now() };
-            }
-            if (host.magpieSync?.targets) {
-              delete host.magpieSync.targets[entry.tool === 'agy-gateway' ? 'agyGateway' : entry.tool];
-              if (value.t3Bridge?.changed) delete host.magpieSync.targets.t3;
-            }
-          }
-          return entry;
-        });
-        result.success = reply.success && result.results.length === tools.length &&
-          result.results.every(item => item.ok && !item.rolledBack && !item.rollbackError);
-        const codex = result.results.find(item => item.tool === 'codex' && item.data);
-        if (codex && (codex.data.changed || host.codexCatalogPending)) {
-          host.codexCatalogPending = true;
-          host.codexCatalogRefreshDeferred = false;
-          host.codexCatalogEmpty = false;
-          host.codexDaemon = null;
-          result.daemon = await refreshCloudCodex(alias);
-        }
-        if (operation === 'apply' && reply.results.some(item => item.ok && !item.skipped && !item.rolledBack &&
-            !item.rollbackError && item.data?.t3Bridge?.cloud) && Array.isArray(reply.modelIds) &&
-            reply.modelIds.length === result.modelCount && reply.modelIds.every(id => typeof id === 'string' && MODEL_RE.test(id))) {
-          try {
-            const t3 = await syncT3AntigravityCatalog(alias, { models: reply.modelIds, catalogHash: reply.catalogHash }, { cloudDirect: true });
-            result.t3 = { status: t3.skipped ? 'skipped' : 'done' };
-          } catch (error) {
-            result.t3 = { status: 'failed', error: directErrorText(I18N.render(CONSOLE_LANG, errMsg(error)), request.apiKey) };
-          }
-        }
-        saveData();
-        log(alias, 'logCloudDirect', { operation, status: result.success ? 'OK' : 'FAILED' });
-      } catch (error) {
-        result.error = directErrorText(I18N.render(CONSOLE_LANG, errMsg(error)), request.apiKey);
-        log(alias, 'logCloudDirect', { operation, status: 'FAILED' });
-      } finally { operationLocks.delete(alias); }
-    }
-  }));
-  return { operation, success: results.every(result => result.success), results };
-}
+const cloudDirectService = createCloudDirectService({
+  hostCount: () => data.hosts.length,
+  getHost,
+  locks: operationLocks,
+  isAlias: alias => ALIAS_RE.test(alias),
+  validBase: validCloudBase,
+  isModel: model => MODEL_RE.test(model),
+  loadSettings: loadCloudDirectSettings,
+  saveSettings: saveCloudDirectSettings,
+  makeError: httpError,
+  message: key => say(key),
+  renderError: error => I18N.render(CONSOLE_LANG, errMsg(error)),
+  nativeCall,
+  refreshCodex: refreshCloudCodex,
+  syncT3: syncT3AntigravityCatalog,
+  saveData,
+  log: (alias, fields) => log(alias, 'logCloudDirect', fields),
+});
 
 route('GET', '/api/state', async (_m, _b, url) => {
   const probe = url?.searchParams.get('probe') === '1';
@@ -2579,7 +2423,7 @@ route('GET', '/api/cloud-direct/settings', async () => {
 });
 route('PUT', '/api/cloud-direct/settings', async (_m, b) => saveCloudDirectSettings(b));
 route('DELETE', '/api/cloud-direct/settings', async () => clearCloudDirectSettings());
-route('POST', '/api/cloud-direct/(apply|restore)', async (m, b) => cloudDirect(m[1], b));
+route('POST', '/api/cloud-direct/(apply|restore|probe)', async (m, b) => cloudDirectService.run(m[1], b));
 route('POST', '/api/hosts/([^/]+)/sync-target', async (m, b) => syncAllMagpie('manual', { alias: m[1], target: String(b.target || '') }, true));
 route('POST', '/api/logs/clear', async () => clearLogs());
 route('POST', '/api/ssh/rescan', async () => {
@@ -2589,14 +2433,14 @@ route('POST', '/api/ssh/rescan', async () => {
 route('GET', '/api/logs', async () => logs.slice(-200));
 route('POST', '/api/magpie/start', async () => { await startMagpie(); return {}; });
 route('POST', '/api/settings', async (m, b) => { updateSettings(b); return {}; });
-route('POST', '/api/hosts', async (m, b) => addHost(b));
-route('DELETE', '/api/hosts/([^/]+)', async m => { removeHost(m[1]); return {}; });
-route('POST', '/api/hosts/([^/]+)/update', async (m, b) => { updateHost(m[1], b); return {}; });
-route('POST', '/api/hosts/([^/]+)/auth', async (m, b) => setHostAuth(m[1], b));
-route('POST', '/api/hosts/([^/]+)/start', async m => { startTunnel(getHost(m[1]).alias); return {}; });
-route('POST', '/api/hosts/([^/]+)/stop', async m => { stopTunnel(getHost(m[1]).alias); return {}; });
-route('POST', '/api/hosts/([^/]+)/restart', async m => { restartTunnel(getHost(m[1]).alias); return {}; });
-route('POST', '/api/hosts/([^/]+)/check', async m => checkHost(m[1]));
+route('POST', '/api/hosts', async (m, b) => addHost(b), { lockKey: 'add-host' });
+route('DELETE', '/api/hosts/([^/]+)', async m => { removeHost(m[1]); return {}; }, { lockKey: hostOperationLock });
+route('POST', '/api/hosts/([^/]+)/update', async (m, b) => { updateHost(m[1], b); return {}; }, { lockKey: hostOperationLock });
+route('POST', '/api/hosts/([^/]+)/auth', async (m, b) => setHostAuth(m[1], b), { lockKey: hostOperationLock });
+route('POST', '/api/hosts/([^/]+)/start', async m => { startTunnel(getHost(m[1]).alias); return {}; }, { lockKey: hostOperationLock });
+route('POST', '/api/hosts/([^/]+)/stop', async m => { stopTunnel(getHost(m[1]).alias); return {}; }, { lockKey: hostOperationLock });
+route('POST', '/api/hosts/([^/]+)/restart', async m => { restartTunnel(getHost(m[1]).alias); return {}; }, { lockKey: hostOperationLock });
+route('POST', '/api/hosts/([^/]+)/check', async m => checkHost(m[1]), { lockKey: hostOperationLock });
 route('POST', '/api/hosts/([^/]+)/key', async (m, b) => {
   const host = getHost(m[1]);
   if (typeof b.password !== 'string' || !b.password || b.password.length > 4096 || b.password.includes('\0')) throw httpError(400, 'passwordRequired');
@@ -2608,111 +2452,54 @@ route('POST', '/api/hosts/([^/]+)/key', async (m, b) => {
   saveData();
   if (tstate(m[1]).wanted) restartTunnel(m[1]);
   return {};
-});
-route('POST', '/api/hosts/([^/]+)/sync', async m => syncOpencode(m[1]));
+}, { lockKey: hostOperationLock });
+route('POST', '/api/hosts/([^/]+)/sync', async m => syncOpencode(m[1]), { lockKey: hostOperationLock });
 route('GET', '/api/local/native/(codex|claude)', async m => nativeCall(LOCAL_TARGET, { action: 'cli-status', tool: m[1] }));
 route('POST', '/api/local/native/restore', async (_m, b) => {
   if (!['codex', 'claude'].includes(b.tool)) throw httpError(400, 'unknownCli');
   return nativeRestore(LOCAL_TARGET, b.tool, b.force === true);
-});
+}, { lockKey: localOperationLock });
 route('POST', '/api/hosts/([^/]+)/native/(apply|restore)', async (m, b) => {
   getHost(m[1]);
   const tool = String(b.tool || '');
   return m[2] === 'apply' ? nativeApply(m[1], tool, b.force) : nativeRestore(m[1], tool, b.force);
-});
-route('POST', '/api/hosts/([^/]+)/codex-daemon', async (m, b) => restartCodexDaemon(m[1], true, b.force !== false));
-route('POST', '/api/hosts/([^/]+)/codex-repair', async (m, b) => codexRepair(m[1], b));
+}, { lockKey: hostOperationLock });
+route('POST', '/api/hosts/([^/]+)/codex-daemon', async (m, b) => restartCodexDaemon(m[1], true, b.force !== false), { lockKey: hostOperationLock });
+route('POST', '/api/hosts/([^/]+)/codex-repair', async (m, b) => codexRepair(m[1], b), { lockKey: hostOperationLock });
 route('GET', '/api/hosts/([^/]+)/codex-sessions', async m => codexSessions(m[1]));
 route('GET', '/api/hosts/([^/]+)/codex-backups', async m => previewHistoryBackups(m[1]));
-route('POST', '/api/hosts/([^/]+)/codex-backups/preview', async (m, b) => previewHistoryBackups(m[1], b.keepPerSession));
-route('POST', '/api/hosts/([^/]+)/codex-backups/cleanup', async (m, b) => cleanHistoryBackups(m[1], b));
-route('POST', '/api/hosts/([^/]+)/codex-backups/clear', async (m, b) => cleanHistoryBackups(m[1], b, true));
-route('POST', '/api/hosts/([^/]+)/codex-backups/policy', async (m, b) => saveHistoryBackupPolicy(m[1], b));
+route('POST', '/api/hosts/([^/]+)/codex-backups/preview', async (m, b) => previewHistoryBackups(m[1], b.keepPerSession), { lockKey: hostOperationLock });
+route('POST', '/api/hosts/([^/]+)/codex-backups/cleanup', async (m, b) => cleanHistoryBackups(m[1], b), { lockKey: hostOperationLock });
+route('POST', '/api/hosts/([^/]+)/codex-backups/clear', async (m, b) => cleanHistoryBackups(m[1], b, true), { lockKey: hostOperationLock });
+route('POST', '/api/hosts/([^/]+)/codex-backups/policy', async (m, b) => saveHistoryBackupPolicy(m[1], b), { lockKey: hostOperationLock });
 route('GET', '/api/local/codex-status', async () => localHistoryStatus());
 route('GET', '/api/local/codex-sessions', async () => codexSessions(LOCAL_TARGET));
-route('POST', '/api/local/codex-repair', async (_m, b) => codexRepair(LOCAL_TARGET, b));
-route('POST', '/api/local/codex-backups/preview', async (_m, b) => previewHistoryBackups(LOCAL_TARGET, b.keepPerSession));
-route('POST', '/api/local/codex-backups/cleanup', async (_m, b) => cleanHistoryBackups(LOCAL_TARGET, b));
-route('POST', '/api/local/codex-backups/clear', async (_m, b) => cleanHistoryBackups(LOCAL_TARGET, b, true));
-route('POST', '/api/hosts/([^/]+)/test', async (m, b) => testInference(m[1], b.model));
+route('POST', '/api/local/codex-repair', async (_m, b) => codexRepair(LOCAL_TARGET, b), { lockKey: localOperationLock });
+route('POST', '/api/local/codex-backups/preview', async (_m, b) => previewHistoryBackups(LOCAL_TARGET, b.keepPerSession), { lockKey: localOperationLock });
+route('POST', '/api/local/codex-backups/cleanup', async (_m, b) => cleanHistoryBackups(LOCAL_TARGET, b), { lockKey: localOperationLock });
+route('POST', '/api/local/codex-backups/clear', async (_m, b) => cleanHistoryBackups(LOCAL_TARGET, b, true), { lockKey: localOperationLock });
+route('POST', '/api/hosts/([^/]+)/test', async (m, b) => testInference(m[1], b.model), { lockKey: hostOperationLock });
 route('POST', '/api/all/(start|stop)', async m => {
   for (const h of data.hosts) (m[1] === 'start' ? startTunnel : stopTunnel)(h.alias);
   return {};
 });
 route('POST', '/api/external/(\\d+)/kill', async m => { await killExternal(Number(m[1])); return {}; });
 route('POST', '/api/shutdown', async () => { setTimeout(shutdown, 200); return { ok: true }; });
-const operationLocks = new Set();
-
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    let s = '', tooLarge = false;
-    req.on('data', d => {
-      if (tooLarge) return;
-      s += d;
-      if (s.length > 1e6) {
-        tooLarge = true;
-        // Keep consuming the remaining bytes so the client can read the 413
-        // response instead of seeing a connection reset.
-        s = '';
-        reject(httpError(413, 'bodyTooLarge'));
-      }
-    });
-    req.on('error', reject);
-    req.on('end', () => {
-      try {
-        const b = s ? JSON.parse(s) : {};
-        if (!b || typeof b !== 'object' || Array.isArray(b)) throw new Error();
-        resolve(b);
-      } catch { reject(httpError(400, 'bodyNotJson')); }
-    });
-  });
-}
-function send(res, status, obj, type = 'application/json; charset=utf-8') {
-  const body = typeof obj === 'string' || Buffer.isBuffer(obj) ? obj : JSON.stringify(obj);
-  res.writeHead(status, {
-    'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
-    'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer',
-    'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-  });
-  res.end(body);
-}
-
-const server = http.createServer(async (req, res) => {
-  const lang = req.headers['x-panel-lang'] === 'en' ? 'en' : req.headers['x-panel-lang'] === 'zh' ? 'zh' : CONSOLE_LANG;
-  const fail = (status, key) => send(res, status, { error: I18N.format(lang, key), code: key });
-  try {
-    const url = new URL(req.url, 'http://127.0.0.1');
-    const host = (req.headers.host || '').split(':')[0];
-    if (host !== '127.0.0.1' && host !== 'localhost') return fail(403, 'forbidden');
-    const origin = req.headers.origin;
-    if (origin && origin !== `http://${req.headers.host}`) return fail(403, 'crossSite');
-
-    if (url.pathname === '/' || url.pathname === '/index.html') {
-      const html = cachedAppFile('index.html').buffer.toString('utf8').replace('__TOKEN__', TOKEN);
-      return send(res, 200, html, 'text/html; charset=utf-8');
-    }
-    if (url.pathname === '/i18n.js') return send(res, 200, cachedAppFile('i18n.js').buffer, 'text/javascript; charset=utf-8');
-    if (!url.pathname.startsWith('/api/')) return fail(404, 'notFound');
-    if (req.headers['x-panel-token'] !== TOKEN) return fail(401, 'sessionExpired');
-
-    const r = routes.find(x => x.method === req.method && x.re.test(url.pathname));
-    if (!r) return fail(404, 'notFound');
-    let m;
-    try { m = url.pathname.match(r.re).map((v, i) => (i ? decodeURIComponent(v) : v)); }
-    catch { return fail(400, 'aliasInvalid'); }
-    const body = req.method === 'POST' || req.method === 'PUT' ? await readBody(req) : {};
-    const lock = req.method === 'POST' && url.pathname === '/api/hosts' ? 'add-host' :
-      req.method === 'DELETE' && /^\/api\/hosts\/[^/]+$/.test(url.pathname) ? m[1] :
-      req.method === 'POST' && /\/(update|sync|auth|key|test|check|codex-daemon|codex-repair|native\/(?:apply|restore)|codex-backups\/(?:preview|cleanup|clear|policy))$/.test(url.pathname) ? url.pathname.startsWith('/api/local/') ? LOCAL_TARGET : m[1] : null;
-    if (lock && operationLocks.has(lock)) throw httpError(409, 'opBusy');
-    if (lock) operationLocks.add(lock);
-    try { send(res, 200, (await r.handler(m, body, url)) || {}); }
-    finally { if (lock) operationLocks.delete(lock); }
-  } catch (e) {
-    send(res, e.status || 500, { error: I18N.render(lang, errMsg(e)), code: e.msg?.key || null });
-  }
-});
-
+const server = http.createServer(createPanelRequestHandler({
+  token: TOKEN,
+  defaultLanguage: CONSOLE_LANG,
+  router: apiRouter,
+  locks: operationLocks,
+  makeError: (status, key) => httpError(status, key),
+  formatMessage: (language, key) => I18N.format(language, key),
+  renderError: (language, error) => I18N.render(language, errMsg(error)),
+  renderPage: () => cachedAppFile('index.html').buffer.toString('utf8').replace('__TOKEN__', TOKEN),
+  assets: new Map([
+    ['/i18n.js', { body: () => cachedAppFile('i18n.js').buffer, type: 'text/javascript; charset=utf-8' }],
+    ['/app.js', { body: () => cachedAppFile('app.js').buffer, type: 'text/javascript; charset=utf-8' }],
+    ['/app.css', { body: () => cachedAppFile('app.css').buffer, type: 'text/css; charset=utf-8' }],
+  ]),
+}));
 let closing = false;
 let magpiePollTimeout = null;
 function shutdown() {
@@ -2750,14 +2537,14 @@ function openBrowser() {
 async function readPanelToken() {
   const response = await fetch(PANEL_URL, { redirect: 'error', signal: AbortSignal.timeout(3000) });
   const html = await response.text();
-  const token = html.match(/const TOKEN = '([a-f0-9]+)'/)?.[1];
+  const token = html.match(/<meta name="panel-token" content="([a-f0-9]+)">/)?.[1];
   if (!response.ok || !token) throw new Error(say('consolePortInUse', { port: PANEL_PORT }));
   return token;
 }
 async function panelCommand(action) {
   try {
     const token = await readPanelToken();
-    const res = await fetch(PANEL_URL + (action === 'stop' ? '/api/shutdown' : '/api/state'), {
+    const res = await fetch(PANEL_URL + (action === 'stop' ? '/api/v1/shutdown' : '/api/v1/state'), {
       method: action === 'stop' ? 'POST' : 'GET', headers: { 'X-Panel-Token': token }, signal: AbortSignal.timeout(20000),
     });
     if (!res.ok) throw new Error('HTTP ' + res.status);

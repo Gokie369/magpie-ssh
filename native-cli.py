@@ -360,7 +360,9 @@ def claude_direct_state(raw, record):
     if managed_hash:
         managed_match = claude_managed_hash(raw) == managed_hash
     else:
-        auth = record.get("auth")
+        # New direct configurations use the common Bearer credential. Retain
+        # read-only recognition for historical x-api-key records.
+        auth = record.get("auth", "bearer")
         auth_key = "ANTHROPIC_API_KEY" if auth == "apiKey" else "ANTHROPIC_AUTH_TOKEN"
         other_key = "ANTHROPIC_AUTH_TOKEN" if auth == "apiKey" else "ANTHROPIC_API_KEY"
         managed_match = (env.get("ANTHROPIC_BASE_URL") == record.get("baseUrl") and
@@ -391,21 +393,14 @@ def direct_config(raw, tool, model, direct, allow_existing_provider=False):
         config = toml.loads(text)
         if DIRECT_PROVIDER in config.get("model_providers", {}) and not allow_existing_provider:
             raise ValueError("Existing panel_direct provider needs manual merge")
-        # Keep previous providers and their auth separate from the direct connection.
-        if direct.get("auth") not in ("apiKey", "bearer"):
-            raise ValueError("Invalid Codex authentication type")
+        # Cloud direct uses one interoperable authentication scheme. Legacy
+        # requests carrying auth=apiKey are normalized here during migration.
         provider = {"name": direct["provider"], "base_url": url, "wire_api": "responses",
-                    "requires_openai_auth": False}
-        if direct["auth"] == "apiKey":
-            provider["http_headers"] = {"x-api-key": key}
-        else:
-            provider["experimental_bearer_token"] = key
+                    "requires_openai_auth": False, "experimental_bearer_token": key}
         changes = {("model_provider",): DIRECT_PROVIDER, ("model",): model,
                    ("model_catalog_json",): direct.get("catalogPath"), ("openai_base_url",): None,
                    ("model_providers", DIRECT_PROVIDER): provider}
         return toml.update(text, changes).encode("utf-8")
-    if direct.get("auth") not in ("apiKey", "bearer"):
-        raise ValueError("Invalid Claude authentication type")
     config = load_json(raw)
     env = config.setdefault("env", {})
     if not isinstance(env, dict):
@@ -414,7 +409,7 @@ def direct_config(raw, tool, model, direct, allow_existing_provider=False):
         env.pop(name, None)
     config.pop("apiKeyHelper", None)
     env.update(ANTHROPIC_BASE_URL=url, ANTHROPIC_MODEL=model)
-    env["ANTHROPIC_API_KEY" if direct["auth"] == "apiKey" else "ANTHROPIC_AUTH_TOKEN"] = key
+    env["ANTHROPIC_AUTH_TOKEN"] = key
     config["model"] = model
     if direct.get("syncClaudeCatalog"):
         env["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"] = "1"
@@ -448,7 +443,9 @@ def codex_direct_state(raw, record, codex_home=None):
     if not isinstance(provider, dict):
         provider = {}
     managed_hash = record.get("managedHash")
-    auth = record.get("auth")
+    # Missing auth means the canonical Bearer shape. `apiKey` is only read to
+    # recognize legacy panel state so it can still be restored safely.
+    auth = record.get("auth", "bearer")
     headers = provider.get("http_headers")
     auth_shape = (auth == "bearer" and isinstance(provider.get("experimental_bearer_token"), str)
                   and bool(provider.get("experimental_bearer_token"))) or (
@@ -708,10 +705,7 @@ def discover_direct_claude_models(direct):
         base += "/v1"
     headers = {"Accept": "application/json", "anthropic-version": "2023-06-01",
                "User-Agent": "claude-cli/2.1.354 (external, cli)"}
-    if direct.get("auth") == "apiKey":
-        headers["x-api-key"] = direct.get("apiKey", "")
-    else:
-        headers["Authorization"] = "Bearer " + direct.get("apiKey", "")
+    headers["Authorization"] = "Bearer " + direct.get("apiKey", "")
     opener = urllib.request.build_opener(NoRedirectHandler())
     models = []
     seen = set()
@@ -1038,8 +1032,10 @@ def t3_agy_cloud(home):
         return False
     _, file, _ = bridge_files(home)
     value = load_json(read_bytes(file))
+    # New records use the single Bearer credential contract. Read legacy auth
+    # values so an existing cloud bridge remains recognized during migration.
     return (isinstance(value.get("baseUrl"), str) and isinstance(value.get("apiKey"), str)
-            and value.get("auth") in ("bearer", "apiKey"))
+            and value.get("auth") in (None, "bearer", "apiKey"))
 
 
 def status(home, tool, state_dir, codex_home=None):
@@ -1092,7 +1088,7 @@ def status(home, tool, state_dir, codex_home=None):
         "active": bool(active),
         "mode": "direct" if direct else "gateway" if active else "original",
         "cloud": bool(cloud),
-        **({"provider": provider_name, "baseUrl": base_url, "auth": record["auth"],
+        **({"provider": provider_name, "baseUrl": base_url,
             "configurationMismatch": managed_mismatch} if direct else {}),
         "changed": changed,
         "conflict": conflict,
@@ -1480,7 +1476,7 @@ def dispatch(request, home=None):
     for key in ("provider", "baseUrl", "auth", "managedModels", "managedWindows", "nativeClaudeDefaults", "legacyTrafficManaged"):
         record.pop(key, None)
     if direct:
-        record.update(provider=direct["provider"], baseUrl=direct["baseUrl"], auth=direct.get("auth", "bearer"))
+        record.update(provider=direct["provider"], baseUrl=direct["baseUrl"])
     record["bypassApplied"] = tool == "claude" and bypass
     record.update({"active": True, "appliedHash": digest(updated), "port": port, "model": model})
     if tool == "codex":

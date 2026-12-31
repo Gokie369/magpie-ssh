@@ -10,6 +10,7 @@ const cp = require('node:child_process');
 const vm = require('node:vm');
 
 // 完全隔离配置和 SSH 子进程，不接触用户服务器、密钥和配置。
+function readUiSource() { return fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8') + String.fromCharCode(10) + fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8'); }
 const parent = path.join(process.env.LOCALAPPDATA || os.tmpdir(), process.env.LOCALAPPDATA ? 'Temp/opencode' : 'opencode');
 fs.mkdirSync(parent, { recursive: true });
 const dir = fs.mkdtempSync(path.join(parent, 'magpie-panel-test-'));
@@ -21,8 +22,14 @@ fs.writeFileSync(path.join(home, '.ssh/config'), 'Host imported-host\n HostName 
 fs.writeFileSync(path.join(dir, 'server.js'), fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8')
   .replace('const HOME = os.homedir();', 'const HOME = ' + JSON.stringify(home) + ';')
   .replace(/^const LOCAL_DIR = .+;$/m, 'const LOCAL_DIR = ' + JSON.stringify(runtime) + ';'));
+fs.mkdirSync(path.join(dir, 'lib'), { recursive: true });
+fs.copyFileSync(path.join(__dirname, 'lib/http-api.js'), path.join(dir, 'lib/http-api.js'));
+fs.copyFileSync(path.join(__dirname, 'lib/cloud-direct-settings.js'), path.join(dir, 'lib/cloud-direct-settings.js'));
+fs.copyFileSync(path.join(__dirname, 'lib/cloud-direct-service.js'), path.join(dir, 'lib/cloud-direct-service.js'));
+fs.copyFileSync(path.join(__dirname, 'lib/ssh-config.js'), path.join(dir, 'lib/ssh-config.js'));
 fs.copyFileSync(path.join(__dirname, 'index.html'), path.join(dir, 'index.html'));
 fs.copyFileSync(path.join(__dirname, 'i18n.js'), path.join(dir, 'i18n.js'));
+for (const file of ['app.js', 'app.css']) fs.copyFileSync(path.join(__dirname, file), path.join(dir, file));
 fs.mkdirSync(path.join(dir, 'tools/codex-history-repair'), { recursive: true });
 for (const file of ['repair.py', 'codex_rpc.py', 'backups.py', 'local.py', 'windows_io.py']) fs.copyFileSync(path.join(__dirname, 'tools/codex-history-repair', file), path.join(dir, 'tools/codex-history-repair', file));
 fs.copyFileSync(path.join(__dirname, 'tools/codex-history-repair/discovery.py'), path.join(dir, 'tools/codex-history-repair/discovery.py'));
@@ -38,6 +45,14 @@ let t3Reply = null;
 let loginReply = null;
 let localReply = null;
 let nativeBatchCalls = 0;
+async function apiResult(response) {
+  const payload = await response.json();
+  if (payload?.ok === true) return payload.data;
+  if (payload?.ok === false && payload.error && typeof payload.error === 'object') {
+    return { error: payload.error.message, code: payload.error.code, requestId: payload.error.requestId };
+  }
+  return payload;
+}
 async function runNativeScript(script, child) {
   const match = script.match(/echo '([A-Za-z0-9+/=]+)' \| base64 -d > "\$d\/request"/);
   if (!match) return remoteReply(script, child);
@@ -112,7 +127,7 @@ after(() => {
 test('both languages define the same message keys and the page uses only known keys', () => {
   const { MESSAGES } = app.I18N;
   assert.deepEqual(Object.keys(MESSAGES.en).sort(), Object.keys(MESSAGES.zh).sort());
-  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const html = readUiSource();
   const used = new Set([...html.matchAll(/data-i18n(?:-ph|-html)?="(\w+)"/g), ...html.matchAll(/\bt\('(\w+)'/g)].map(m => m[1]));
   for (const key of used) assert.ok(key in MESSAGES.en, 'missing message ' + key);
   for (const key of ['stStopped', 'stStopping', 'stStarting', 'stRunning', 'stRetrying', 'stError']) assert.ok(key in MESSAGES.en);
@@ -147,7 +162,7 @@ test('repair response uses the final report and preserves applied state on verif
 });
 
 test('repair report makes retained opaque peer ciphertext visible instead of claiming complete repair', () => {
-  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const html = readUiSource();
   const source = html.match(/function showRepair\(result\) \{[\s\S]*?\n\}/)[0];
   const elements = { repairOut: { style: {} }, repairDownload: {} };
   const context = { $: id => elements[id], repairResult: null, repairAlias: 'test-host', targetLabel: alias => alias,
@@ -165,7 +180,7 @@ test('repair report makes retained opaque peer ciphertext visible instead of cla
 });
 
 test('repair report includes inherited segments and reports a partial multi-file apply honestly', () => {
-  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const html = readUiSource();
   const source = html.match(/function showRepair\(result\) \{[\s\S]*?\n\}/)[0];
   const elements = { repairOut: { style: {} }, repairDownload: {} };
   const context = { $: id => elements[id], repairResult: null, repairAlias: 'test-host', targetLabel: alias => alias,
@@ -404,7 +419,7 @@ test('event log survives reload and persists only status, counts and safe tool n
   assert.equal(app.eventRecord({ t: 123, alias: 'test-host', msg: { key: 'raw', params: { text: 'secret' } } }), null);
   const events = fs.readFileSync(path.join(runtime, 'events.jsonl'), 'utf8');
   assert.ok(events.includes('test-host'));
-  const loaded = originalSpawn(process.execPath, ['-e', `const p=require(${JSON.stringify(path.join(dir, 'server.js'))});p.server.listen(0,'127.0.0.1',async()=>{const base='http://127.0.0.1:'+p.server.address().port;const html=await(await fetch(base)).text();const token=html.match(/const TOKEN = '([a-f0-9]+)'/)[1];const logs=await(await fetch(base+'/api/logs',{headers:{'X-Panel-Token':token}})).json();console.log(JSON.stringify(logs));p.server.close();});`], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const loaded = originalSpawn(process.execPath, ['-e', `const p=require(${JSON.stringify(path.join(dir, 'server.js'))});p.server.listen(0,'127.0.0.1',async()=>{const base='http://127.0.0.1:'+p.server.address().port;const html=await(await fetch(base)).text();const token=html.match(/<meta name="panel-token" content="([a-f0-9]+)">/)[1];const logs=await(await fetch(base+'/api/logs',{headers:{'X-Panel-Token':token}})).json();console.log(JSON.stringify(logs.data));p.server.close();});`], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   return new Promise((resolve, reject) => {
     let output = '';
     loaded.stdout.on('data', chunk => { output += chunk; });
@@ -707,7 +722,7 @@ test('T3 mismatch shows counts and the host retry button only requests the faile
     assert.equal(record.code, 't3CatalogMismatch');
     assert.deepEqual(record.params, { local: 1, remote: 2 });
     assert.ok(!JSON.stringify(record).includes('PRIVATE_ERROR'));
-    const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+    const html = readUiSource();
     const context = {
       t: (key, params) => app.I18N.format('zh', key, params), enc: encodeURIComponent, busy: new Set(),
       el: (tag, attrs, ...kids) => ({ tag, attrs, kids }), act: (_key, fn) => fn(),
@@ -997,7 +1012,7 @@ test('empty catalog restart returns actionable preflight failure and retains pen
 });
 
 test('pasted errors distinguish resource references, decryption failures and unrelated errors', () => {
-  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const html = readUiSource();
   const source = html.match(/function inferRepairMode\(text\) \{[\s\S]*?\n\}/)[0];
   const infer = vm.runInNewContext('(' + source + ')');
   for (const error of [
@@ -1253,7 +1268,7 @@ test('unexpected snapshot identifiers or hashes cannot become apply arguments', 
 });
 
 test('repair button sends one combined operation without a preceding manual check or confirmation', async () => {
-  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const html = readUiSource();
   assert.doesNotMatch(html, /id="repairMode"|id="backupKeep"|id="backupAuto"/);
   const source = html.match(/\$\('repairApply'\)\.onclick = async \(\) => \{[\s\S]*?\n\};/)[0];
   const elements = { repairApply: {}, repairSession: { value: 'sample-session' }, repairVerify: { checked: false } };
@@ -1341,7 +1356,7 @@ test('local backup preview tokens are location-bound and include native helper v
 });
 
 test('local UI routes use native endpoints and carry the inspected version into apply', async () => {
-  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const html = readUiSource();
   const source = html.match(/\$\('repairApply'\)\.onclick = async \(\) => \{[\s\S]*?\n\};/)[0];
   const elements = { repairApply: {}, repairSession: { value: 'local-sample' }, repairVerify: { checked: false } };
   const requests = [];
@@ -1357,7 +1372,7 @@ test('local UI routes use native endpoints and carry the inspected version into 
 });
 
 function backupUI(plan, confirmed = true, responder) {
-  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const html = readUiSource();
   const source = html.match(/async function deleteBackups\(clearAll = false\) \{[\s\S]*?\n\}/)[0];
   const elements = { backupResult: { style: {}, textContent: '' }, backupSummary: { textContent: '' } };
   const requests = [], confirmations = [], pending = [];
@@ -1624,7 +1639,7 @@ test('password hosts wait for a fresh password after restart instead of spawning
 });
 
 test('authentication UI clears password fields, sends one local request and never uses browser storage for secrets', async () => {
-  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const html = readUiSource();
   const source = html.match(/\$\('authSubmit'\)\.onclick = async \(\) => \{[\s\S]*?\n\};/)[0];
   const elements = { authSubmit: {}, authCancel: {}, authMode: { value: 'password' }, authPassword: { value: 'synthetic-ui-password' },
     authResult: {}, authDialog: { close() { elements.closed = true; } } };
@@ -1794,19 +1809,86 @@ test('a second launch opens the running panel once, honors --no-open and ignores
   });
 });
 
+test('frontend API client unwraps the standard envelope and retains error request IDs', async () => {
+  const html = readUiSource();
+  const start = html.indexOf('async function api(method, path, body) {');
+  const end = html.indexOf('async function nativeMode(', start);
+  assert.ok(start >= 0 && end > start);
+  const requests = [];
+  const context = {
+    TOKEN: 'test-token', LANG: 'en', t: key => key,
+    fetch: async (route, options) => {
+      requests.push({ route, options });
+      return { ok: true, status: 200, headers: { get: () => 'request-ok' },
+        json: async () => ({ ok: true, data: { value: 7 } }) };
+    },
+  };
+  vm.runInNewContext(html.slice(start, end), context);
+  assert.deepEqual(JSON.parse(JSON.stringify(await context.api('POST', '/api/example', { value: 4 }))), { value: 7 });
+  assert.equal(requests[0].route, '/api/v1/example');
+  assert.equal(requests[0].options.headers['X-Panel-Token'], 'test-token');
+  assert.deepEqual(JSON.parse(requests[0].options.body), { value: 4 });
+
+  context.fetch = async () => ({ ok: false, status: 409, headers: { get: () => 'request-conflict' },
+    json: async () => ({ ok: false, error: { code: 'opBusy', message: 'Busy', requestId: 'request-conflict' } }) });
+  await assert.rejects(context.api('POST', '/api/example'), error => {
+    assert.equal(error.code, 'opBusy');
+    assert.equal(error.status, 409);
+    assert.equal(error.requestId, 'request-conflict');
+    return true;
+  });
+  context.fetch = async () => ({ ok: true, status: 200, headers: { get: () => null }, json: async () => ({}) });
+  await assert.rejects(context.api('GET', '/api/example'), error => error.code === 'apiInvalidResponse');
+});
+
 test('HTTP API rejects missing token, foreign origin, invalid JSON and SSH option injection', async () => {
   await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
   const base = 'http://127.0.0.1:' + app.server.address().port;
   const page = await fetch(base);
   assert.equal(page.headers.get('x-frame-options'), 'DENY');
+  assert.match(page.headers.get('content-security-policy'), /script-src 'self'/);
+  assert.doesNotMatch(page.headers.get('content-security-policy'), /script-src[^;]*unsafe-inline/);
   const html = await page.text();
-  const token = html.match(/const TOKEN = '([a-f0-9]+)'/)[1];
+  const token = html.match(/<meta name="panel-token" content="([a-f0-9]+)">/)[1];
+  assert.equal((html.match(/<script src="\/i18n\.js"/g) || []).length, 1, 'the translation module is loaded once');
+  assert.match(html, /<script src="\/i18n\.js" defer><\/script>\s*<script src="\/app\.js" defer>/,
+    'deferred app assets keep deterministic load order');
   assert.equal((await fetch(base + '/i18n.js')).status, 200);
-  assert.equal((await fetch(base + '/api/logs')).status, 401);
+  const appScript = await fetch(base + '/app.js');
+  assert.equal(appScript.status, 200);
+  assert.match(appScript.headers.get('content-type'), /javascript/);
+  assert.match(await appScript.text(), /name=panel-token/);
+  const appStyles = await fetch(base + '/app.css');
+  assert.equal(appStyles.status, 200);
+  assert.match(appStyles.headers.get('content-type'), /text\/css/);
+  assert.match(await appStyles.text(), /--accent:/);
+  const unauthenticated = await fetch(base + '/api/logs');
+  assert.equal(unauthenticated.status, 401);
+  const failureEnvelope = await unauthenticated.json();
+  assert.deepEqual(Object.keys(failureEnvelope), ['ok', 'error']);
+  assert.equal(failureEnvelope.ok, false);
+  assert.equal(failureEnvelope.error.code, 'sessionExpired');
+  assert.equal(typeof failureEnvelope.error.message, 'string');
+  assert.equal(typeof failureEnvelope.error.requestId, 'string');
+  assert.equal(unauthenticated.headers.get('x-request-id'), failureEnvelope.error.requestId);
+  assert.equal(unauthenticated.headers.get('x-magpie-api-version'), '1');
+  const stateEnvelopeResponse = await fetch(base + '/api/state', { headers: { 'X-Panel-Token': token } });
+  const stateEnvelope = await stateEnvelopeResponse.json();
+  assert.deepEqual(Object.keys(stateEnvelope), ['ok', 'data']);
+  assert.equal(stateEnvelope.ok, true);
+  assert.equal(typeof stateEnvelope.data.settings, 'object');
+  const versionedStateResponse = await fetch(base + '/api/v1/state', { headers: { 'X-Panel-Token': token } });
+  assert.equal(versionedStateResponse.status, 200);
+  assert.equal(versionedStateResponse.headers.get('x-magpie-api-version'), '1');
+  assert.equal((await versionedStateResponse.json()).ok, true);
+  const wrongMethod = await fetch(base + '/api/state', { method: 'POST', headers: { 'X-Panel-Token': token, 'Content-Type': 'application/json' }, body: '{}' });
+  assert.equal(wrongMethod.status, 405);
+  assert.equal(wrongMethod.headers.get('allow'), 'GET');
+  assert.equal((await apiResult(wrongMethod)).code, 'methodNotAllowed');
   const zh = await fetch(base + '/api/hosts/nope/check', { method: 'POST', headers: { 'X-Panel-Token': token, 'X-Panel-Lang': 'zh', 'Content-Type': 'application/json' }, body: '{}' });
-  assert.match((await zh.json()).error, /面板里没有/);
+  assert.match((await apiResult(zh)).error, /面板里没有/);
   const en = await fetch(base + '/api/hosts/nope/check', { method: 'POST', headers: { 'X-Panel-Token': token, 'X-Panel-Lang': 'en', 'Content-Type': 'application/json' }, body: '{}' });
-  assert.match((await en.json()).error, /not in the panel/);
+  assert.match((await apiResult(en)).error, /not in the panel/);
   const headers = { 'X-Panel-Token': token, 'Content-Type': 'application/json' };
   assert.equal((await fetch(base + '/api/logs', { headers: { ...headers, Origin: 'https://untrusted.example' } })).status, 403);
   for (const body of ['null', '[]', '{invalid']) {
@@ -1814,7 +1896,7 @@ test('HTTP API rejects missing token, foreign origin, invalid JSON and SSH optio
   }
   const oversized = await fetch(base + '/api/settings', { method: 'POST', headers, body: JSON.stringify({ pad: 'x'.repeat(1100000) }) });
   assert.equal(oversized.status, 413);
-  assert.match((await oversized.json()).error, /too large|请求太大/i);
+  assert.match((await apiResult(oversized)).error, /too large|请求太大/i);
   for (const alias of ['-oProxyCommand=bad', 'x\nHost *', 'test-host']) {
     assert.equal((await fetch(base + '/api/hosts', { method: 'POST', headers, body: JSON.stringify({ alias }) })).status, 400);
   }
@@ -1822,7 +1904,7 @@ test('HTTP API rejects missing token, foreign origin, invalid JSON and SSH optio
   const sshBefore = fs.readFileSync(path.join(home, '.ssh/config'), 'utf8');
   const added = await fetch(base + '/api/hosts', { method: 'POST', headers, body: JSON.stringify({ alias: 'imported-host', remotePort: 3426 }) });
   assert.equal(added.status, 200);
-  assert.equal((await added.json()).login, true);
+  assert.equal((await apiResult(added)).login, true);
   assert.equal(app.getHost('imported-host').remotePort, 3426);
   assert.equal((await fetch(base + '/api/hosts/imported-host', { method: 'DELETE', headers })).status, 200);
   assert.throws(() => app.getHost('imported-host'));
@@ -1840,7 +1922,7 @@ test('HTTP API rejects missing token, foreign origin, invalid JSON and SSH optio
 test('HTTP inference handles text, truncation, API errors and malformed responses without external requests', async () => {
   const base = 'http://127.0.0.1:' + app.server.address().port;
   const html = await (await fetch(base)).text();
-  const token = html.match(/const TOKEN = '([a-f0-9]+)'/)[1];
+  const token = html.match(/<meta name="panel-token" content="([a-f0-9]+)">/)[1];
   const headers = { 'X-Panel-Token': token, 'Content-Type': 'application/json' };
   const host = app.getHost('test-host'), previousTest = host.lastTest;
   let response = { choices: [{ message: { content: 'MAGPIE_OK' }, finish_reason: 'stop' }] };
@@ -1858,12 +1940,12 @@ test('HTTP inference handles text, truncation, API errors and malformed response
   try {
     let res = await request('synthetic/model');
     assert.equal(res.status, 200);
-    let body = await res.json();
+    let body = await apiResult(res);
     assert.equal(body.exactMatch, true);
     assert.equal(body.elapsedMs, 12);
     assert.equal(body.truncated, false);
     response.choices[0] = { message: { content: 'partial' }, finish_reason: 'length' };
-    body = await (await request('synthetic/model')).json();
+    body = await apiResult(await request('synthetic/model'));
     assert.equal(body.exactMatch, false);
     assert.equal(body.truncated, true);
     const successful = host.lastTest;
@@ -1872,7 +1954,7 @@ test('HTTP inference handles text, truncation, API errors and malformed response
       response = failure;
       res = await request('synthetic/model');
       assert.ok(res.status >= 400);
-      assert.equal(typeof (await res.json()).error, 'string');
+      assert.equal(typeof (await apiResult(res)).error, 'string');
       assert.equal(host.lastTest, successful);
     }
     const before = children.length;
@@ -1884,7 +1966,7 @@ test('HTTP inference handles text, truncation, API errors and malformed response
 test('HTTP daemon restart locks sync, restore and host edits until verified completion', async () => {
   const base = 'http://127.0.0.1:' + app.server.address().port;
   const html = await (await fetch(base)).text();
-  const token = html.match(/const TOKEN = '([a-f0-9]+)'/)[1];
+  const token = html.match(/<meta name="panel-token" content="([a-f0-9]+)">/)[1];
   const headers = { 'X-Panel-Token': token, 'Content-Type': 'application/json' };
   const host = app.getHost('test-host'), original = { ...host }, previousFetch = global.fetch;
   const settings = { ...app.data().settings };
@@ -1912,14 +1994,14 @@ test('HTTP daemon restart locks sync, restore and host edits until verified comp
     }
     const targetRetry = await fetch(base + '/api/hosts/test-host/sync-target', { method: 'POST', headers, body: JSON.stringify({ target: 'codex' }) });
     assert.equal(targetRetry.status, 200);
-    assert.ok((await targetRetry.json()).results[0].error, 'a target retry reports the host lock without starting a second SSH operation');
-    const all = await (await request('/api/sync/all')).json();
+    assert.ok((await apiResult(targetRetry)).results[0].error, 'a target retry reports the host lock without starting a second SSH operation');
+    const all = await apiResult(await request('/api/sync/all'));
     assert.ok(all.results[0].error);
     assert.equal(children.length, before);
     release();
     const res = await pending;
     assert.equal(res.status, 200);
-    assert.equal((await res.json()).verified, true);
+    assert.equal((await apiResult(res)).verified, true);
     assert.equal(app.hostView(host).busy, false);
   } finally {
     release(); if (pending) await pending;
@@ -1932,7 +2014,7 @@ test('HTTP daemon restart locks sync, restore and host edits until verified comp
 test('HTTP clear-all route shares the host lock with repair and cleanup and releases it after failure', async () => {
   const base = 'http://127.0.0.1:' + app.server.address().port;
   const html = await (await fetch(base)).text();
-  const token = html.match(/const TOKEN = '([a-f0-9]+)'/)[1];
+  const token = html.match(/<meta name="panel-token" content="([a-f0-9]+)">/)[1];
   const headers = { 'X-Panel-Token': token, 'Content-Type': 'application/json' };
   let release, started;
   const blocked = new Promise(resolve => { release = resolve; });
@@ -1941,7 +2023,7 @@ test('HTTP clear-all route shares the host lock with repair and cleanup and rele
   try {
     remoteReply = () => ({ out: JSON.stringify({ ok: true, data: clearAllPlan() }) });
     const previewResponse = await fetch(base + '/api/hosts/test-host/codex-backups/preview', { method: 'POST', headers, body: '{}' });
-    const preview = await previewResponse.json();
+    const preview = await apiResult(previewResponse);
     assert.equal(previewResponse.status, 200);
     remoteReply = async script => {
       assert.deepEqual(backupRequest(script), { action: 'clear', snapshot: 'c'.repeat(64) });
@@ -1960,7 +2042,7 @@ test('HTTP clear-all route shares the host lock with repair and cleanup and rele
     release();
     const cleared = await clearRequest;
     assert.equal(cleared.status, 200);
-    assert.equal((await cleared.json()).ok, false);
+    assert.equal((await apiResult(cleared)).ok, false);
     remoteReply = () => ({ out: JSON.stringify({ ok: true, data: clearAllPlan() }) });
     assert.equal((await fetch(base + '/api/hosts/test-host/codex-backups/preview', { method: 'POST', headers, body: '{}' })).status, 200);
     const reused = await fetch(base + '/api/hosts/test-host/codex-backups/clear', { method: 'POST', headers, body: JSON.stringify({ previewId: preview.previewId }) });
@@ -1975,14 +2057,14 @@ test('HTTP clear-all route shares the host lock with repair and cleanup and rele
 test('HTTP supports password import from local SSH, protects auth changes and omits credentials from results and logs', async () => {
   const base = 'http://127.0.0.1:' + app.server.address().port;
   const html = await (await fetch(base)).text();
-  const token = html.match(/const TOKEN = '([a-f0-9]+)'/)[1];
+  const token = html.match(/<meta name="panel-token" content="([a-f0-9]+)">/)[1];
   const headers = { 'X-Panel-Token': token, 'Content-Type': 'application/json' };
   const beforeConfig = fs.readFileSync(path.join(home, '.ssh/config'), 'utf8');
   const secret = 'synthetic-http-password';
   try {
     const added = await fetch(base + '/api/hosts', { method: 'POST', headers, body: JSON.stringify({ alias: 'imported-host', authMode: 'password', password: secret }) });
     assert.equal(added.status, 200);
-    const result = await added.json();
+    const result = await apiResult(added);
     assert.equal(result.login, true);
     assert.equal(JSON.stringify(result).includes(secret), false);
     assert.equal(app.hostView(app.getHost('imported-host')).authMode, 'password');
@@ -2005,7 +2087,7 @@ test('HTTP supports password import from local SSH, protects auth changes and om
 test('HTTP private-key paths are local-only and reject SSH config injection atomically', async () => {
   const base = 'http://127.0.0.1:' + app.server.address().port;
   const html = await (await fetch(base)).text();
-  const token = html.match(/const TOKEN = '([a-f0-9]+)'/)[1];
+  const token = html.match(/<meta name="panel-token" content="([a-f0-9]+)">/)[1];
   const headers = { 'X-Panel-Token': token, 'Content-Type': 'application/json' };
   const config = path.join(home, '.ssh/config');
   const beforeConfig = fs.readFileSync(config, 'utf8');
@@ -2029,7 +2111,7 @@ test('HTTP private-key paths are local-only and reject SSH config injection atom
 test('HTTP local history routes require a token, return local sessions and share the repair/backup operation lock', { skip: process.platform !== 'win32' }, async () => {
   const base = 'http://127.0.0.1:' + app.server.address().port;
   const html = await (await fetch(base)).text();
-  const token = html.match(/const TOKEN = '([a-f0-9]+)'/)[1];
+  const token = html.match(/<meta name="panel-token" content="([a-f0-9]+)">/)[1];
   const headers = { 'X-Panel-Token': token, 'Content-Type': 'application/json' };
   let release, entered;
   const waiting = new Promise(resolve => { entered = resolve; });
@@ -2043,9 +2125,9 @@ test('HTTP local history routes require a token, return local sessions and share
   try {
     assert.equal((await fetch(base + '/api/local/codex-status')).status, 401);
     assert.equal((await fetch(base + '/api/local/codex-repair', { method: 'POST', headers: { ...headers, Origin: 'https://foreign.example' }, body: '{}' })).status, 403);
-    const status = await (await fetch(base + '/api/local/codex-status', { headers })).json();
+    const status = await apiResult(await fetch(base + '/api/local/codex-status', { headers }));
     assert.equal(status.target, 'local');
-    const sessions = await (await fetch(base + '/api/local/codex-sessions', { headers })).json();
+    const sessions = await apiResult(await fetch(base + '/api/local/codex-sessions', { headers }));
     assert.equal(sessions.sessions[0].name, 'local-sample');
     const preview = fetch(base + '/api/local/codex-backups/preview', { method: 'POST', headers, body: '{}' });
     await waiting;
@@ -2065,8 +2147,14 @@ test('HTTP local history routes require a token, return local sessions and share
 async function cloudDirectPanel() {
   const base = 'http://127.0.0.1:' + app.server.address().port;
   const html = await (await fetch(base)).text();
-  const headers = { 'X-Panel-Token': html.match(/const TOKEN = '([a-f0-9]+)'/)[1], 'Content-Type': 'application/json' };
-  return { base, headers, post: (route, body) => fetch(base + route, { method: 'POST', headers, body: JSON.stringify(body) }) };
+  const headers = { 'X-Panel-Token': html.match(/<meta name="panel-token" content="([a-f0-9]+)">/)[1], 'Content-Type': 'application/json' };
+  const post = async (route, body) => {
+    const response = await fetch(base + route, { method: 'POST', headers, body: JSON.stringify(body) });
+    const payload = await response.json();
+    const value = payload.ok ? payload.data : { error: payload.error?.message, code: payload.error?.code };
+    return { status: response.status, ok: response.ok, json: async () => value, text: async () => JSON.stringify(value) };
+  };
+  return { base, headers, post };
 }
 
 test('cloud-direct settings persist Base URL and key locally without returning the secret', async () => {
@@ -2079,54 +2167,61 @@ test('cloud-direct settings persist Base URL and key locally without returning t
   assert.equal((await fetch(base + route, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ baseUrl: cloudDirectFixture.baseUrl, apiKey }) })).status, 401);
   assert.equal((await fetch(base + route, { method: 'DELETE' })).status, 401);
-  const emptySettings = await (await fetch(base + route, { headers })).json();
-  assert.deepEqual(emptySettings, { baseUrl: '', auth: 'bearer', keySaved: false });
+  const emptySettings = await apiResult(await fetch(base + route, { headers }));
+  assert.deepEqual(emptySettings, { baseUrl: '', keySaved: false });
   const missingKey = await fetch(base + route, { method: 'PUT', headers, body: JSON.stringify({ baseUrl: cloudDirectFixture.baseUrl }) });
   assert.equal(missingKey.status, 400, 'initial settings require a key');
-  assert.equal((await missingKey.json()).code, 'cloudDirectKeyRequired');
+  assert.equal((await apiResult(missingKey)).code, 'cloudDirectKeyRequired');
   const firstSave = await fetch(base + route, { method: 'PUT', headers, body: JSON.stringify({ baseUrl: cloudDirectFixture.baseUrl, apiKey }) });
   assert.equal(firstSave.status, 200, await firstSave.text());
   let savedResponse = await fetch(base + route, { headers });
   assert.equal(savedResponse.status, 200);
-  let saved = await savedResponse.json();
-  assert.deepEqual(saved, { baseUrl: cloudDirectFixture.baseUrl, auth: 'bearer', keySaved: true });
+  let saved = await apiResult(savedResponse);
+  assert.deepEqual(saved, { baseUrl: cloudDirectFixture.baseUrl, keySaved: true });
   assert.equal(Object.hasOwn(saved, 'apiKey'), false);
   assert.ok(!JSON.stringify(saved).includes(apiKey));
 
   const record = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
   assert.equal(record.baseUrl, cloudDirectFixture.baseUrl);
-  assert.equal(record.auth, 'bearer');
+  assert.equal(record.version, 2);
+  assert.equal(Object.hasOwn(record, 'auth'), false);
   assert.equal(record.key.scheme, process.platform === 'win32' ? 'dpapi-user' : 'private-file');
   if (process.platform === 'win32') assert.ok(!record.key.value.includes(apiKey), 'Windows stores a DPAPI-protected value');
   else assert.equal(fs.statSync(settingsFile).mode & 0o077, 0, 'non-Windows settings are readable only by the current user');
 
+  record.version = 1;
+  record.auth = 'apiKey';
+  fs.writeFileSync(settingsFile, JSON.stringify(record));
+  const legacy = await apiResult(await fetch(base + route, { headers }));
+  assert.deepEqual(legacy, { baseUrl: cloudDirectFixture.baseUrl, keySaved: true }, 'legacy x-api-key records load without exposing an auth choice');
   const update = await fetch(base + route, { method: 'PUT', headers, body: JSON.stringify({
     baseUrl: 'https://second-cloud.invalid/v1', auth: 'apiKey',
   }) });
   assert.equal(update.status, 200, 'an empty key keeps the previously saved key');
-  saved = await (await fetch(base + route, { headers })).json();
-  assert.deepEqual(saved, { baseUrl: 'https://second-cloud.invalid/v1', auth: 'apiKey', keySaved: true });
+  saved = await apiResult(await fetch(base + route, { headers }));
+  assert.deepEqual(saved, { baseUrl: 'https://second-cloud.invalid/v1', keySaved: true });
+  assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).version, 2, 'legacy auth metadata migrates on save');
 
   const reusedWithoutKey = await fetch(base + route, { method: 'PUT', headers, body: JSON.stringify({ baseUrl: cloudDirectFixture.baseUrl }) });
   assert.equal(reusedWithoutKey.status, 200, 'the stored key can be reused after changing back the URL');
   const cleared = await fetch(base + route, { method: 'DELETE', headers });
-  assert.deepEqual(await cleared.json(), { baseUrl: '', auth: 'bearer', keySaved: false });
+  assert.deepEqual(await apiResult(cleared), { baseUrl: '', keySaved: false });
   assert.equal(fs.existsSync(settingsFile), false);
-  saved = await (await fetch(base + route, { headers })).json();
-  assert.deepEqual(saved, { baseUrl: '', auth: 'bearer', keySaved: false });
+  saved = await apiResult(await fetch(base + route, { headers }));
+  assert.deepEqual(saved, { baseUrl: '', keySaved: false });
   assert.equal(children.length, before, 'saving connection settings never starts an SSH operation');
 });
 
 test('cloud-direct settings UI leaves the key blank when loading and reuses saved keys without sending them again', async () => {
-  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const html = readUiSource();
   const loadStart = html.indexOf('async function loadCloudDirectSettings(');
   const loadEnd = html.indexOf('async function saveCloudDirectPanelSettings()', loadStart);
   assert.ok(loadStart >= 0 && loadEnd > loadStart);
-  const fields = { cloudDirectBase: { value: '' }, cloudDirectAuth: { value: 'bearer' }, cloudDirectKey: { value: '' } };
+  const fields = { cloudDirectBase: { value: '' }, cloudDirectKey: { value: '' } };
   const context = { cloudDirectSettingsPending: false, cloudDirectSettingsLoaded: false, cloudDirectSettingsSaved: false,
-    cloudDirectSettingsMessage: null, cloudDirectSavedBaseUrl: '', cloudDirectSavedAuth: 'bearer',
+    cloudDirectSettingsMessage: null, cloudDirectSavedBaseUrl: '',
     exited: false, $: id => fields[id], renderCloudDirectControls() {},
-    api: async () => ({ baseUrl: 'https://saved-cloud.invalid/v1', auth: 'apiKey', keySaved: true }), URL };
+    api: async () => ({ baseUrl: 'https://saved-cloud.invalid/v1', keySaved: true }), URL };
   const dirtyStart = html.indexOf('function normalizedCloudDirectBase(value) {');
   const dirtyEnd = html.indexOf('function renderCloudDirectControls()', dirtyStart);
   assert.ok(dirtyStart >= 0 && dirtyEnd > dirtyStart);
@@ -2134,7 +2229,6 @@ test('cloud-direct settings UI leaves the key blank when loading and reuses save
   vm.runInNewContext(html.slice(loadStart, loadEnd), context);
   await context.loadCloudDirectSettings();
   assert.equal(fields.cloudDirectBase.value, 'https://saved-cloud.invalid/v1');
-  assert.equal(fields.cloudDirectAuth.value, 'apiKey');
   assert.equal(fields.cloudDirectKey.value, '', 'the saved secret is not returned to the browser');
   assert.equal(context.cloudDirectSettingsSaved, true);
 
@@ -2153,17 +2247,65 @@ test('cloud-direct settings UI leaves the key blank when loading and reuses save
   assert.equal(Object.hasOwn(requests[0].body, 'apiKey'), false);
   assert.equal(context.cloudDirectSettingsSaved, true);
 
-  assert.equal(context.cloudDirectSettingsDirty(), false, 'the just-saved Base URL and auth method are clean');
+  assert.equal(context.cloudDirectSettingsDirty(), false, 'the just-saved Base URL and key are clean');
   fields.cloudDirectBase.value += '/';
   assert.equal(context.cloudDirectSettingsDirty(), false, 'a trailing slash does not make a normalized URL look unsaved');
-  fields.cloudDirectAuth.value = 'bearer';
-  assert.equal(context.cloudDirectSettingsDirty(), true, 'changing authentication is shown as an unsaved edit');
   fields.cloudDirectKey.value = 'replacement-key';
   assert.equal(context.cloudDirectSettingsDirty(), true, 'a replacement key is treated as an unsaved edit');
 });
 
+test('cloud-direct probe UI sends one read-only request and redacts an entered key from errors', async () => {
+  const html = readUiSource();
+  const start = html.indexOf('async function probeCloudDirect() {');
+  const end = html.indexOf('async function loadCloudDirectSettings(', start);
+  assert.ok(start >= 0 && end > start);
+  const fields = { cloudDirectBase: { value: 'https://cloud.invalid/v1' }, cloudDirectKey: { value: 'ui-secret-key' } };
+  const requests = [];
+  const context = {
+    cloudDirectPending: false, cloudDirectSettingsPending: false, cloudDirectProbePending: false,
+    cloudDirectProbeReport: null, cloudDirectSettingsSaved: false, exited: false, URL,
+    cloudDirectSelection: () => ['server-a'], t: key => key, $: id => fields[id], renderCloudDirectControls() {},
+    api: async (...args) => { requests.push(args); return { success: true, results: [
+      { alias: 'server-a', success: true, modelCount: 75, catalogHash: 'a'.repeat(64) },
+    ] }; },
+  };
+  vm.runInNewContext(html.slice(start, end), context);
+  await context.probeCloudDirect();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0][0], 'POST');
+  assert.equal(requests[0][1], '/api/cloud-direct/probe');
+  assert.deepEqual(JSON.parse(JSON.stringify(requests[0][2])), { aliases: ['server-a'],
+    baseUrl: 'https://cloud.invalid/v1', apiKey: 'ui-secret-key' });
+  assert.equal(context.cloudDirectProbeReport.results[0].modelCount, 75);
+  assert.equal(context.cloudDirectProbeReport.results[0].catalogHash, 'a'.repeat(64),
+    'the probe UI keeps the exact catalog fingerprint for each host');
+  assert.equal(fields.cloudDirectKey.value, 'ui-secret-key', 'probe does not clear or persist the entered key');
+  context.api = async () => { throw new Error('upstream rejected ui-secret-key'); };
+  await context.probeCloudDirect();
+  assert.equal(context.cloudDirectProbeReport.results[0].error, 'upstream rejected [redacted]');
+});
+
+test('cloud-direct probe renders the full model catalog fingerprint', () => {
+  const html = readUiSource();
+  const start = html.indexOf('function renderCloudDirectProbe() {');
+  const end = html.indexOf('async function probeCloudDirect()', start);
+  assert.ok(start >= 0 && end > start);
+  const box = { hidden: false, className: '', children: [], replaceChildren(...children) { this.children = children; },
+    append(child) { this.children.push(child); } };
+  const makeElement = (tag, attrs, ...children) => ({ tag, attrs: attrs || {}, children: children.flat().filter(value => value != null) });
+  const context = { cloudDirectProbePending: false, cloudDirectProbeReport: { results: [
+    { alias: 'server-a', success: true, modelCount: 75, catalogHash: 'b'.repeat(64) },
+  ] }, $: () => box, el: makeElement, t: (key, params) => key === 'cloudDirectProbeModels' ? `${params.n} models` : key };
+  vm.runInNewContext(html.slice(start, end), context);
+  context.renderCloudDirectProbe();
+  const flatten = node => typeof node === 'string' ? node : [node.attrs?.title || '', ...node.children.map(flatten)].join(' ');
+  const rendered = flatten({ children: box.children });
+  assert.match(rendered, /cloudDirectProbeFingerprint/);
+  assert.match(rendered, new RegExp('b'.repeat(64)));
+});
+
 test('cloud-direct status view preserves direct mode in legacy and current status records', () => {
-  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const html = readUiSource();
   const start = html.indexOf('function cloudDirectStatus(agent) {');
   const end = html.indexOf('function renderCloudDirectStatus()', start);
   assert.ok(start >= 0 && end > start, 'the status-mode mapper is present');
@@ -2180,7 +2322,7 @@ test('cloud-direct status view preserves direct mode in legacy and current statu
 });
 
 test('cloud-direct status refresh is explicit and reports servers whose native config could not be read', async () => {
-  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const html = readUiSource();
   const start = html.indexOf('async function refreshCloudDirectStatus() {');
   const end = html.indexOf('function renderCloudDirectResults()', start);
   assert.ok(start >= 0 && end > start, 'the manual refresh action is present');
@@ -2214,7 +2356,8 @@ function cloudDirectRequest(script) {
 }
 
 function cloudDirectReply(operation, results, modelCount) {
-  return { out: JSON.stringify({ ok: true, data: { operation, success: results.every(item => item.ok), results, modelCount } }) };
+  return { out: JSON.stringify({ ok: true, data: { operation, success: results.every(item => item.ok), results, modelCount,
+    catalogHash: 'c'.repeat(64) } }) };
 }
 
 const cloudDirectFixture = { baseUrl: 'https://cloud-magpie.invalid/v1', apiKey: "synthetic-cloud-$'key" };
@@ -2253,6 +2396,35 @@ test('cloud-direct HTTP requires panel auth and validates the entire batch befor
   assert.equal(children.length, before, 'failed validation does not start even the first host in the batch');
 });
 
+test('cloud-direct probe reads the cloud catalog on selected servers without saving or applying settings', async () => {
+  const { post } = await cloudDirectPanel();
+  const host = app.getHost('test-host');
+  const settingsFile = path.join(runtime, 'cloud-direct.json');
+  const before = fs.existsSync(settingsFile) ? fs.readFileSync(settingsFile) : null;
+  const requests = [];
+  remoteReply = script => {
+    const request = cloudDirectRequest(script);
+    requests.push(request);
+    return { out: JSON.stringify({ ok: true, data: { operation: 'probe', success: true,
+      modelCount: 75, catalogHash: 'a'.repeat(64), results: [] } }) };
+  };
+  try {
+    const response = await post('/api/cloud-direct/probe', { aliases: [host.alias], ...cloudDirectFixture });
+    assert.equal(response.status, 200);
+    const result = await response.json();
+    assert.equal(result.success, true);
+    assert.equal(result.results[0].modelCount, 75);
+    assert.equal(result.results[0].catalogHash, 'a'.repeat(64));
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].operation, 'probe');
+    assert.deepEqual(requests[0].tools, []);
+    assert.equal(requests[0].apiKey, cloudDirectFixture.apiKey);
+    assert.equal(Object.hasOwn(requests[0], 'auth'), false);
+    assert.deepEqual(fs.existsSync(settingsFile) ? fs.readFileSync(settingsFile) : null, before,
+      'a probe does not persist a newly supplied key');
+  } finally { remoteReply = null; }
+});
+
 test('cloud-direct HTTP applies selected Agents over SSH stdin and restores them without a gateway key', async () => {
   const { base, headers, post } = await cloudDirectPanel();
   const host = app.getHost('test-host'), original = structuredClone(host);
@@ -2272,7 +2444,7 @@ test('cloud-direct HTTP applies selected Agents over SSH stdin and restores them
     if (request.operation === 'apply') {
       assert.equal(request.baseUrl.replace(/\/$/, ''), body.baseUrl);
       assert.equal(request.apiKey, body.apiKey);
-      assert.equal(request.auth, 'apiKey');
+      assert.equal(Object.hasOwn(request, 'auth'), false, 'the SSH helper contract has one canonical Bearer credential');
       return cloudDirectReply('apply', tools.map(tool => ({ tool, ok: true, data: { applied: true, changed: false } })), 17);
     }
     assert.equal(request.operation, 'restore');
@@ -2293,6 +2465,7 @@ test('cloud-direct HTTP applies selected Agents over SSH stdin and restores them
     assert.equal(report.results[0].alias, host.alias);
     assert.equal(report.results[0].success, true);
     assert.equal(report.results[0].modelCount, 17);
+    assert.equal(report.results[0].catalogHash, 'c'.repeat(64));
     assert.deepEqual(report.results[0].results.map(item => [item.tool, item.ok]), tools.map(tool => [tool, true]));
     assert.equal(report.results[0].daemon, undefined, 'an unchanged Codex configuration is not restarted');
     const reused = await post('/api/cloud-direct/apply', { aliases: [host.alias], tools, baseUrl: body.baseUrl, auth: body.auth });

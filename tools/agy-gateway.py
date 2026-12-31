@@ -17,12 +17,17 @@ CONFIG_REL = '.gemini/config/config.json'
 MODEL = re.compile(r'[\w./:\[\]-]{1,128}')
 LEVELS = ('low', 'medium', 'high', 'xhigh', 'max')
 
+def home_path(value=None):
+    """Normalize absent or string homes before pathlib operations."""
+    return Path(value or os.path.expanduser('~')).expanduser().resolve()
+
 
 def digest(raw):
     return hashlib.sha256(raw).hexdigest() if raw is not None else None
 
 
 def path_at(home, relative=CONFIG_REL):
+    home = home_path(home)
     if relative != CONFIG_REL:
         raise ValueError('Invalid Antigravity gateway configuration path')
     path = home / relative
@@ -80,6 +85,7 @@ def atomic_write(path, raw, mode=0o600):
 
 
 def state_dir(home):
+    home = home_path(home)
     directory = home / '.config/magpie-panel/native/agy-gateway'
     if directory.resolve() != directory:
         raise ValueError('Refusing symlink Antigravity gateway state directory')
@@ -167,7 +173,7 @@ def gateway_matches(raw, record):
 
 
 def status(home):
-    home = Path(home).resolve()
+    home = home_path(home)
     record = load_obj(read_bytes(record_at(home)))
     active = bool(record.get('active'))
     cfg_path = path_at(home)
@@ -201,7 +207,7 @@ def status(home):
 
 
 def dispatch(request, home, transaction=None):
-    home = Path(home).resolve()
+    home = home_path(home)
     action = request.get('action')
     if action not in ('apply', 'agy-gateway-cloud', 'restore', 'agy-gateway-catalog'):
         raise ValueError('Invalid Antigravity gateway action')

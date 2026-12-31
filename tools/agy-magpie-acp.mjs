@@ -70,10 +70,9 @@ export function routeRequest(requestPath, data, selection, catalog) {
   return { requestPath, data, model: m.id, effort: selection.effort };
 }
 
-function jsonRequest(url, apiKey, auth = 'bearer') {
+function jsonRequest(url, apiKey) {
   return new Promise((resolve, reject) => {
-    const headers = { 'x-goog-api-key': apiKey };
-    if (auth === 'apiKey') headers['x-api-key'] = apiKey; else headers.Authorization = 'Bearer ' + apiKey;
+    const headers = { 'x-goog-api-key': apiKey, Authorization: 'Bearer ' + apiKey };
     const req = transport(url).get(url, { headers, timeout: 12000 }, res => {
       let body = '';
       let size = 0, tooLarge = false;
@@ -105,13 +104,12 @@ function profileArg(args) {
 }
 
 export class Bridge {
-  constructor({ upstream, binary, args, emit = send, stateDir, apiKey = process.env.GEMINI_API_KEY || 'magpie', auth = 'bearer' }) {
+  constructor({ upstream, binary, args, emit = send, stateDir, apiKey = process.env.GEMINI_API_KEY || 'magpie' }) {
     this.upstream = new URL(upstream);
     this.binary = binary;
     this.args = args;
     this.emit = emit;
     this.apiKey = apiKey;
-    this.auth = auth;
     this.stateDir = stateDir;
     this.workers = new Set();
     this.sessions = new Map();
@@ -166,7 +164,7 @@ export class Bridge {
     this.initParams = params;
     const catalogUrl = new URL(this.upstream);
     catalogUrl.pathname = catalogUrl.pathname.replace(/\/$/, '') + '/v1/models';
-    this.catalog = normalizeCatalog(await jsonRequest(catalogUrl, this.apiKey, this.auth));
+    this.catalog = normalizeCatalog(await jsonRequest(catalogUrl, this.apiKey));
     this.catalogFetchedAt = Date.now();
     if (this.closed) throw error('Magpie ACP bridge closed.', -32000);
     this.control = await this.createWorker();
@@ -185,7 +183,7 @@ export class Bridge {
       const catalogUrl = new URL(this.upstream);
       catalogUrl.pathname = catalogUrl.pathname.replace(/\/$/, '') + '/v1/models';
       try {
-        const next = normalizeCatalog(await jsonRequest(catalogUrl, this.apiKey, this.auth), { allowEmpty: true });
+        const next = normalizeCatalog(await jsonRequest(catalogUrl, this.apiKey), { allowEmpty: true });
         if (this.closed) return false;
         const signature = value => JSON.stringify([...value.entries()].sort(([a], [b]) => a.localeCompare(b)));
         if (signature(next) === signature(this.catalog)) return false;
@@ -473,8 +471,8 @@ class NativeWorker {
     target.search = routed.requestPath.includes('?') ? routed.requestPath.slice(routed.requestPath.indexOf('?')) : '';
     const headers = stripHopByHopHeaders(req.headers);
     headers.host = target.host;
-    if (this.bridge.auth === 'apiKey') headers['x-api-key'] = this.bridge.apiKey;
-    else headers.authorization = 'Bearer ' + this.bridge.apiKey;
+    delete headers['x-api-key'];
+    headers.authorization = 'Bearer ' + this.bridge.apiKey;
     if (routed.data) {
       delete headers['content-encoding'];
       delete headers['content-md5'];
@@ -513,10 +511,11 @@ async function main() {
   let cloud = null;
   try {
     const configured = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.t3/userdata/antigravity-magpie-cloud.json'), 'utf8'));
-    if (typeof configured.baseUrl === 'string' && typeof configured.apiKey === 'string' && ['bearer', 'apiKey'].includes(configured.auth)) cloud = configured;
+    if (typeof configured.baseUrl === 'string' && typeof configured.apiKey === 'string' &&
+        (configured.auth === undefined || ['bearer', 'apiKey'].includes(configured.auth))) cloud = configured;
   } catch {}
   const bridge = new Bridge({ upstream: cloud?.baseUrl || process.env.GOOGLE_GEMINI_BASE_URL || 'http://127.0.0.1:3425',
-    apiKey: cloud?.apiKey || process.env.GEMINI_API_KEY || 'magpie', auth: cloud?.auth || 'bearer', binary, args,
+    apiKey: cloud?.apiKey || process.env.GEMINI_API_KEY || 'magpie', binary, args,
     stateDir: path.join(profileArg(args), 'magpie-bridge') });
   const input = readline.createInterface({ input: process.stdin });
   input.on('line', line => {

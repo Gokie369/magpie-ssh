@@ -72,15 +72,14 @@ def protocol_root(root):
 def auth_headers(key, auth="bearer", anthropic=False):
     if not isinstance(key, str) or not PRINTABLE.fullmatch(key):
         raise ValueError("Invalid cloud Magpie gateway key")
+    # "apiKey" is accepted only so an older panel request can be migrated.
+    # Cloud direct always uses the interoperable Authorization Bearer scheme.
+    if auth not in ("bearer", "apiKey"):
+        raise ValueError("Invalid cloud Magpie authentication type")
     headers = {"Accept": "application/json", "User-Agent": "magpie-tunet-cloud-direct/1"}
     if anthropic:
         headers["anthropic-version"] = "2023-06-01"
-    if auth == "apiKey":
-        headers["x-api-key"] = key
-    elif auth == "bearer":
-        headers["Authorization"] = "Bearer " + key
-    else:
-        raise ValueError("Invalid cloud Magpie authentication type")
+    headers["Authorization"] = "Bearer " + key
     return headers
 
 
@@ -438,7 +437,7 @@ def t3_bridge_apply(native, home, request):
                  "originalMode": (os.stat(cloud_file).st_mode & 0o777) if original_exists else 0o600,
                  "backup": str(backup_file)}
     base = protocol_root(normalize_base(request["baseUrl"]))
-    config = {"baseUrl": base, "apiKey": request["apiKey"], "auth": request["auth"]}
+    config = {"baseUrl": base, "apiKey": request["apiKey"]}
     encoded = (json.dumps(config, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     changed = current != encoded
     if changed:
@@ -477,13 +476,13 @@ def apply_one(native, home, tool, catalog, request):
               "force": bool(request.get("force"))}
     if tool == "codex":
         common["direct"] = {"provider": "magpie-cloud", "baseUrl": catalog["openaiBase"],
-                               "apiKey": request["apiKey"], "auth": request["auth"],
+              "apiKey": request["apiKey"],
                                "models": catalog["models"], "metadata": catalog["metadata"],
                                "codexLevels": catalog["codexLevels"],
                                "codexCapabilities": catalog["codexCapabilities"]}
     elif tool == "claude":
         common["direct"] = {"provider": "magpie-cloud", "baseUrl": catalog["protocolRoot"],
-                               "apiKey": request["apiKey"], "auth": request["auth"],
+              "apiKey": request["apiKey"],
                                "syncClaudeCatalog": True, "claudeModels": catalog["claudeModels"]}
     elif tool == "agy":
         common["action"] = "agy-cloud"
@@ -536,13 +535,24 @@ def run(request):
     if not isinstance(request, dict):
         raise ValueError("Invalid cloud-direct request")
     operation = request.get("operation", "apply")
-    if operation not in ("apply", "restore"):
+    if operation not in ("apply", "restore", "probe"):
         raise ValueError("Invalid cloud-direct operation")
-    tools = requested_tools(request.get("tools"))
     home = request.get("home")
     if not isinstance(home, str) or not home:
         home = os.path.expanduser("~")
     home = str(Path(home).expanduser().resolve())
+    if operation == "probe":
+        base = normalize_base(request.get("baseUrl"))
+        key = request.get("apiKey")
+        # Older panel builds sent an auth selector. The wire contract is now
+        # always Bearer, and the probe performs no remote configuration writes.
+        auth = request.get("auth", "bearer")
+        if not isinstance(key, str) or not PRINTABLE.fullmatch(key) or auth not in ("bearer", "apiKey"):
+            raise ValueError("Invalid cloud Magpie gateway key")
+        catalog = catalog_from_cloud(base, key, "bearer")
+        return {"operation": "probe", "success": True,
+                "modelCount": len(catalog["models"]), "catalogHash": catalog["catalogHash"]}
+    tools = requested_tools(request.get("tools"))
     native = load_native()
     if operation == "restore":
         results = run_agents(native, home, tools, operation, None, request)
@@ -555,7 +565,9 @@ def run(request):
         raise ValueError("Invalid cloud Magpie gateway key")
     if auth not in ("bearer", "apiKey"):
         raise ValueError("Invalid cloud Magpie authentication type")
-    catalog = catalog_from_cloud(base, key, auth)
+    # An older panel may still send apiKey. Migrate it to Bearer at this
+    # boundary so both catalog loading and generated Agent config are unified.
+    catalog = catalog_from_cloud(base, key, "bearer")
     results = run_agents(native, home, tools, operation, catalog, request)
     return {"operation": operation, "success": all(item["ok"] for item in results),
             "modelCount": len(catalog["models"]), "catalogHash": catalog["catalogHash"],

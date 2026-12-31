@@ -140,7 +140,7 @@ Codex/Claude 接入都会先按字节保存一份固定原始快照，不会反�
 
 侧栏中的**云端直连**页面可以把选定服务器上的 Codex、Claude Code、Antigravity CLI 和 Antigravity 共享网关配置为直接调用云端 Magpie。SSH 只负责把配置和模型目录写入远端。应用完成后，Agent 通过云端 Base URL 请求模型，不需要本地 SSH 反向隧道。
 
-勾选 Antigravity CLI 时，远端登录 shell 的 PATH 中必须有支持 `--settings` 的 `agy`。如果缺少该命令或版本不支持，当前服务器所选 Agent 会作为一个事务回滚。Antigravity 共享网关不依赖 `agy` CLI。
+勾选 Antigravity CLI 时，远端登录 shell 的 PATH 中必须有支持 `--settings` 的 `agy`。如果缺少该命令或版本不支持，只回滚 Antigravity CLI 自己的配置，Codex、Claude Code 和 Antigravity 共享网关仍会继续处理。Antigravity 共享网关不依赖 `agy` CLI。
 
 面板在写入前会读取 /v1/models。它兼容 data 和 models 两种返回格式，限制分页规模，并合并可选的 Codex 版本化目录。选定的 Agent 会使用同一份完整模型 ID 集合。Codex 会接收上下文上限、输出上限、ultra 和 persistent 等推理档位、服务等级和能力字段，只要云端目录发布了这些字段。Claude Code 也会使用同一份完整目录更新模型缓存。
 
@@ -149,13 +149,18 @@ Codex/Claude 接入都会先按字节保存一份固定原始快照，不会反�
 1. 启动面板，并在**服务器**页面添加需要管理的 SSH 服务器。
 2. 打开侧栏的**云端直连**。
 3. 填写云端 Magpie 提供的 HTTPS Base URL。地址可以以 /v1 结尾，不要再追加 /models、/responses、/messages、/chat/completions 或 /v1beta。
-4. 填写网关 Key。默认使用 Bearer，网关要求 x-api-key 时选择对应认证方式。
-5. 选择目标服务器和 Agent，点击**一键应用**。
-6. 查看每台服务器的 Agent 级结果。同一台服务器上如果某个 Agent 失败，本次请求此前已写入的 Agent 会回滚，后续 Agent 会标记为未执行，避免显示成完整成功。
+4. 填写网关 Key。云端目录、Codex 和 Claude Code 统一使用 Authorization: Bearer。Antigravity 使用 Gemini 网关自身的 Key 传递方式。
+5. 先选择目标服务器。可点击**检查云端连接**，从每台服务器验证 Key 和模型目录，不写 Agent 配置，也不会保存新输入的 Key。
+6. 选择要修改的 Agent，点击**一键应用**。
+7. 查看每台服务器和 Agent 的结果。每个 Agent 独立执行事务。某个 Agent 失败时只回滚该 Agent，后续 Agent 仍会继续处理。一个服务器可以显示部分成功。
 
-Key 只存在于当前请求中，提交后会从页面清除，也不会写入面板数据文件或事件日志。远端 Agent 要在面板关闭后继续连接云端，因此 Key 会保存在被选中的远端 Agent 配置中。每种配置只保留一份固定的原始快照，不会生成按时间堆积的备份链。
+Key 输入后会从页面清除，不会写入 hosts.json、事件日志或 API 响应。面板把 Base URL 和 Key 保存在单独的 cloud-direct.json 中，Windows 使用当前用户 DPAPI 保护 Key，Linux/macOS 使用仅当前用户可读写的 0600 文件。远端 Agent 要在面板关闭后继续连接云端，因此 Key 也会保存在被选中的远端 Agent 配置中。每种配置只保留一份固定的原始快照，不会生成按时间堆积的备份链。
+
+重启面板后，云端直连页会显示已保存的 Base URL 和 Key 已保存状态，输入框不会重新显示 Key。保存本机设置只验证格式，不会访问远端或修改服务器。旧版本的认证方式选择会在下次保存时迁移为 Bearer。已经应用到服务器的旧配置不会在面板启动时自动覆盖，重新点击“一键应用”后才会更新。
 
 Codex 会获得独立的云端模型目录。模型目录或配置确实变化后，面板会请求验证过的后台刷新。Codex 有正在运行的任务时，刷新会延后到安全时机。已有的 TUI、VS Code 或 T3 Code 窗口可能需要重新打开模型选择器。
+
+每次点击“一键应用”都会重新读取云端 `/v1/models`，并把当前目录写到所选 Agent。云端 Magpie 增删供应商或模型后，已配置的远端服务器不会收到推送，面板也不会在后台常驻轮询。再次点击“一键应用”即可刷新 Codex、Claude Code 和 Antigravity 的模型列表及 Codex 后台。需要时重新打开 Agent 的模型选择器。Agent 请求会直接访问云端 Base URL，面板关闭或 SSH 隧道停止后仍可调用，前提是远端服务器能访问该 Base URL。
 
 如果远端存在由本项目管理的 T3 Antigravity bridge，面板也会更新它。T3 bridge 使用单独的固定快照 ~/.t3/userdata/antigravity-magpie-cloud.original.bak。激活后手工修改 bridge 文件会阻止覆盖或恢复，直到先检查当前文件。没有由本项目管理的 T3 安装不会被改动。
 
@@ -164,6 +169,8 @@ Codex 会获得独立的云端模型目录。模型目录或配置确实变化�
 选择相同的服务器和 Agent，不需要填写 Key，点击**一键恢复**。面板只恢复本项目拥有的云端直连字段。文件格式允许时，其他无关修改会通过字段级合并保留。如果激活后的网关地址、凭据、Provider 路由或 T3 bridge 被手工修改，恢复会报告冲突并保持当前文件不变。检查修改内容后，再次执行恢复即可。
 
 本地 Magpie 和 SSH 反向隧道同步仍保留在原来的**模型同步**页面。两条路径相互隔离，本地模型监听器不会覆盖正在使用的云端直连配置。需要远端 Agent 再次调用本地 Magpie 时，使用模型同步页面的本地同步控制。
+
+页面结构文件为 index.html、app.css、app.js 和 i18n.js。规范 API 路径为 `/api/v1/...`，旧的 `/api/...` 路径在迁移期间继续兼容。JSON 响应统一使用 `{ ok: true, data }` 或 `{ ok: false, error: { code, message, requestId } }`，并返回 `X-Magpie-Api-Version: 1` 和 `X-Request-Id`。前端请求客户端集中补齐版本路径，视图代码继续使用稳定的路由辅助函数。路由分组和调用行为见 [API_CONTRACT.md](API_CONTRACT.md)。
 
 ## OpenCode 和自动同步
 

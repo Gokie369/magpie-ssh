@@ -149,13 +149,18 @@ The page reads /v1/models before writing anything. It accepts both data and mode
 1. Start the panel and add each remote SSH server on the **Servers** page.
 2. Open **Cloud direct** in the sidebar.
 3. Enter the HTTPS Base URL supplied by the cloud Magpie deployment. A URL ending in /v1 is accepted. Do not append /models, /responses, /messages, /chat/completions or /v1beta.
-4. Enter the gateway key and choose Bearer or x-api-key if the gateway requires the latter.
-5. Select the servers and Agents to change, then choose **Apply**.
-6. Review the per-server result. A failure in one Agent rolls back the changes already made during that request on the same server. The remaining Agents are marked as not run so a partial state is never presented as complete.
+4. Enter the gateway key. The model catalog, Codex, and Claude Code use the common Authorization: Bearer scheme. Antigravity uses the key format required by its Gemini gateway protocol.
+5. Select the target servers. Choose **Check cloud connection** to verify the key and model catalog from each server without writing Agent files or saving a new key.
+6. Select the Agents to change, then choose **Apply**.
+7. Review each server and Agent result. Each Agent has its own transaction. A failure rolls back only that Agent, and the remaining Agents continue. A server can therefore report a partial result when one integration fails.
 
-The key is held in the current request and cleared from the page after submission. It is not written to the panel data file or the panel event log. The selected remote Agent configuration must retain the credential so that the Agent can connect after the panel is closed. The panel uses a fixed original snapshot per configuration and never creates a timestamped backup chain.
+The key field is cleared after submission. The key is never written to hosts.json, the event log or an API response. The panel stores the Base URL and key in a separate cloud-direct.json file. Windows protects the key with the current user's DPAPI. Linux and macOS use a file readable and writable only by the current user (0600). The selected remote Agent configuration also retains the key so that the Agent can connect after the panel is closed. The panel uses a fixed original snapshot per configuration and never creates a timestamped backup chain.
+
+After restart, the Cloud direct page shows the saved Base URL and whether a key is present, while leaving the key field blank. Saving local settings checks their format but does not contact the cloud gateway or modify a remote server. A legacy authentication choice is migrated to Bearer on the next save. Existing remote configurations are left untouched at panel startup. Apply direct access again to update them.
 
 Codex receives a separate cloud catalog and the panel requests a verified background refresh after a real configuration or catalog change. If Codex has active turns, the refresh is deferred until it is safe. Existing TUI, VS Code or T3 Code windows may need to reopen their model picker after the daemon has refreshed.
+
+Each Apply operation fetches /v1/models again and writes the current catalog to the selected Agents. Cloud Magpie provider changes do not push events to configured servers, and there is no resident remote sync process. Apply the configuration again to refresh Codex, Claude and Antigravity model lists, then reopen the picker if needed. Once configured, Agent requests go directly to the cloud Base URL and do not depend on the panel or SSH tunnel remaining open. The remote server must still be able to reach the Base URL.
 
 The project-managed T3 Antigravity bridge is updated when its managed provider is present. Its cloud endpoint has a separate fixed snapshot at ~/.t3/userdata/antigravity-magpie-cloud.original.bak. A manual edit after activation blocks overwrite or restore until the file is reviewed. An unmanaged T3 installation is left alone.
 
@@ -164,6 +169,8 @@ The project-managed T3 Antigravity bridge is updated when its managed provider i
 Select the same servers and Agents, leave the key fields empty, and choose **Restore**. The panel restores only cloud-direct state owned by this project. It keeps unrelated edits where the file format supports a safe field-level merge. If a managed endpoint, credential, provider route or T3 bridge file was edited after activation, restore stops with a conflict and leaves the current file intact. Review the edit and run restore again only after it is safe to replace the managed fields.
 
 Local Magpie and SSH reverse-tunnel synchronization remain available through the normal **Sync** page. They are separate from the Cloud direct page, so a local model watcher does not overwrite an active cloud-direct configuration. Use the local sync controls when the remote Agents should call the local Magpie gateway again.
+
+The UI is split across index.html, app.css, app.js and i18n.js. The canonical API path is `/api/v1/...`. Existing `/api/...` paths remain compatible during migration. All JSON responses use `{ ok: true, data }` or `{ ok: false, error: { code, message, requestId } }`. API responses also include `X-Magpie-Api-Version: 1` and `X-Request-Id`. The panel client adds the version segment centrally, so view code can keep using the same route helpers. See [API_CONTRACT.md](API_CONTRACT.md) for route groups and behavior.
 
 ## OpenCode and automatic synchronization
 

@@ -151,6 +151,7 @@ test('T3 authentication keeps agy in Gemini gateway mode and routes the selected
   ]);
   assert.equal(requests[1].headers['user-agent'], 'native-gateway-test');
   assert.equal(requests[1].headers.authorization, 'Bearer test-key');
+  assert.equal(requests[1].headers['x-api-key'], undefined);
   assert.equal(requests[1].body.generationConfig.thinkingConfig.thinkingLevel, 'HIGH');
   const inFlight = bridge.dispatch('session/prompt', { sessionId, doubleRequest: true, delay: 80 });
   while (requests.length < 3) await new Promise(resolve => setTimeout(resolve, 5));

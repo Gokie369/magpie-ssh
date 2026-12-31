@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 SPEC = importlib.util.spec_from_file_location('agy_gateway', ROOT / 'tools' / 'agy-gateway.py')
@@ -22,6 +23,12 @@ class AgyGatewayTest(unittest.TestCase):
 
     def cfg_path(self):
         return self.home / '.gemini' / 'config' / 'config.json'
+
+    def test_status_normalizes_missing_home_before_path_operations(self):
+        with patch.object(MOD.os.path, 'expanduser', return_value=str(self.home)):
+            status = MOD.status(None)
+        self.assertFalse(status['active'])
+        self.assertEqual(status['mode'], 'original')
 
     def test_apply_sync_and_restore_preserves_user_fields_and_leaves_no_extra_backups(self):
         cfg = self.cfg_path()

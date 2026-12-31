@@ -5,6 +5,22 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const root = path.resolve(__dirname, '..');
+function filesUnder(directory) {
+  const files = [];
+  for (const entry of fs.readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const file = path.join(directory, entry.name);
+    if (entry.isDirectory()) files.push(...filesUnder(file));
+    else if (entry.isFile()) files.push(file);
+  }
+  return files;
+}
+const libFiles = filesUnder(path.join(root, 'lib')).filter(file => /\.js$/.test(file));
+const libTests = libFiles.filter(file => /\.test\.js$/.test(file)).map(file => path.relative(root, file));
+const pythonTests = [
+  ...fs.readdirSync(root, { withFileTypes: true }).filter(entry => entry.isFile() && /\.test\.py$/.test(entry.name))
+    .map(entry => path.join(root, entry.name)),
+  ...filesUnder(path.join(root, 'tools')).filter(file => /\.test\.py$/.test(file)),
+].map(file => path.relative(root, file)).sort();
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, { cwd: root, env: { ...process.env, CODEX_HOME: '', MAGPIE_NATIVE_HOME: '', PYTHONDONTWRITEBYTECODE: '1', PYTHONIOENCODING: 'utf-8' }, stdio: 'inherit', ...options });
   if (result.error) throw result.error;
@@ -21,20 +37,18 @@ function python() {
   throw new Error('Python 3.7+ is required. Set PYTHON to the interpreter path if needed.');
 }
 if (!process.argv.includes('--python-only')) {
-  for (const file of ['server.js', 'i18n.js', 'tools/test.js', 'tools/agy-magpie-acp.mjs', 'tools/agy-magpie-acp.test.mjs', 'tools/sync-t3-antigravity.mjs', 'tools/sync-t3-antigravity.test.mjs']) run(process.execPath, ['--check', file]);
-  const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
-  for (const match of html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)) new vm.Script(match[1]);
+  for (const file of ['server.js', 'i18n.js', 'app.js', 'tools/test.js', 'tools/agy-magpie-acp.mjs', 'tools/agy-magpie-acp.test.mjs', 'tools/sync-t3-antigravity.mjs', 'tools/sync-t3-antigravity.test.mjs', ...libFiles.map(file => path.relative(root, file))]) run(process.execPath, ['--check', file]);
+  new vm.Script(fs.readFileSync(path.join(root, 'app.js'), 'utf8'));
   console.log('JavaScript and UI syntax passed');
 }
 const [command, args] = python();
 run(command, [...args, '-B', '-c', "import ast, pathlib; files=list(pathlib.Path('tools').rglob('*.py'))+list(pathlib.Path('.').glob('*.py')); [ast.parse(p.read_text(encoding='utf-8-sig'),filename=str(p)) for p in files]; print('Python syntax passed')"]);
 if (!process.argv.includes('--check-only')) {
   if (!process.argv.includes('--python-only')) {
-    run(process.execPath, ['--test', '--test-reporter=spec', 'server.test.js']);
-    run(process.execPath, ['--test', '--test-reporter=spec', 'tools/agy-magpie-acp.test.mjs']);
-    run(process.execPath, ['--test', '--test-reporter=spec', 'tools/sync-t3-antigravity.test.mjs']);
+    run(process.execPath, ['--test', '--test-reporter=spec', 'server.test.js', ...libTests,
+      'tools/agy-magpie-acp.test.mjs', 'tools/sync-t3-antigravity.test.mjs']);
   }
-  for (const file of ['native-cli.test.py', 'tools/agy-config.test.py', 'tools/agy-gateway.test.py', 'tools/codex-daemon.test.py', 'tools/config.test.py', 'tools/codex-history-repair/repair.test.py', 'tools/codex-history-repair/local.test.py', 'tools/codex-history-repair/backups.test.py']) {
+  for (const file of pythonTests) {
     console.log('\n' + file);
     run(command, [...args, '-S', '-B', file]);
   }

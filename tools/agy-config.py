@@ -22,6 +22,10 @@ END = b'# <<< magpie-ssh agy <<<'
 MODEL = re.compile(r'[\w./:\[\]-]{1,128}')
 LEVELS = ('low', 'medium', 'high', 'xhigh', 'max')
 
+def home_path(value=None):
+    """Normalize absent or string homes before pathlib operations."""
+    return Path(value or os.path.expanduser('~')).expanduser().resolve()
+
 
 def digest(raw):
     return hashlib.sha256(raw).hexdigest() if raw is not None else None
@@ -149,6 +153,7 @@ def _unlink(path):
 
 
 def state_dir(home):
+    home = home_path(home)
     directory = home / '.config/magpie-panel/native/agy'
     if directory.resolve() != directory:
         raise ValueError('Refusing symlink agy state directory')
@@ -369,7 +374,7 @@ def integration_intact(name, raw, record):
 
 
 def status(home):
-    home = Path(home).resolve()
+    home = home_path(home)
     record = obj(read(record_at(home)))
     active = bool(record.get('active'))
     changed = conflict = False
@@ -406,7 +411,7 @@ def status(home):
 
 
 def dispatch(request, home, transaction=None):
-    home = Path(home).resolve()
+    home = home_path(home)
     action = request.get('action')
     record_file = record_at(home)
     record = obj(read(record_file))

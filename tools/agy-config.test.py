@@ -83,6 +83,12 @@ class AgyTests(unittest.TestCase):
         self.assertEqual(status['mode'], 'original')
         self.assertFalse(status['cloud'])
 
+    def test_status_normalizes_missing_home_before_path_operations(self):
+        with patch.object(agy.os.path, 'expanduser', return_value=str(self.home)):
+            status = agy.status(None)
+        self.assertFalse(status['active'])
+        self.assertEqual(status['mode'], 'original')
+
     def test_restore_is_byte_exact_for_unchanged_startup_files(self):
         self.apply()
         result = agy.dispatch({'action': 'restore'}, self.home)

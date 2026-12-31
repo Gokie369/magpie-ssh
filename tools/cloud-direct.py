@@ -7,7 +7,6 @@ original snapshot per Agent, so reapplying the cloud source does not create a
 backup chain.
 """
 
-import base64
 import hashlib
 import importlib.util
 import json
@@ -376,9 +375,43 @@ def requested_tools(value):
 def scrub_error(error, secrets):
     message = str(error)
     for secret in secrets:
-        if secret:
+        if isinstance(secret, str) and secret:
             message = message.replace(secret, "[redacted]")
     return message[:800]
+
+
+def load_transactions():
+    path = Path(__file__).with_name("cloud-transaction.py")
+    spec = importlib.util.spec_from_file_location("cloud_transaction", str(path))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def agent_files(native, home, tool):
+    """Only replay paths owned by the recorded adapter in the current home."""
+    root = Path(home)
+    if tool in ("codex", "claude"):
+        codex_home = native.resolve_codex_home(home)
+        state = Path(native.state_directory(home, tool, codex_home))
+        files = {Path(native.paths(home, tool, codex_home)), state / (tool + ".json"),
+                 state / (tool + ".original.bak")}
+        if tool == "codex":
+            files.add(Path(codex_home) / "magpie-cloud-models.json")
+        else:
+            files.update((root / ".claude/cache/gateway-models.json", root / ".t3/caches/claudeAgent.json",
+                          root / ".t3/userdata/claude-magpie-catalog-sync.json"))
+        return files
+    if tool not in ("agy", "agy-gateway"):
+        raise ValueError("Invalid transaction Agent")
+    adapter = native.agy_adapter(tool)
+    files = {*t3_paths(home), adapter.record_at(root)}
+    if tool == "agy":
+        for relative in (*adapter.PROFILES, adapter.SETTINGS, adapter.USER_SETTINGS):
+            files.update((root / relative, adapter.backup_at(root, relative)))
+    else:
+        files.update((root / adapter.CONFIG_REL, adapter.backup_at(root)))
+    return files
 
 
 T3_CLOUD_FILE = ".t3/userdata/antigravity-magpie-cloud.json"
@@ -472,25 +505,24 @@ def t3_bridge_restore(native, home, request):
 
 
 def apply_one(native, home, tool, catalog, request):
-    common = {"action": "apply", "tool": tool, "model": choose_model(tool, catalog["models"], request.get(tool + "Model") or request.get("model")),
+    requested = request.get(tool + "Model") or request.get("model")
+    if not requested:
+        # A catalog refresh should not reset the model selected in the Agent.
+        current = (native.dispatch({"action": "cli-status", "tool": tool}, home)
+                   if tool in ("codex", "claude") else native.agy_adapter(tool).status(home))
+        if current.get("cloud"):
+            requested = current.get("model")
+    common = {"action": "apply", "tool": tool, "model": choose_model(tool, catalog["models"], requested),
               "force": bool(request.get("force"))}
     if tool == "codex":
         common["direct"] = {"provider": "magpie-cloud", "baseUrl": catalog["openaiBase"],
-              "apiKey": request["apiKey"],
-                               "models": catalog["models"], "metadata": catalog["metadata"],
-                               "codexLevels": catalog["codexLevels"],
-                               "codexCapabilities": catalog["codexCapabilities"]}
+                            "apiKey": request["apiKey"], "models": catalog["models"], "metadata": catalog["metadata"],
+                            "codexLevels": catalog["codexLevels"], "codexCapabilities": catalog["codexCapabilities"]}
     elif tool == "claude":
         common["direct"] = {"provider": "magpie-cloud", "baseUrl": catalog["protocolRoot"],
-              "apiKey": request["apiKey"],
-                               "syncClaudeCatalog": True, "claudeModels": catalog["claudeModels"]}
-    elif tool == "agy":
-        common["action"] = "agy-cloud"
-        common.update(extra=catalog["models"], metadata=catalog["metadata"],
-                      gateway={"baseUrl": catalog["protocolRoot"], "apiKey": request["apiKey"]})
+                            "apiKey": request["apiKey"], "syncClaudeCatalog": True, "claudeModels": catalog["claudeModels"]}
     else:
-        common["action"] = "agy-gateway-cloud"
-        common.update(extra=catalog["models"], metadata=catalog["metadata"],
+        common.update(action=tool + "-cloud", extra=catalog["models"], metadata=catalog["metadata"],
                       gateway={"baseUrl": catalog["protocolRoot"], "apiKey": request["apiKey"]})
     value = native.dispatch(common, home)
     if tool in ("agy", "agy-gateway"):
@@ -502,33 +534,88 @@ def apply_one(native, home, tool, catalog, request):
 def restore_one(native, home, tool, request):
     value = native.dispatch({"action": "restore", "tool": tool, "force": bool(request.get("force")),
                              "cloudOnly": True}, home)
-    if tool in ("agy", "agy-gateway"):
-        value = dict(value)
-        value["t3Bridge"] = t3_bridge_restore(native, home, request)
+    if tool in ("agy", "agy-gateway") and not value.get("skipped"):
+        # Both adapters use the same T3 bridge. Keep it while the other is still direct.
+        peer = "agy-gateway" if tool == "agy" else "agy"
+        if not native.agy_adapter(peer).status(home).get("cloud"):
+            value = dict(value)
+            value["t3Bridge"] = t3_bridge_restore(native, home, request)
     return value
 
 
+def error_code(error, fallback):
+    # Older Agent adapters still raise plain ValueError. Translate their stable
+    # messages here so API consumers do not have to parse localized text.
+    if getattr(error, "code", None):
+        return error.code
+    message = str(error).lower()
+    if "gateway key was rejected" in message:
+        return "gateway-auth"
+    if "--settings" in message or "not installed" in message or "codex model schema" in message:
+        return "cli-unsupported"
+    if any(text in message for text in ("changed after activation", "changed concurrently", "refusing overwrite",
+                                        "missing or changed", "backup changed")):
+        return "config-changed"
+    return fallback
+
+
 def run_agents(native, home, tools, operation, catalog, request):
+    tx = load_transactions()
+    secrets = [request.get("apiKey"), request.get("baseUrl")]
     results = []
-    # Keep each Agent atomic while isolating unrelated integrations. A server
-    # without a supported Antigravity CLI must not undo a successful Codex or
-    # Claude configuration. A failure rolls back only files touched by that Agent.
-    for tool in tools:
-        with native.ConfigurationTransaction() as transaction:
+
+    def allowed(tool):
+        return agent_files(native, home, tool)
+
+    with tx.lock(home) as path:
+        recovered = tx.recover(native, path, allowed)
+        for index, tool in enumerate(tools):
+            phase = "config-write" if operation == "apply" else "config-restore"
             try:
-                value = (apply_one(native, home, tool, catalog, request) if operation == "apply"
-                         else restore_one(native, home, tool, request))
-                results.append({"tool": tool, "ok": True, "data": value})
+                transaction = tx.Transaction(native, path, tool, allowed(tool))
+                with native.configuration_transaction(transaction):
+                    value = (apply_one(native, home, tool, catalog, request) if operation == "apply"
+                             else restore_one(native, home, tool, request))
+                    phase = "commit-failed"
+                    transaction.commit()
+                result = {"tool": tool, "ok": True, "data": value}
+                if value.get("skipped") and not value.get("t3Bridge", {}).get("changed"):
+                    result["skipped"] = True
             except Exception as error:
-                result = {"tool": tool, "ok": False,
-                          "error": scrub_error(error, [request.get("apiKey"), request.get("baseUrl")])}
+                result = {"tool": tool, "ok": False, "errorCode": error_code(error, phase),
+                          "error": scrub_error(error, secrets)}
                 try:
-                    transaction.rollback()
+                    if tx.recover(native, path, allowed):
+                        result["rolledBack"] = True
                 except Exception as rollback_error:
-                    result["rollbackError"] = scrub_error(
-                        rollback_error, [request.get("apiKey"), request.get("baseUrl")])
-                results.append(result)
-    return results
+                    result["rollbackError"] = scrub_error(rollback_error, secrets)
+                    result["rollbackErrorCode"] = error_code(rollback_error, "rollback-failed")
+                    results.append(result)
+                    # Never replace the only undo record with a later Agent's writes.
+                    results.extend({"tool": blocked, "ok": False, "notRun": True, "errorCode": "recovery-blocked",
+                                    "error": "Resolve the previous Agent's rollback conflict before retrying"}
+                                   for blocked in tools[index + 1:])
+                    break
+            results.append(result)
+    response = {"operation": operation, "success": all(item["ok"] for item in results), "results": results}
+    if recovered:
+        response["recoveredTool"] = recovered
+    return response
+
+
+def read_catalog(request):
+    base = normalize_base(request.get("baseUrl"))
+    key = request.get("apiKey")
+    # Older panels supplied an auth selector. Every catalog request now uses Bearer.
+    if not isinstance(key, str) or not PRINTABLE.fullmatch(key):
+        raise ValueError("Invalid cloud Magpie gateway key")
+    if request.get("auth", "bearer") not in ("bearer", "apiKey"):
+        raise ValueError("Invalid cloud Magpie authentication type")
+    try:
+        return catalog_from_cloud(base, key, "bearer")
+    except ValueError as error:
+        error.code = error_code(error, "catalog-read")
+        raise
 
 
 def run(request):
@@ -542,36 +629,15 @@ def run(request):
         home = os.path.expanduser("~")
     home = str(Path(home).expanduser().resolve())
     if operation == "probe":
-        base = normalize_base(request.get("baseUrl"))
-        key = request.get("apiKey")
-        # Older panel builds sent an auth selector. The wire contract is now
-        # always Bearer, and the probe performs no remote configuration writes.
-        auth = request.get("auth", "bearer")
-        if not isinstance(key, str) or not PRINTABLE.fullmatch(key) or auth not in ("bearer", "apiKey"):
-            raise ValueError("Invalid cloud Magpie gateway key")
-        catalog = catalog_from_cloud(base, key, "bearer")
+        catalog = read_catalog(request)
         return {"operation": "probe", "success": True,
                 "modelCount": len(catalog["models"]), "catalogHash": catalog["catalogHash"]}
     tools = requested_tools(request.get("tools"))
-    native = load_native()
-    if operation == "restore":
-        results = run_agents(native, home, tools, operation, None, request)
-        return {"operation": operation, "success": all(item["ok"] for item in results), "results": results}
-
-    base = normalize_base(request.get("baseUrl"))
-    key = request.get("apiKey")
-    auth = request.get("auth", "bearer")
-    if not isinstance(key, str) or not PRINTABLE.fullmatch(key):
-        raise ValueError("Invalid cloud Magpie gateway key")
-    if auth not in ("bearer", "apiKey"):
-        raise ValueError("Invalid cloud Magpie authentication type")
-    # An older panel may still send apiKey. Migrate it to Bearer at this
-    # boundary so both catalog loading and generated Agent config are unified.
-    catalog = catalog_from_cloud(base, key, "bearer")
-    results = run_agents(native, home, tools, operation, catalog, request)
-    return {"operation": operation, "success": all(item["ok"] for item in results),
-            "modelCount": len(catalog["models"]), "catalogHash": catalog["catalogHash"],
-            "modelIds": catalog["models"], "results": results}
+    catalog = read_catalog(request) if operation == "apply" else None
+    response = run_agents(load_native(), home, tools, operation, catalog, request)
+    if catalog:
+        response.update(modelCount=len(catalog["models"]), catalogHash=catalog["catalogHash"], modelIds=catalog["models"])
+    return response
 
 
 def main():
@@ -581,7 +647,10 @@ def main():
         data = run(request)
         print(json.dumps({"ok": True, "data": data}, ensure_ascii=False))
     except Exception as error:
-        print(json.dumps({"ok": False, "error": scrub_error(error, [request.get("apiKey"), request.get("baseUrl")])}, ensure_ascii=False))
+        secrets = [request.get("apiKey"), request.get("baseUrl")] if isinstance(request, dict) else []
+        print(json.dumps({"ok": False, "error": scrub_error(error, secrets),
+                          "errorCode": error_code(error, "recovery-failed" if isinstance(error, OSError) else "invalid-request")},
+                         ensure_ascii=False))
 
 
 if __name__ == "__main__":

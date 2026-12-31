@@ -11,7 +11,7 @@ const { spawn } = require('child_process');
 const I18N = require('./i18n.js');
 const { ApiRouter, createPanelRequestHandler } = require('./lib/http-api.js');
 const { createCloudDirectSettingsStore } = require('./lib/cloud-direct-settings.js');
-const { createCloudDirectService } = require('./lib/cloud-direct-service.js');
+const { createCloudDirectService, cloudHelperResponse } = require('./lib/cloud-direct-service.js');
 const { parseSshDirectives: sshDirectives, matchesSshPattern: sshPattern,
   entriesFromSshDirectives } = require('./lib/ssh-config.js');
 
@@ -179,7 +179,9 @@ async function cloudDirectKeyTransform(value, protect) {
     ? "$ErrorActionPreference='Stop';$text=[Console]::In.ReadToEnd();$secure=ConvertTo-SecureString -String $text -AsPlainText -Force;[Console]::Write((ConvertFrom-SecureString -SecureString $secure))"
     : "$ErrorActionPreference='Stop';$text=[Console]::In.ReadToEnd();$secure=ConvertTo-SecureString -String $text;$ptr=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure);try{[Console]::Write([Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr))}finally{[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)}";
   const result = await run('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
-    input: value, timeout: 15000, maxOutput: 16384,
+    // DPAPI hex encodes UTF-16 plus its own metadata. A 4096-character key
+    // already occupies 16384 characters before that overhead.
+    input: value, timeout: 15000, maxOutput: 32768,
   });
   const output = result.out.trim();
   if (result.code !== 0 || !output) throw httpError(500, 'cloudDirectSettingsUnavailable');
@@ -1666,6 +1668,8 @@ async function nativeCall(alias, request) {
   const tomliStage = tomliFiles.map(name => `printf '%s' '${b64(fs.readFileSync(path.join(APP_DIR, 'tools/vendor/tomli', name)))}' | base64 -d > "$d/tools/vendor/tomli/${name}"`).join('\n');
   const daemonStage = request.action === 'daemon-restart' ? ['tools/codex-daemon.py', 'tools/codex-history-repair/codex_rpc.py']
     .map(name => `printf '%s' '${b64(fs.readFileSync(path.join(APP_DIR, name)))}' | base64 -d > "$d/${name}"`).join('\n') : '';
+  const cloudStage = cloudDirect ? ['cloud-direct.py', 'cloud-transaction.py']
+    .map(file => `printf '%s' '${cachedAppFile('tools/' + file).base64}' | base64 -d > "$d/tools/${file}"`).join('\n') : '';
   // A direct credential travels only on SSH stdin, never in argv or a staged request file.
   const includesDirectSecret = cloudDirect || !!request.direct || request.action === 'sync-batch' &&
     Array.isArray(request.requests) && request.requests.some(item => !!item?.direct || !!item?.gateway?.apiKey ||
@@ -1682,7 +1686,7 @@ d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT HUP INT TERM
 mkdir -p "$d/tools/vendor/tomli" "$d/tools/codex-history-repair"
 echo '${b64(helper)}' | base64 -d > "$d/native.py"
-${cloudDirect ? `mv "$d/native.py" "$d/native-cli.py"\nprintf '%s' '${cachedAppFile('tools/cloud-direct.py').base64}' | base64 -d > "$d/tools/cloud-direct.py"` : ''}
+${cloudDirect ? `mv "$d/native.py" "$d/native-cli.py"\n${cloudStage}` : ''}
 echo '${b64(tomlHelper)}' | base64 -d > "$d/tools/toml-config.py"
 echo '${b64(agyHelper)}' | base64 -d > "$d/tools/agy-config.py"
 echo '${b64(agyGwHelper)}' | base64 -d > "$d/tools/agy-gateway.py"
@@ -1693,17 +1697,7 @@ ${invoke}
 `;
   const r = await remoteScript(alias, script, cloudDirect || request.action === 'daemon-restart' ? 150000 : 60000,
     cloudDirect ? 8 * 1024 * 1024 : undefined);
-  if (cloudDirect) {
-    // Transport diagnostics may quote SSH stdin. Use only a structured reply.
-    const line = r.out.trimEnd().split(/\r?\n/).at(-1);
-    if (r.code !== 0 || !line?.startsWith('{')) {
-      throw httpError(502, /NEED_PYTHON3/.test(r.out) ? 'helperNoPython' : 'cloudDirectTransport');
-    }
-    let response;
-    try { response = JSON.parse(line); } catch { throw httpError(502, 'helperBad'); }
-    if (response.ok !== true) throw httpError(502, 'raw', { text: directErrorText(response.error, request.apiKey) });
-    return response.data;
-  }
+  if (cloudDirect) return cloudHelperResponse(r, request, httpError);
   return nativeResponse(r, request);
 }
 function nativeResponse(r, request) {

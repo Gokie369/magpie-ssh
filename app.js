@@ -932,7 +932,8 @@ function renderCloudDirectResults() {
   if (!report) return;
   const restore = report.operation === 'restore';
   const successful = report.results.filter(host => host.success).length;
-  const partial = report.results.filter(host => !host.success && host.results.some(agent => agent.ok && !agent.rolledBack)).length;
+  const hasAppliedAgent = host => host.results.some(agent => agent.ok && !agent.rolledBack && !agent.skipped && !agent.notRun);
+  const partial = report.results.filter(host => !host.success && hasAppliedAgent(host)).length;
   const summary = $('cloudDirectSummary');
   summary.className = 'badge ' + (report.success ? 'ok' : successful || partial ? 'info' : 'err');
   const summaryKey = partial
@@ -940,15 +941,14 @@ function renderCloudDirectResults() {
     : (restore ? 'cloudDirectRestoreSummary' : 'cloudDirectApplySummary');
   summary.textContent = t(summaryKey, { ok: successful, total: report.results.length, partial });
   $('cloudDirectResultList').replaceChildren(...report.results.map(host => {
-    const hasCompletedAgent = host.results.some(agent => agent.ok && !agent.rolledBack);
-    const hostPartial = !host.success && hasCompletedAgent;
+    const hostPartial = !host.success && hasAppliedAgent(host);
     const agents = host.results.map(agent => {
       const [kind, key] = agent.rollbackError ? ['err', 'cloudDirectRollbackFailed']
         : agent.rolledBack ? ['info', 'cloudDirectRolledBack']
           : agent.notRun ? ['', 'cloudDirectNotRun']
             : agent.skipped ? ['', 'cloudDirectSkipped']
               : agent.ok ? ['ok', restore ? 'cloudDirectRestored' : 'cloudDirectApplied'] : ['err', 'cloudDirectFailed'];
-      const detail = agent.rollbackError || agent.error;
+      const detail = [agent.error, agent.rollbackError].filter(Boolean).join(' · ');
       return el('li', {}, el('div', { class: 'row' },
         el('span', { class: 'grow sync-agent-name' }, t(CLOUD_DIRECT_AGENT_LABELS[agent.tool])),
         el('span', { class: 'badge ' + kind }, t(key))),
@@ -964,7 +964,11 @@ function renderCloudDirectResults() {
         el('span', { class: 'badge ' + (host.success ? 'ok' : hostPartial ? 'info' : 'err') },
           t(host.success ? (restore ? 'cloudDirectRestoreDone' : 'cloudDirectApplyDone') : hostPartial ? 'cloudDirectPartial' : 'cloudDirectIncomplete'))),
       el('div', { class: 'cloud-direct-outcome' },
+        host.recoveredTool ? el('div', { class: 'small info-text' },
+          t('cloudDirectRecovered', { agent: t(CLOUD_DIRECT_AGENT_LABELS[host.recoveredTool]) })) : null,
         host.error ? el('div', { class: 'small err-text' }, host.error) : null,
+        host.errorCode === 'recovery-conflict' || host.results.some(agent => agent.rollbackErrorCode === 'recovery-conflict')
+          ? el('div', { class: 'small err-text' }, t('cloudDirectRecoveryConflict')) : null,
         host.catalogHash ? el('div', { class: 'cloud-direct-fingerprint' },
           el('span', {}, t('cloudDirectProbeFingerprint')),
           el('code', { title: host.catalogHash }, host.catalogHash)) : null,
@@ -1024,7 +1028,8 @@ async function submitCloudDirect(operation) {
       if (!host) return { alias, success: false, results: [], error: t('cloudDirectTransport') };
       const results = Array.isArray(host.results) ? tools.map(tool => {
         const agent = host.results.find(item => item.tool === tool);
-        return agent ? { tool, ok: agent.ok, skipped: agent.skipped, rolledBack: agent.rolledBack,
+        return agent ? { tool, ok: agent.ok, skipped: agent.skipped, notRun: agent.notRun, rolledBack: agent.rolledBack,
+          rollbackErrorCode: agent.rollbackErrorCode,
           error: redact(agent.error), rollbackError: redact(agent.rollbackError) } : { tool, notRun: true };
       }) : [];
       const daemon = Object.hasOwn(CLOUD_DIRECT_DAEMON, host.daemon?.status) ? {
@@ -1034,7 +1039,7 @@ async function submitCloudDirect(operation) {
       const t3 = Object.hasOwn(CLOUD_DIRECT_T3, host.t3?.status)
         ? { status: host.t3.status, error: redact(host.t3.error) } : null;
       return { alias, success: host.success, modelCount: host.modelCount, catalogHash: host.catalogHash,
-        error: redact(host.error), results, daemon, t3 };
+        recoveredTool: host.recoveredTool, errorCode: host.errorCode, error: redact(host.error), results, daemon, t3 };
     });
     cloudDirectReport = { operation, success: reply.success && results.every(host => host.success), results };
     cloudDirectMessage = null;

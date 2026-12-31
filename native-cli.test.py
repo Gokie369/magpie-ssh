@@ -460,6 +460,20 @@ http_headers = { old = "gateway" }
             self.assertFalse(again['cacheChanged'])
             self.assertFalse(again['t3CacheChanged'])
 
+    def test_t3_claude_tracks_only_added_models_across_catalog_changes(self):
+        file = Path(self.home) / '.t3/caches/claudeAgent.json'
+        custom = [{'slug': 'user/custom', 'name': 'My model'}, {'id': 'native', 'name': 'Native', 'extra': True}]
+        native.atomic_write(file, json.dumps({'models': custom}).encode())
+        models = [{'id': 'user/custom'}, {'id': 'native'}, {'id': 'vendor/old'}, {'id': 'vendor/keep'}]
+        first = native.prepare_t3_claude_cache(self.home, models)
+        self.assertEqual(native.commit_t3_claude_cache(first), (4, True))
+        self.assertEqual(native.commit_t3_claude_cache(native.prepare_t3_claude_cache(self.home, models)), (4, False))
+        new = [{'id': 'vendor/keep', 'display_name': 'Renamed'}, {'id': 'vendor/new'}]
+        second = native.prepare_t3_claude_cache(self.home, new)
+        self.assertEqual(native.commit_t3_claude_cache(second), (2, True))
+        self.assertEqual(json.loads(file.read_bytes())['models'], custom + [
+            {'slug': 'vendor/keep', 'name': 'Renamed'}, {'slug': 'vendor/new', 'name': 'vendor/new'}])
+
     def test_gateway_direct_roundtrip_preserves_edits_and_first_backup(self):
         template = type('Result', (), {'stdout': json.dumps({'models': [{'slug': 'template'}]})})()
         with patch.object(native.subprocess, 'run', return_value=template):
@@ -1460,14 +1474,15 @@ class CloudDirectConfigurationTests(unittest.TestCase):
         for raw in originals.values():
             self.assertEqual(list(before.values()).count(raw), 1)
         self.assertTrue(all(file.name.endswith('.original.bak') for file in before))
-        # agy CLI requires the shared gateway to be disabled when it is applied.
-        updated = self.call(self.opener(extra=['adapter/new-model']), tools=['codex', 'claude', 'agy-gateway'])
+        updated = self.call(self.opener(extra=['adapter/new-model']))
         self.assertTrue(updated['ok'], updated)
         self.assertTrue(updated['data']['success'], updated)
         self.assertEqual(updated['data']['modelCount'], 4)
         self.assertEqual(backups(), before)
         self.assertEqual([item['id'] for item in self.read_json('.claude/cache/gateway-models.json')['models']],
                          ['adapter/new-model', *models])
+        refreshed = self.read_json('.gemini/antigravity-cli/magpie-ssh-settings.json')
+        self.assertIn('magpie/adapter/new-model', refreshed['customModelsConfig']['customModels'])
 
         restored = self.call(operation='restore')
         self.assertTrue(restored['ok'], restored)
@@ -1477,6 +1492,24 @@ class CloudDirectConfigurationTests(unittest.TestCase):
             self.assertEqual((self.home / name).read_bytes(), raw)
         self.assertFalse((self.home / '.gemini/antigravity-cli/magpie-ssh-settings.json').exists())
         self.assertTrue(set(backups()).issubset(before))
+
+    def test_cloud_catalog_refresh_preserves_live_agent_choices_and_replaces_removed_models(self):
+        tools = ['codex', 'claude']
+        extra = ['vendor/gpt-custom', 'vendor/claude-custom']
+        self.assertTrue(self.call(self.opener(extra=extra), tools=tools)['data']['success'])
+        codex = self.home / '.codex/config.toml'
+        codex.write_bytes(native.toml.update(codex.read_text(), {('model',): extra[0]}).encode())
+        claude = self.read_json('.claude/settings.json')
+        claude['model'] = claude['env']['ANTHROPIC_MODEL'] = extra[1]
+        self.write('.claude/settings.json', json.dumps(claude).encode())
+        refreshed = self.call(self.opener(extra=extra + ['added/model']), tools=tools)
+        self.assertTrue(refreshed['data']['success'], refreshed)
+        self.assertEqual(native.toml.loads(codex.read_text())['model'], extra[0])
+        self.assertEqual(self.read_json('.claude/settings.json')['model'], extra[1])
+        removed = self.call(self.opener(), tools=tools)
+        self.assertTrue(removed['data']['success'], removed)
+        self.assertEqual(native.toml.loads(codex.read_text())['model'], 'openai/gpt-cloud')
+        self.assertEqual(self.read_json('.claude/settings.json')['model'], 'claude-cloud')
 
     def test_partial_apply_keeps_successful_agents_and_continues_after_failure(self):
         codex = self.write('.codex/config.toml', b'model = "native-codex"\n')
@@ -1513,6 +1546,7 @@ class CloudDirectConfigurationTests(unittest.TestCase):
             ('codex', True, None), ('claude', True, None), ('agy', False, None), ('agy-gateway', True, None),
         ], result)
         self.assertIn('support --settings', result['data']['results'][2]['error'])
+        self.assertEqual(result['data']['results'][2]['errorCode'], 'cli-unsupported')
         codex_home = str((self.home / '.codex').resolve())
         state_dir = native.state_directory(str(self.home), 'codex', codex_home)
         self.assertTrue(native.status(str(self.home), 'codex', state_dir, codex_home)['active'])
@@ -1546,6 +1580,21 @@ class CloudDirectConfigurationTests(unittest.TestCase):
         self.assertFalse(self.read_json('.t3/userdata/antigravity-magpie-cloud.panel.json')['active'])
         self.assertEqual((self.home / '.t3/userdata/antigravity-magpie-cloud.original.bak').read_bytes(), before_snapshot)
 
+    def test_restoring_one_antigravity_adapter_keeps_the_other_cloud_bridge_active(self):
+        original = self.setup_t3_cloud_bridge()
+        bridge = '.t3/userdata/antigravity-magpie-cloud.json'
+        for first, last in [('agy', 'agy-gateway'), ('agy-gateway', 'agy')]:
+            with self.subTest(first=first):
+                applied = self.call(self.opener(), tools=[first, last])
+                self.assertTrue(applied['data']['success'], applied)
+                self.assertTrue(self.call(operation='restore', tools=[first])['data']['success'])
+                self.assertEqual(self.read_json(bridge)['baseUrl'], CLOUD_ROOT)
+                skipped = self.call(operation='restore', tools=[first])
+                self.assertTrue(skipped['data']['results'][0]['skipped'])
+                self.assertEqual(self.read_json(bridge)['baseUrl'], CLOUD_ROOT)
+                self.assertTrue(self.call(operation='restore', tools=[last])['data']['success'])
+                self.assertEqual(self.read_json(bridge), original)
+
     def test_t3_cloud_bridge_refuses_a_manual_edit_and_keeps_agent_configuration_intact(self):
         self.setup_t3_cloud_bridge()
         original_agy = self.write('.gemini/antigravity-cli/settings.json', b'{"theme":"original"}\n').read_bytes()
@@ -1559,6 +1608,8 @@ class CloudDirectConfigurationTests(unittest.TestCase):
         self.assertFalse(restored['data']['success'])
         agent = restored['data']['results'][0]
         self.assertFalse(agent['ok'])
+        self.assertEqual(agent['errorCode'], 'config-changed')
+        self.assertTrue(agent['rolledBack'])
         self.assertIn('changed after activation', agent['error'])
         self.assertEqual((self.home / '.gemini/antigravity-cli/settings.json').read_bytes(), original_agy)
         self.assertEqual(json.loads(bridge_file.read_text())['apiKey'], 'changed')
@@ -1577,7 +1628,7 @@ class CloudDirectConfigurationTests(unittest.TestCase):
 
     def test_gateway_key_is_not_echoed_when_catalog_authentication_fails(self):
         result = self.call(CloudCatalogOpener(self, {('generic', None): 401}))
-        self.assertEqual(result, {'ok': False, 'error': 'Cloud Magpie gateway key was rejected'})
+        self.assertEqual(result, {'ok': False, 'errorCode': 'gateway-auth', 'error': 'Cloud Magpie gateway key was rejected'})
         self.assertEqual(list(self.home.iterdir()), [])
 
     def test_apply_failure_does_not_rollback_another_agent_and_redacts_key(self):

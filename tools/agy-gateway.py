@@ -286,6 +286,8 @@ def dispatch(request, home, transaction=None):
         models.insert(0, model)
 
     if not active:
+        # Validate the source before replacing the fixed snapshot.
+        load_obj(current_raw)
         mode = stat.S_IMODE(cfg_path.stat().st_mode) if current_raw is not None else 0o600
         if current_raw is not None:
             persist(backup_at(home), current_raw)

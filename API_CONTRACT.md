@@ -66,7 +66,7 @@ Apply request:
 { "aliases": ["server-a"], "tools": ["codex", "claude"], "baseUrl": "https://magpie.example/v1", "apiKey": "optional when a key is saved" }
 ```
 
-`tools` may contain `codex`, `claude`, `agy`, and `agy-gateway`, once each. A batch is limited to configured hosts and runs at most three hosts concurrently. Each Agent applies in its own remote transaction. One Agent failure does not stop the next Agent. A restore request contains `aliases` and `tools` and never requires a cloud key.
+`tools` may contain `codex`, `claude`, `agy`, and `agy-gateway`, once each. A batch is limited to configured hosts and runs at most three hosts concurrently. Each Agent applies in its own remote transaction. Processing continues after a failed Agent if its rollback succeeds or no files changed. A restore request contains `aliases` and `tools` and never requires a cloud key.
 
 Cloud direct reads the model catalog once per target host during apply. There is no server push contract and no resident remote updater. To refresh models after the cloud Magpie catalog changes, probe connectivity if needed, then apply again. The Agent's requests continue to the configured cloud Base URL after the panel and SSH tunnel are closed.
 
@@ -78,12 +78,25 @@ Cloud direct reads the model catalog once per target host during apply. There is
 
 - Mutations for one SSH host share a per-host lock. Concurrent operations return 409 with `opBusy`. Local repair and cleanup use a separate local-target lock.
 - Multi-host cloud operations take and release the same host locks as host configuration and tunnel operations. Per-host lock conflicts are represented in that host's result so other selected hosts can continue.
-- A failure before remote writes is reported as a host error. An Agent failure includes its error and rollback state. The UI must not treat a host as complete when a later daemon refresh or state-save step failed.
+- A target-side lock serializes cloud writes for a single remote user directory, including connections through other aliases. The next apply that obtains a catalog, or the next restore, first checks the previous transaction. A probe never runs recovery. The host field `recoveredTool` identifies an interrupted Agent that was rolled back, even if it is outside the new selection.
+- A failure before remote writes is reported as a host error. An Agent failure includes its error and rollback state. When a restore has nothing to change, the Agent result has `skipped: true` and does not trigger a Codex restart. A successful rollback sets `rolledBack: true`. An unresolved rollback preserves the recovery record and marks all remaining Agents on this host with `notRun: true` and `ok: false`.
+- The configuration outcome and runtime refresh status are separate. Inspect `daemon.status` and `t3.status` for follow-up work. A deferred or unsupported refresh can accompany successful file changes. An exception in follow-up processing or state persistence marks the host unsuccessful.
 - Error text from remote helpers is bounded and must remove known secret values before it reaches this API. Do not place request bodies, private config files or raw stdout/stderr in logs.
 
 ## Remote helper envelope
 
 SSH helper requests are JSON sent to a short-lived Python process over standard input. A helper response uses `{ "ok": true, "data": ... }` or `{ "ok": false, "error": "safe message", "errorCode": "optional stable code" }`. That envelope is internal to the panel and is translated into the public HTTP envelope. Helper failures must not print credentials or complete configuration contents.
+
+A successful probe returns `operation`, `success`, `modelCount` and `catalogHash`. The service also accepts an empty `results` array from legacy helpers. An apply or restore returns per-Agent `results`. The HTTP batch wraps each host in `data.results[]`. Host and Agent results may contain `errorCode` alongside the redacted `error` string. Rollback failures use `rollbackErrorCode` and `rollbackError`. Older responses with only a string remain valid.
+
+| Code | Meaning |
+| --- | --- |
+| `gateway-auth`, `catalog-read` | The gateway refused the credential or the model catalog could not be verified |
+| `invalid-request`, `operation-busy` | Invalid helper input or a concurrent operation holds the lock |
+| `cli-unsupported`, `config-changed` | A required CLI capability is missing or a managed file changed |
+| `config-write`, `config-restore`, `commit-failed` | Applying, restoring or committing the Agent configuration failed |
+| `recovery-conflict`, `recovery-failed`, `rollback-failed` | Recovery found an unexpected edit, could not validate or restore the journal, or failed during rollback |
+| `recovery-blocked` | The Agent was not attempted because an earlier rollback on the host needs attention |
 
 ## Code ownership
 
@@ -94,6 +107,7 @@ SSH helper requests are JSON sent to a short-lived Python process over standard 
 | `lib/cloud-direct-service.js` | Cloud probe/apply/restore validation, bounded fan-out, result shaping and secret redaction |
 | `lib/ssh-config.js` | SSH config parsing and host-pattern resolution |
 | `tools/cloud-direct.py` | Remote catalog read, Agent adapters and per-Agent transaction boundary |
+| `tools/cloud-transaction.py` | Remote user lock, bounded private undo journal, path checks, commit and crash recovery |
 | `native-cli.py`, `tools/agy-config.py`, `tools/agy-gateway.py` | Agent-specific config formats, snapshots, conflict checks and restoration |
 | `app.js` | UI state and interaction through the single API client |
 | `index.html`, `app.css`, `i18n.js` | Semantic page structure, visual system and translated copy |

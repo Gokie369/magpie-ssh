@@ -16,7 +16,9 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
@@ -53,7 +55,7 @@ def atomic_write(file, raw):
     return _atomic_write(file, raw)
 
 
-def _atomic_write(file, raw):
+def _atomic_write(file, raw, mode=None):
     if os.path.islink(file):
         raise ValueError("Refusing symlink configuration")
     if raw is None:
@@ -71,6 +73,8 @@ def _atomic_write(file, raw):
         with os.fdopen(fd, "wb") as handle:
             handle.write(raw)
             handle.flush()
+            if mode is not None:
+                os.chmod(tmp, mode)
             os.fsync(handle.fileno())
         os.replace(tmp, file)
     finally:
@@ -78,59 +82,14 @@ def _atomic_write(file, raw):
             os.unlink(tmp)
 
 
-class ConfigurationTransaction:
-    """Undo this invocation's writes only. Original backups are never rotated."""
-
-    def __init__(self):
-        self.files = {}
-
-    def __enter__(self):
-        self.token = _TRANSACTION.set(self)
-        return self
-
-    def __exit__(self, *_):
-        _TRANSACTION.reset(self.token)
-
-    @staticmethod
-    def snapshot(file):
-        raw = read_bytes(file)
-        return raw, os.stat(file).st_mode & 0o777 if raw is not None else None
-
-    def write(self, writer, file, raw, *args):
-        path = os.path.abspath(file)
-        current = self.snapshot(path)
-        state = self.files.get(path)
-        if state is not None and current != state[1]:
-            raise ValueError("Configuration changed concurrently; retry the operation")
-        writer(file, raw, *args)
-        if state is None:
-            state = self.files[path] = [current, None]
-        state[1] = (raw, os.stat(path).st_mode & 0o777 if raw is not None else None)
-
-    def chmod(self, file, mode):
-        path = os.path.abspath(file)
-        state = self.files.get(path)
-        if state is None or self.snapshot(path) != state[1]:
-            raise ValueError("Configuration changed concurrently; retry the operation")
-        os.chmod(file, mode)
-        state[1] = (state[1][0], os.stat(file).st_mode & 0o777)
-
-    def rollback(self):
-        failed = []
-        for path, (original, written) in reversed(list(self.files.items())):
-            try:
-                current = self.snapshot(path)
-                if current == original:
-                    continue
-                if current != written:
-                    raise ValueError("Configuration was edited by another process")
-                _atomic_write(path, original[0])
-                if original[1] is not None:
-                    os.chmod(path, original[1])
-            except Exception:
-                failed.append(os.path.basename(path))
-        if failed:
-            raise ValueError("Some configuration files could not be rolled back safely: " + ", ".join(failed))
+@contextmanager
+def configuration_transaction(transaction):
+    """Route every adapter write through the caller's transaction for this operation."""
+    token = _TRANSACTION.set(transaction)
+    try:
+        yield
+    finally:
+        _TRANSACTION.reset(token)
 
 
 def chmod_config(file, mode):
@@ -809,43 +768,30 @@ def prepare_t3_claude_cache(home, models):
 
     state_raw = read_bytes(state_file)
     state = load_json(state_raw) if state_raw is not None else {}
-    managed_ids = set(state.get("modelIds") or []) if isinstance(state, dict) else set()
-    current_by_id = {}
+    # One pass over each catalog. A pre-existing T3 model with the same ID is
+    # still owned by T3, even after repeated syncs or removal upstream.
+    managed_ids = set(state.get("managedModelIds", state.get("modelIds")) or [])
     preserved = []
+    existing_ids = set()
     for item in cache["models"]:
         if not isinstance(item, dict):
             raise ValueError("T3 Claude model cache contains an invalid entry")
         model_id = item.get("slug") or item.get("id")
-        if not isinstance(model_id, str):
-            preserved.append(item)
-            continue
-        if model_id in managed_ids and model_id not in seen:
-            continue
-        current_by_id[model_id] = item
+        if isinstance(model_id, str):
+            if model_id in managed_ids and set(item) == {"slug", "name"}:
+                continue
+            existing_ids.add(model_id)
         preserved.append(item)
-    for item in normalized:
-        model_id = item["slug"]
-        existing = current_by_id.get(model_id)
-        if model_id in managed_ids or existing is None:
-            current_by_id[model_id] = item
-            if existing is not None:
-                preserved = [candidate for candidate in preserved
-                             if (candidate.get("slug") or candidate.get("id")) != model_id]
-                preserved.append(item)
-        else:
-            # Preserve a user's custom metadata for an already registered model.
-            current_by_id[model_id] = existing
-    for item in normalized:
-        model_id = item["slug"]
-        if not any((candidate.get("slug") or candidate.get("id")) == model_id for candidate in preserved):
-            preserved.append(item)
-    updated = dict(cache)
-    updated["models"] = preserved
-    encoded = json.dumps(updated, ensure_ascii=False).encode("utf-8")
+    additions = [item for item in normalized if item["slug"] not in existing_ids]
+    updated = dict(cache, models=preserved + additions)
+    encoded = raw if updated == cache else json.dumps(updated, ensure_ascii=False).encode("utf-8")
     next_state = {"modelIds": [item["slug"] for item in normalized],
-                  "syncedAt": int(time.time() * 1000)}
-    state_encoded = (state_raw if isinstance(state, dict) and state.get("modelIds") == next_state["modelIds"]
-                     else json.dumps(next_state, ensure_ascii=False).encode("utf-8"))
+                  "managedModelIds": [item["slug"] for item in additions]}
+    if all(state.get(key) == value for key, value in next_state.items()):
+        state_encoded = state_raw
+    else:
+        next_state["syncedAt"] = int(time.time() * 1000)
+        state_encoded = json.dumps(next_state, ensure_ascii=False).encode("utf-8")
     changed = raw != encoded or state_raw != state_encoded
     return {"file": file, "previous": raw, "encoded": encoded,
             "stateFile": state_file, "statePrevious": state_raw,
@@ -857,6 +803,11 @@ def restore_file_bytes(file, raw):
     atomic_write(file, raw)
 
 
+def t3_claude_ids(cache):
+    return {item.get("slug") or item.get("id") for item in cache.get("models", [])
+            if isinstance(item, dict) and isinstance(item.get("slug") or item.get("id"), str)}
+
+
 def commit_t3_claude_cache(plan):
     if plan is None:
         return None, False
@@ -866,8 +817,7 @@ def commit_t3_claude_cache(plan):
         atomic_write(plan["file"], plan["encoded"])
         atomic_write(plan["stateFile"], plan["stateEncoded"])
         verified = load_json(read_bytes(plan["file"]))
-        ids = {item.get("slug") for item in verified.get("models", [])
-               if isinstance(item, dict) and isinstance(item.get("slug"), str)}
+        ids = t3_claude_ids(verified)
         if not {item["slug"] for item in plan["models"]}.issubset(ids):
             raise ValueError("T3 Claude model cache verification failed")
     except Exception:
@@ -1118,9 +1068,22 @@ def rolling_backup(file, raw):
     return None
 
 
+@lru_cache(maxsize=2)
+def agy_adapter(tool):
+    filename = {"agy": "agy-config.py", "agy-gateway": "agy-gateway.py"}[tool]
+    spec = importlib.util.spec_from_file_location("magpie_" + tool, Path(__file__).parent / "tools" / filename)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def resolve_codex_home(home, explicit=None):
+    return os.path.realpath(os.path.expanduser(explicit or os.environ.get("CODEX_HOME") or os.path.join(home, ".codex")))
+
+
 def dispatch(request, home=None):
     home = home or os.path.expanduser("~")
-    codex_home = os.path.realpath(os.path.expanduser(request.get("codexHome") or os.environ.get("CODEX_HOME") or os.path.join(home, ".codex")))
+    codex_home = resolve_codex_home(home, request.get("codexHome"))
     action = request.get("action")
     if action == "cli-status":
         tool = request.get("tool")
@@ -1143,16 +1106,10 @@ def dispatch(request, home=None):
                 results.append({"ok": False, "action": item.get("action", ""), "error": str(error),
                                 "syncTarget": item.get("syncTarget"), "errorCode": getattr(error, "code", None)})
         return {"results": results}
-    agy_spec = importlib.util.spec_from_file_location('magpie_agy', os.path.join(os.path.dirname(__file__), 'tools/agy-config.py'))
-    agy = importlib.util.module_from_spec(agy_spec)
-    agy_spec.loader.exec_module(agy)
-    agygw_spec = importlib.util.spec_from_file_location('magpie_agygw', os.path.join(os.path.dirname(__file__), 'tools/agy-gateway.py'))
-    agygw = importlib.util.module_from_spec(agygw_spec)
-    agygw_spec.loader.exec_module(agygw)
     if request.get('tool') == 'agy' or action in ('agy-catalog', 'agy-cloud'):
-        return agy.dispatch(request, home, _TRANSACTION.get())
+        return agy_adapter("agy").dispatch(request, home, _TRANSACTION.get())
     if request.get('tool') == 'agy-gateway' or action in ('agy-gateway-catalog', 'agy-gateway-cloud'):
-        return agygw.dispatch(request, home, _TRANSACTION.get())
+        return agy_adapter("agy-gateway").dispatch(request, home, _TRANSACTION.get())
     if action in ("opencode-catalog", "opencode-cloud"):
         spec = importlib.util.spec_from_file_location("sync_opencode", os.path.join(os.path.dirname(__file__), "tools/sync-opencode.py"))
         helper = importlib.util.module_from_spec(spec)
@@ -1172,8 +1129,8 @@ def dispatch(request, home=None):
         return daemon.restart(codex_home, parsed, force=bool(request.get('force')))
     if action == "status":
         result = {tool: status(home, tool, state_directory(home, tool, codex_home), codex_home) for tool in ("codex", "claude")}
-        result['agy'] = agy.status(home)
-        result['agy-gateway'] = agygw.status(home)
+        result['agy'] = agy_adapter('agy').status(home)
+        result['agy-gateway'] = agy_adapter('agy-gateway').status(home)
         try:
             result['t3AgyCloud'] = t3_agy_cloud(home)
         except (ValueError, OSError):
@@ -1492,9 +1449,7 @@ def dispatch(request, home=None):
             if isinstance(name, str) and MODEL.fullmatch(name):
                 managed_models.add(name)
         record["managedModels"] = sorted(managed_models)
-    # Direct cloud Claude owns two files. Preflight both and roll both back if
-    # either update or verification fails, so a failed sync cannot leave a new
-    # endpoint paired with an old model cache.
+    # Keep the endpoint, model caches and ownership records consistent if a write fails.
     if direct_claude_cache is not None:
         record_encoded = json.dumps(record).encode("utf-8")
         try:
@@ -1509,14 +1464,13 @@ def dispatch(request, home=None):
                 atomic_write(direct_t3_claude_cache["file"], direct_t3_claude_cache["encoded"])
                 atomic_write(direct_t3_claude_cache["stateFile"], direct_t3_claude_cache["stateEncoded"])
                 t3_verified = load_json(read_bytes(direct_t3_claude_cache["file"]))
-                t3_ids = {item.get("slug") for item in t3_verified.get("models", [])
-                          if isinstance(item, dict) and isinstance(item.get("slug"), str)}
+                t3_ids = t3_claude_ids(t3_verified)
                 if not {item["slug"] for item in direct_t3_claude_cache["models"]}.issubset(t3_ids):
                     raise ValueError("T3 Claude model cache verification failed")
             atomic_write(record_file, record_encoded)
         except Exception as error:
             if _TRANSACTION.get() is not None:
-                raise  # The caller rolls back all agents, including this one's partial writes.
+                raise  # The caller rolls back this Agent, including its partial writes.
             rollback_failed = False
             rollback_files = [(file, raw), (direct_claude_cache["file"], direct_claude_cache["previous"])]
             if direct_t3_claude_cache is not None:

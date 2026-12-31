@@ -33,7 +33,7 @@ for (const file of ['app.js', 'app.css']) fs.copyFileSync(path.join(__dirname, f
 fs.mkdirSync(path.join(dir, 'tools/codex-history-repair'), { recursive: true });
 for (const file of ['repair.py', 'codex_rpc.py', 'backups.py', 'local.py', 'windows_io.py']) fs.copyFileSync(path.join(__dirname, 'tools/codex-history-repair', file), path.join(dir, 'tools/codex-history-repair', file));
 fs.copyFileSync(path.join(__dirname, 'tools/codex-history-repair/discovery.py'), path.join(dir, 'tools/codex-history-repair/discovery.py'));
-for (const file of ['toml-config.py', 'sync-opencode.py', 'codex-daemon.py', 'agy-config.py', 'agy-gateway.py', 'cloud-direct.py', 'agy-magpie-acp.mjs', 'sync-t3-antigravity.mjs']) fs.copyFileSync(path.join(__dirname, 'tools', file), path.join(dir, 'tools', file));
+for (const file of ['toml-config.py', 'sync-opencode.py', 'codex-daemon.py', 'agy-config.py', 'agy-gateway.py', 'cloud-direct.py', 'cloud-transaction.py', 'agy-magpie-acp.mjs', 'sync-t3-antigravity.mjs']) fs.copyFileSync(path.join(__dirname, 'tools', file), path.join(dir, 'tools', file));
 fs.mkdirSync(path.join(dir, 'tools/vendor/tomli'), { recursive: true });
 for (const file of ['__init__.py', '_parser.py', '_re.py', '_types.py', 'LICENSE']) fs.copyFileSync(path.join(__dirname, 'tools/vendor/tomli', file), path.join(dir, 'tools/vendor/tomli', file));
 fs.copyFileSync(path.join(__dirname, 'native-cli.py'), path.join(dir, 'native-cli.py'));
@@ -2145,6 +2145,7 @@ test('HTTP local history routes require a token, return local sessions and share
 
 
 async function cloudDirectPanel() {
+  if (!app.server.listening) await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
   const base = 'http://127.0.0.1:' + app.server.address().port;
   const html = await (await fetch(base)).text();
   const headers = { 'X-Panel-Token': html.match(/<meta name="panel-token" content="([a-f0-9]+)">/)[1], 'Content-Type': 'application/json' };
@@ -2210,6 +2211,41 @@ test('cloud-direct settings persist Base URL and key locally without returning t
   saved = await apiResult(await fetch(base + route, { headers }));
   assert.deepEqual(saved, { baseUrl: '', keySaved: false });
   assert.equal(children.length, before, 'saving connection settings never starts an SSH operation');
+});
+
+test('cloud settings survive separate panel processes with the real platform key store', () => {
+  const settings = path.join(runtime, 'cloud-direct.json');
+  const before = fs.existsSync(settings) ? fs.readFileSync(settings) : null;
+  const runPanel = input => {
+    const program = [
+      'const { server } = require(process.argv[1]);',
+      'const input = require("node:fs").readFileSync(0, "utf8");',
+      'server.listen(0, "127.0.0.1", async () => {',
+      '  const base = "http://127.0.0.1:" + server.address().port;',
+      '  const page = await (await fetch(base)).text();',
+      '  const token = page.match(/name="panel-token" content="([a-f0-9]+)"/)[1];',
+      '  const headers = { "X-Panel-Token": token, "Content-Type": "application/json" };',
+      '  const response = await fetch(base + "/api/v1/cloud-direct/settings",',
+      '    input ? { method: "PUT", headers, body: input } : { headers });',
+      '  console.log(await response.text());',
+      '  server.close(); server.closeAllConnections?.();',
+      '});',
+    ].join('\n');
+    return JSON.parse(cp.execFileSync(process.execPath, ['-e', program, path.join(dir, 'server.js')], {
+      input, encoding: 'utf8', windowsHide: true, timeout: 25000,
+    }));
+  };
+  try {
+    const baseUrl = cloudDirectFixture.baseUrl;
+    const apiKey = 'synthetic-test-'.padEnd(4096, 'x');
+    const expected = { ok: true, data: { baseUrl, keySaved: true } };
+    assert.deepEqual(runPanel(JSON.stringify({ baseUrl, apiKey })), expected);
+    assert.deepEqual(runPanel(''), expected);
+    if (process.platform === 'win32') assert.ok(!fs.readFileSync(settings, 'utf8').includes(apiKey));
+  } finally {
+    if (before) fs.writeFileSync(settings, before);
+    else fs.rmSync(settings, { force: true });
+  }
 });
 
 test('cloud-direct settings UI leaves the key blank when loading and reuses saved keys without sending them again', async () => {
@@ -2423,6 +2459,76 @@ test('cloud-direct probe reads the cloud catalog on selected servers without sav
     assert.deepEqual(fs.existsSync(settingsFile) ? fs.readFileSync(settingsFile) : null, before,
       'a probe does not persist a newly supplied key');
   } finally { remoteReply = null; }
+});
+
+test('cloud-direct HTTP consumes the staged Python probe, rejection, apply and restore envelopes', async () => {
+  const { post } = await cloudDirectPanel();
+  const host = app.getHost('test-host'), original = structuredClone(host);
+  const stage = fs.mkdtempSync(path.join(dir, 'staged-cloud-'));
+  const target = path.join(stage, 'remote-home');
+  fs.mkdirSync(target);
+  const settings = path.join(runtime, 'cloud-direct.json');
+  const before = fs.existsSync(settings) ? fs.readFileSync(settings) : null;
+  const aliases = [host.alias], tools = ['claude'];
+  remoteReply = script => {
+    const request = cloudDirectRequest(script);
+    for (const match of script.matchAll(/(?:echo|printf '%s') '([A-Za-z0-9+/=]+)' \| base64 -d > "\$d\/([^"\n]+)"/g)) {
+      const name = match[2] === 'native.py' ? 'native-cli.py' : match[2];
+      const file = path.resolve(stage, name);
+      assert.ok(file.startsWith(stage + path.sep));
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, Buffer.from(match[1], 'base64'));
+    }
+    // Use the files and stdin generated by the panel. Only the HTTPS peer is simulated here.
+    const code = [
+      'import io, runpy, sys, urllib.request, urllib.error',
+      'class Reply(io.BytesIO):',
+      '    def getcode(self): return 200',
+      'class Gateway:',
+      '    def open(self, req, timeout):',
+      '        if req.get_header("Authorization") == "Bearer invalid-test-key":',
+      '            raise urllib.error.HTTPError(req.full_url, 401, "rejected", {}, None)',
+      '        return Reply(b\'{"data":[{"id":"claude-one"},{"id":"gpt-two"}]}\')',
+      'urllib.request.build_opener = lambda *args: Gateway()',
+      'runpy.run_path(sys.argv[1], run_name="__main__")',
+    ].join('\n');
+    const executable = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+    const out = cp.execFileSync(executable, ['-S', '-B', '-X', 'utf8', '-c', code, path.join(stage, 'tools/cloud-direct.py')], {
+      input: JSON.stringify(request), encoding: 'utf8', windowsHide: true, timeout: 15000,
+      env: { ...process.env, HOME: target, USERPROFILE: target, CODEX_HOME: '' },
+    });
+    assert.ok(!out.includes(cloudDirectFixture.apiKey));
+    return { out };
+  };
+  try {
+    const probe = await (await post('/api/v1/cloud-direct/probe', { aliases, ...cloudDirectFixture })).json();
+    assert.equal(probe.success, true, JSON.stringify(probe));
+    assert.equal(probe.results[0].modelCount, 2);
+    const rejected = await (await post('/api/v1/cloud-direct/probe', { aliases, ...cloudDirectFixture, apiKey: 'invalid-test-key' })).json();
+    assert.equal(rejected.success, false);
+    assert.equal(rejected.results[0].errorCode, 'gateway-auth');
+    assert.match(rejected.results[0].error, /gateway key was rejected/);
+    assert.deepEqual(fs.readdirSync(target), []);
+    const applied = await (await post('/api/v1/cloud-direct/apply', { aliases, tools, ...cloudDirectFixture })).json();
+    assert.equal(applied.success, true, JSON.stringify(applied));
+    assert.equal(applied.results[0].catalogHash, probe.results[0].catalogHash);
+    assert.equal(applied.results[0].results[0].data.cacheCount, 2);
+    assert.equal(host.native.claude.cloud, true);
+    const config = path.join(target, '.claude/settings.json');
+    assert.equal(JSON.parse(fs.readFileSync(config, 'utf8')).env.ANTHROPIC_AUTH_TOKEN, cloudDirectFixture.apiKey);
+    const restored = await (await post('/api/v1/cloud-direct/restore', { aliases, tools })).json();
+    assert.equal(restored.success, true, JSON.stringify(restored));
+    assert.equal(fs.existsSync(config), false);
+    const repeated = await (await post('/api/v1/cloud-direct/restore', { aliases, tools })).json();
+    assert.equal(repeated.results[0].results[0].skipped, true);
+    assert.equal(fs.existsSync(path.join(target, '.magpie-tunet/cloud-direct.pending.json')), false);
+  } finally {
+    remoteReply = null;
+    for (const key of Object.keys(host)) delete host[key];
+    Object.assign(host, original);
+    if (before) fs.writeFileSync(settings, before);
+    else fs.rmSync(settings, { force: true });
+  }
 });
 
 test('cloud-direct HTTP applies selected Agents over SSH stdin and restores them without a gateway key', async () => {

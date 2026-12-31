@@ -152,17 +152,21 @@ The page reads /v1/models before writing anything. It accepts both data and mode
 4. Enter the gateway key. The model catalog, Codex, and Claude Code use the common Authorization: Bearer scheme. Antigravity uses the key format required by its Gemini gateway protocol.
 5. Select the target servers. Choose **Check cloud connection** to verify the key and model catalog from each server without writing Agent files or saving a new key.
 6. Select the Agents to change, then choose **Apply**.
-7. Review each server and Agent result. Each Agent has its own transaction. A failure rolls back only that Agent, and the remaining Agents continue. A server can therefore report a partial result when one integration fails.
+7. Review each server and Agent result. Each Agent has its own transaction. After a successful rollback the remaining Agents continue. An unresolved rollback pauses further writes on that server.
 
 The key field is cleared after submission. The key is never written to hosts.json, the event log or an API response. The panel stores the Base URL and key in a separate cloud-direct.json file. Windows protects the key with the current user's DPAPI. Linux and macOS use a file readable and writable only by the current user (0600). The selected remote Agent configuration also retains the key so that the Agent can connect after the panel is closed. The panel uses a fixed original snapshot per configuration and never creates a timestamped backup chain.
 
-After restart, the Cloud direct page shows the saved Base URL and whether a key is present, while leaving the key field blank. Saving local settings checks their format but does not contact the cloud gateway or modify a remote server. A legacy authentication choice is migrated to Bearer on the next save. Existing remote configurations are left untouched at panel startup. Apply direct access again to update them.
+After restart, check the Base URL and saved key status on **Cloud direct**. Leave the key field blank to reuse it. Select the servers, choose **Check cloud connection**, and look for a model count and catalog fingerprint for each host. Use **Refresh remote status** to read the Agent configurations. If the catalog is public, send a request to a cloud model in T3 Code to confirm inference access. Saving local settings leaves remote configurations unchanged.
 
 Codex receives a separate cloud catalog and the panel requests a verified background refresh after a real configuration or catalog change. If Codex has active turns, the refresh is deferred until it is safe. Existing TUI, VS Code or T3 Code windows may need to reopen their model picker after the daemon has refreshed.
 
 Each Apply operation fetches /v1/models again and writes the current catalog to the selected Agents. Cloud Magpie provider changes do not push events to configured servers, and there is no resident remote sync process. Apply the configuration again to refresh Codex, Claude and Antigravity model lists, then reopen the picker if needed. Once configured, Agent requests go directly to the cloud Base URL and do not depend on the panel or SSH tunnel remaining open. The remote server must still be able to reach the Base URL.
 
 The project-managed T3 Antigravity bridge is updated when its managed provider is present. Its cloud endpoint has a separate fixed snapshot at ~/.t3/userdata/antigravity-magpie-cloud.original.bak. A manual edit after activation blocks overwrite or restore until the file is reviewed. An unmanaged T3 installation is left alone.
+
+Reapplying keeps the current Agent model when it is still available. The T3 Claude picker can also contain existing custom entries. The two Antigravity adapters share the managed T3 bridge. Restoring the last active cloud adapter restores the bridge.
+
+If a write is interrupted, retry **Apply** or **Restore** on that server. The helper checks unfinished work before making new changes. If a conflict is reported, save manual edits separately and review the named file before restoring a known version and retrying. The temporary record at `~/.magpie-tunet/cloud-direct.pending.json` may contain earlier credentials. Keep it private and let the helper remove it when complete.
 
 ### Restore the original configuration
 
